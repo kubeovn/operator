@@ -1,0 +1,14 @@
+# Replace the Helm release coordinates. Omit spec.config so the Operator imports
+# the deployed Helm settings and writes the imported value back to this object.
+apiVersion: operator.kubeovn.io/v1alpha1
+kind: KubeOVNInstallation
+metadata:
+  name: cluster
+spec:
+  managementState: Managed
+  adoption:
+    mode: Adopt
+    releaseName: kube-ovn
+    releaseNamespace: kube-system
+  upgrade:
+    paused: true

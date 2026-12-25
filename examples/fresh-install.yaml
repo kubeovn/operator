@@ -1,0 +1,37 @@
+# Replace the sample documented CIDRs, selector, and tunnel interface before use.
+apiVersion: operator.kubeovn.io/v1alpha1
+kind: KubeOVNInstallation
+metadata:
+  name: cluster
+spec:
+  managementState: Managed
+  config:
+    namespace: kube-ovn
+    global:
+      nodeSelector:
+        kubernetes.io/os: linux
+    central:
+      replicas: 3
+      nodeSelector:
+        kube-ovn/role: master
+    agent:
+      tunnelInterface:
+        default: eth0
+    networking:
+      stack: IPv4
+      pods:
+        cidr:
+          v4: 192.0.2.0/24
+        gateways:
+          v4: 192.0.2.1
+      services:
+        cidr:
+          v4: 198.51.100.0/24
+      join:
+        cidr:
+          v4: 203.0.113.0/24
+      tls:
+        enabled: true
+        secureServing: true
+        minVersion: TLS12
+        maxVersion: TLS13

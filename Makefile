@@ -1,0 +1,63 @@
+GO ?= go
+GOFLAGS ?= -mod=readonly
+GOLANGCI_LINT ?= golangci-lint
+VERSION ?= dev
+IMAGE ?= kubeovn/kube-ovn-operator
+TAG ?= $(VERSION)
+BINARY := bin/kube-ovn-operator
+LDFLAGS ?= -s -w -X main.version=$(VERSION)
+
+.PHONY: all build test unit-test fmt fmt-check vet lint check verify-bundle image clean
+
+all: build
+
+build:
+	@mkdir -p $(dir $(BINARY))
+	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/kube-ovn-operator
+
+test: unit-test
+
+unit-test:
+	$(GO) test $(GOFLAGS) ./...
+
+fmt:
+	gofmt -w cmd pkg test
+
+fmt-check:
+	@test -z "$$(gofmt -l cmd pkg test)" || { echo "Go files are not gofmt-formatted"; exit 1; }
+
+vet:
+	$(GO) vet $(GOFLAGS) ./...
+
+lint: fmt-check vet
+	$(GOLANGCI_LINT) run ./...
+
+check: fmt-check vet unit-test build
+
+verify-bundle: bundle.json
+	$(GO) run -mod=readonly ./cmd/verify-bundle "$<"
+
+image: verify-bundle
+	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG) .
+
+clean:
+	rm -rf bin
+
+# The API schema and CEL rules are the reviewed CRDs shipped in the Chart.
+# Generate only the Go artifacts derived from the API definitions.
+CONTROLLER_GEN ?= controller-gen
+API_DIR := pkg/apis/operator/v1alpha1
+DEEPCOPY := zz_generated.deepcopy.go
+
+.PHONY: generate verify-generated test-integration
+generate:
+	$(CONTROLLER_GEN) object paths=./pkg/apis/...
+
+verify-generated:
+	@set -eu; temp=$$(mktemp -d); trap 'rm -f "$$temp/$(DEEPCOPY)"; rmdir "$$temp"' EXIT; \
+		$(CONTROLLER_GEN) object paths=./pkg/apis/... output:dir="$$temp"; \
+		diff -u "$(API_DIR)/$(DEEPCOPY)" "$$temp/$(DEEPCOPY)"
+	$(GO) test $(GOFLAGS) ./pkg/apis/... ./charts/kube-ovn-operator/tests
+
+test-integration:
+	$(GO) test $(GOFLAGS) -tags=integration -count=1 ./test/integration/...

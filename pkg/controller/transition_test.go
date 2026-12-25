@@ -1,0 +1,432 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/kubeovn/kube-ovn-operator/pkg/config"
+	"github.com/kubeovn/kube-ovn-operator/pkg/model"
+	"github.com/kubeovn/kube-ovn-operator/pkg/render"
+)
+
+func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
+	for _, tc := range []struct {
+		version, reason string
+		paused          bool
+	}{
+		{"v1.17.10", "DowngradeNotSupported", false},
+		{"v1.18.0-rc.2", "DowngradeNotSupported", true},
+		{"v1.19.0", "UnsupportedReleaseProfile", false},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			ctx := t.Context()
+			r, install := writerFixture(t)
+			r.bundle = contractBundle()
+			w := openPass(t, r, install)
+			cfg, err := config.Resolve(w.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.State.Applied = &model.Snapshot{Revision: 2, Bundle: w.Bundle, Config: cfg, ConfigHash: hash(cfg)}
+			if err := w.Save(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if tc.paused {
+				install = installationFor(t, r.client)
+				section(install.Object, "spec")["upgrade"] = map[string]any{"paused": true}
+				if err := r.client.Update(ctx, install); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.bundle.Version = tc.version
+			req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			next := openPass(t, r, installationFor(t, r.client))
+			if next.Status["currentVersion"] != "v1.18.0" || next.Status["desiredVersion"] != tc.version || next.State.Release != nil || next.State.Pending != nil || len(next.State.Inventory) > 0 {
+				t.Fatalf("unexpected release result: %v", next.Status)
+			}
+			checkCondition(t, next.Status, "Degraded", "True", tc.reason)
+			checkCondition(t, next.Status, "Upgradeable", "False", tc.reason)
+		})
+	}
+}
+
+func TestSameReleaseConfigurationSkipsVersionPin(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	r.bundle = contractBundle()
+	w := openPass(t, r, install)
+	w.Paused = true
+	w.State.Applied = &model.Snapshot{Bundle: w.Bundle, ConfigHash: "old"}
+	if result, err := beginTransition(ctx, w.Pass); err != nil || !result.Done || w.State.Release != nil || w.store.Exists {
+		t.Fatalf("configuration change prepared version controls: %v %v", result, err)
+	}
+	if str(w.Status, "upgrade", "phase") != "Rendering" {
+		t.Fatal(w.Status)
+	}
+}
+
+func TestReleasePauseCompletesOnlySubmittedWork(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	r.bundle = contractBundle()
+	w := openPass(t, r, install)
+	w.State.Applied = &model.Snapshot{Bundle: w.Bundle, ConfigHash: "old", Config: map[string]any{"namespace": w.Namespace}}
+	w.Bundle.Version = "v1.19.0"
+	issued := w.Bundle
+	w.State.Release = &issued
+	w.State.ActiveSlot = "central-0"
+	w.Paused = true
+	w.Config["new"] = "deferred"
+	w.Status["upgrade"] = map[string]any{"phase": "CentralUpgrade", "checkpoint": map[string]any{"target": "central-0"}}
+	res, err := prepare(ctx, w.Pass)
+	if err != nil || res.Reason != "UpgradePausePending" || str(w.Status, "upgrade", "reason") != "UpgradePausePending" || w.Config["new"] != nil {
+		t.Fatalf("paused too early: %v %v %v", res, err, w.Status)
+	}
+	report(w.Pass, res, nil)
+	checkCondition(t, w.Status, "Progressing", "True", "UpgradePausePending")
+	checkCondition(t, w.Status, "ReconciliationPaused", "False", "UpgradePausePending")
+	// A component without a Central change must still finish its accepted rollout.
+	w.State.ActiveSlot = ""
+	replicas := int32(1)
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "monitor", Namespace: w.Namespace, Generation: 1}, Spec: appsv1.DeploymentSpec{Replicas: &replicas}}
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "monitor", Image: "example.test/monitor:v1.19.0"}}
+	if _, err := w.Ensure(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	res, err = prepare(ctx, w.Pass)
+	if err != nil || res.Reason != "UpgradePausePending" {
+		t.Fatalf("unready submitted Deployment: %+v %v", res, err)
+	}
+	if err := r.client.Get(ctx, client.ObjectKeyFromObject(d), d); err != nil {
+		t.Fatal(err)
+	}
+	d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
+	if err := r.client.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "monitor-rs", Namespace: w.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
+		},
+		Spec: appsv1.ReplicaSetSpec{Template: d.Spec.Template},
+	}
+	if err := r.client.Create(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "monitor-pod", Namespace: w.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))},
+		},
+		Spec: rs.Spec.Template.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	if err := r.client.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	res, err = prepare(ctx, w.Pass)
+	if err != nil || res.Reason != "UpgradePaused" || str(w.Status, "upgrade", "phase") != "Paused" || str(w.Status, "upgrade", "checkpoint", "target") != "central-0" || w.State.Release == nil {
+		t.Fatalf("pause lost its checkpoint: %v %v %v", res, err, w.Status)
+	}
+	report(w.Pass, res, nil)
+	checkCondition(t, w.Status, "Progressing", "False", "UpgradePaused")
+}
+
+func TestPausedIncompatibleProfileDefersConfig(t *testing.T) {
+	r, install := writerFixture(t)
+	r.bundle = contractBundle()
+	w := openPass(t, r, install)
+	w.State.Applied = &model.Snapshot{Bundle: w.Bundle, Config: map[string]any{"namespace": w.Namespace}, ConfigHash: "applied"}
+	w.Paused = true
+	w.Bundle.Version = "v2.0.0"
+	w.Bundle.ProfileID = "other"
+	w.Config["monitor"] = map[string]any{"enabled": true}
+	res, err := prepare(t.Context(), w.Pass)
+	if err != nil || res.Reason != "UpgradePaused" || !strings.Contains(str(w.Status, "upgrade", "message"), "spec.config") || w.Config["monitor"] != nil || w.State.Release != nil || w.store.Exists {
+		t.Fatalf("unsafe edit during pause: %+v %v", res, err)
+	}
+}
+
+func TestAdoptionTransferPrecedesNativeWrites(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	r.bundle = contractBundle()
+	w := openPass(t, r, install)
+	w.Legacy = true
+	w.State.Bindings = []model.Binding{{Node: "host", NodeUID: "node-uid", Address: "192.0.2.1", Mode: "restart"}}
+	w.Bindings = w.State.Bindings
+	a := w.State.Adoption
+	a["sourceHash"] = "hash"
+	a["importedConfig"] = w.Config
+	a["releaseName"], a["releaseNamespace"] = "network", "store"
+	a["detectedVersion"] = w.Bundle.Version
+	a["targetVersion"], a["targetImageDigest"] = w.Bundle.Version, w.Bundle.Digests["kubeovn"]
+	a["configImport"] = map[string]any{"phase": "Succeeded"}
+	w.Status["adoption"] = map[string]any{"detectedVersion": "untrusted"}
+	for _, name := range []string{"ovn-central", "kube-ovn-controller"} {
+		d := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: w.Namespace,
+				Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+				Annotations: map[string]string{"meta.helm.sh/release-name": "network", "meta.helm.sh/release-namespace": "store"},
+			},
+			Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"source": name}}}},
+		}
+		if err := r.client.Create(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		w.State.Source[model.Key("Deployment", d.Namespace, d.Name)] = d.UID
+		if name == "ovn-central" {
+			shared, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.State.SharedTemplate = shared
+		}
+	}
+	if res, err := prepare(ctx, w.Pass); err != nil || !res.Done {
+		t.Fatalf("trusted source not used: %v %v", res, err)
+	}
+	if res, err := beginTransition(ctx, w.Pass); err != nil || !res.Done || a["networkWriteStarted"] == true || w.State.Release != nil {
+		t.Fatalf("premature takeover: %+v %v", res, err)
+	}
+	res, err := r.network(ctx, w.Pass)
+	if err != nil || res.Done || res.Reason != "RecoveryRequired" || !strings.Contains(res.Message, "no stable deployed Helm release") ||
+		a["metadataTransferDone"] == true || len(w.State.Inventory) != 0 {
+		t.Fatalf("unverified Helm source was not blocked before transfer: %+v %v %v", res, err, a)
+	}
+	for _, name := range []string{"ovn-central", "kube-ovn-controller"} {
+		var live appsv1.Deployment
+		if err := r.client.Get(ctx, client.ObjectKey{Name: name, Namespace: w.Namespace}, &live); err != nil {
+			t.Fatal(err)
+		}
+		if live.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
+			live.Annotations["meta.helm.sh/release-name"] != "network" ||
+			live.Annotations["meta.helm.sh/release-namespace"] != "store" ||
+			live.Spec.Template.Labels["source"] != name {
+			t.Fatalf("blocked transfer changed Helm source %s: %+v", name, live)
+		}
+	}
+
+	// Resume after the durable version-protection marker while the original
+	// Helm ownership metadata is still present.
+	a["networkWriteStarted"] = true
+	res, err = r.network(ctx, w.Pass)
+	if err != nil || !res.Changed || a["metadataTransferDone"] != true || str(a, "lastCheckpoint") != "ApplyPending" || len(w.State.Inventory) != 0 {
+		t.Fatalf("transfer order: %+v %v %v", res, err, a["lastCheckpoint"])
+	}
+	for _, name := range []string{"ovn-central", "kube-ovn-controller"} {
+		var live appsv1.Deployment
+		if err := r.client.Get(ctx, client.ObjectKey{Name: name, Namespace: w.Namespace}, &live); err != nil {
+			t.Fatal(err)
+		}
+		if live.Labels["app.kubernetes.io/managed-by"] != "kube-ovn-operator" || live.Annotations["meta.helm.sh/release-name"] != "" || live.Spec.Template.Labels["source"] != name {
+			t.Fatalf("first change did not preserve Helm template: %+v", live)
+		}
+	}
+	w.Paused = true
+	res, err = r.network(ctx, w.Pass)
+	if err != nil || res.Reason != "UpgradePaused" || len(w.State.Inventory) != 0 {
+		t.Fatalf("paused takeover started dependencies: %+v %v", res, err)
+	}
+}
+
+func TestTopologyIdentityAndQuorumDuringTransition(t *testing.T) {
+	r, install := writerFixture(t)
+	w := openPass(t, r, install)
+	b := model.Binding{Node: "a", NodeUID: "node-a", Address: "192.0.2.1", StorageID: "disk", NBCID: "NB", SBCID: "SB", NBSID: "nb1", SBSID: "sb1"}
+	w.State.Applied = &model.Snapshot{Bindings: []model.Binding{b}}
+	w.Bindings = []model.Binding{b}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-a"}, Spec: corev1.PodSpec{NodeName: "a"}}
+	w.Pods[0] = pod
+	obs := model.Observation{PodUID: pod.UID, StorageID: "disk", NB: model.Database{Connected: true, CID: "nb", SID: "NB1", Role: "Leader"}, SB: model.Database{Connected: true, CID: "sb", SID: "SB1", Role: "leader"}}
+	w.Observations[0] = obs
+	if !quorum(w.Pass) || !topologyMatches(w.Pass) {
+		t.Fatal("case-only database identity difference rejected")
+	}
+	for _, mutate := range []func(*model.Observation){
+		func(o *model.Observation) { o.PodUID = "other" }, func(o *model.Observation) { o.PodUID = "" }, func(o *model.Observation) { o.StorageID = "other" }, func(o *model.Observation) { o.SB.CID = "other" }, func(o *model.Observation) { o.NB.SID = "other" },
+	} {
+		other := obs
+		mutate(&other)
+		w.Observations[0] = other
+		if topologyMatches(w.Pass) {
+			t.Fatalf("foreign observation matched: %+v", other)
+		}
+	}
+	w.Observations[0] = obs
+	w.Bindings[0].NodeUID = "changed"
+	if topologyMatches(w.Pass) {
+		t.Fatal("Node UID change ignored")
+	}
+	w.Bindings[0] = b
+	pod.Spec.NodeName = "other"
+	if topologyMatches(w.Pass) {
+		t.Fatal("foreign Pod placement accepted")
+	}
+	pod.Spec.NodeName = "a"
+	w.State.Move["slot"] = "central-0"
+	w.Managed = false
+	obs.SB.Connected = false
+	w.Observations[0] = obs
+	report(w.Pass, model.Result{Reason: "ReconciliationPaused"}, nil)
+	checkCondition(t, w.Status, "CentralTopologyConsistent", "False", "TopologyTransition")
+	checkCondition(t, w.Status, "Degraded", "True", "CentralQuorumLost")
+	checkCondition(t, w.Status, "ReconciliationPaused", "False", "")
+}
+
+func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	db := &bootstrapDB{}
+	r.db = db
+	r.bundle = contractBundle()
+	w := openPass(t, r, install)
+	w.Legacy = true
+	w.Config["central"] = map[string]any{"replicas": int64(1)}
+	w.State.Bindings = []model.Binding{{
+		Node: "node", NodeUID: "node-uid", Address: "192.0.2.1", Mode: "restart",
+		StartupIPs: []string{"192.0.2.1"}, StorageID: "original-disk", StoragePath: "/etc/origin/ovn", NBCID: "nb", NBSID: "n1", SBCID: "sb", SBSID: "s1",
+	}}
+	w.Bindings = w.State.Bindings
+	w.State.Source[model.Key("Deployment", w.Namespace, "ovn-central")] = "source"
+	w.State.Adoption = map[string]any{
+		"sourceHash": "sourcehash", "importedConfig": w.Config, "configImport": map[string]any{"phase": "Succeeded"},
+		"detectedVersion": w.Bundle.Version, "targetVersion": w.Bundle.Version, "targetImageDigest": w.Bundle.Digests["kubeovn"],
+		"transferStarted": true, "networkWriteStarted": true, "metadataTransferDone": true, "scaleWriteStarted": true,
+		"currentMember": "central-0", "lastCheckpoint": "StartPending", "phase": "MigratingCentral", "sharedReplicasTarget": int64(0),
+	}
+	if res, err := prepare(ctx, w.Pass); err != nil || !res.Done {
+		t.Fatalf("prepare: %+v %v", res, err)
+	}
+	if res, err := beginTransition(ctx, w.Pass); err != nil || !res.Done {
+		t.Fatalf("begin: %+v %v", res, err)
+	}
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: w.Namespace, Name: model.CentralName(0)}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.1"}}
+	if err := r.client.Create(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	w.ServiceIPs = []string{svc.Spec.ClusterIP}
+	d, err := render.Central(w.RenderInput, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Ensure(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	request := installationFor(t, r.client)
+	section(request.Object, "spec")["upgrade"] = map[string]any{"paused": true}
+	request.SetGeneration(2)
+	if err := r.client.Update(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	r.bundle.Version = "v1.19.0"
+	r.bundle.Digests["kubeovn"] = "sha256:" + strings.Repeat("d", 64)
+	updates := 0
+	r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if err := c.Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if dep, ok := obj.(*appsv1.Deployment); ok {
+				updates++
+				if *dep.Spec.Replicas != 1 || dep.Labels["app.kubernetes.io/version"] != "v1.18.0" {
+					t.Fatalf("changed recorded activation: replicas=%d labels=%v", *dep.Spec.Replicas, dep.Labels)
+				}
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+	})
+	lost := openPass(t, r, request)
+	if _, err := r.step(ctx, lost); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected lost activation response, got %v", err)
+	}
+	restarted := openPass(t, r, request)
+	if restarted.State.Pending == nil {
+		t.Fatal("activation intent lost")
+	}
+	result, err := r.step(ctx, restarted)
+	if err != nil || result.Reason != "UpgradePausePending" || str(restarted.State.Adoption, "lastCheckpoint") != "VerifyingMember" || updates != 1 || db.inspections != 1 {
+		t.Fatalf("repeated activation: %+v %v, updates=%d inspections=%d checkpoint=%v", result, err, updates, db.inspections, restarted.State.Adoption["lastCheckpoint"])
+	}
+}
+
+func TestDeletionRequiresSettledIntentAndSuccessfulCleanup(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	w := openPass(t, r, install)
+	o := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "lost-response", Namespace: w.Namespace}}
+	if _, err := w.Ensure(ctx, o); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if err := r.client.Delete(ctx, install); err != nil {
+		t.Fatal(err)
+	}
+	deleting := installationFor(t, r.client)
+	saved := openPass(t, r, deleting)
+	if saved.State.Pending == nil {
+		t.Fatal("expected pending create")
+	}
+	if _, err := r.finish(ctx, saved, model.Result{Done: true, Reason: "CleanupBlocked"}, errors.New("blocked")); err == nil {
+		t.Fatal("cleanup error lost")
+	}
+	if !reflect.DeepEqual(installationFor(t, r.client).GetFinalizers(), []string{model.Finalizer}) {
+		t.Fatal("premature finalization")
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []client.Object{model.Installation(), &corev1.ConfigMap{}} {
+		key := client.ObjectKey{Name: model.Name}
+		if _, ok := target.(*corev1.ConfigMap); ok {
+			key = client.ObjectKeyFromObject(o)
+		}
+		if err := r.client.Get(ctx, key, target); !apierrors.IsNotFound(err) {
+			t.Fatalf("%T after cleanup: %v", target, err)
+		}
+	}
+}
+
+func TestUninstallConflictRetainsFinalizer(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	w := openPass(t, r, install)
+	o := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: w.Namespace}}
+	if err := r.client.Create(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	key := model.Key("ConfigMap", o.Namespace, o.Name)
+	w.State.Inventory[key] = model.Entry{Kind: "ConfigMap", APIVersion: "v1", Name: o.Name, Namespace: o.Namespace, UID: o.UID}
+	if err := w.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.client.Delete(ctx, install); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}); err == nil {
+		t.Fatal("unowned target should block")
+	}
+	current := installationFor(t, r.client)
+	reason, _, _ := unstructured.NestedString(current.Object, "status", "uninstall", "reason")
+	if reason != "CleanupBlocked" || len(current.GetFinalizers()) == 0 {
+		t.Fatalf("blocked uninstall: %v", current)
+	}
+}

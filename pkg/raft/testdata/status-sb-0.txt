@@ -1,0 +1,22 @@
+65aa
+Name: OVN_Southbound
+Cluster ID: 6d1f (6d1f7ca1-e249-4efd-bb9e-47ee16033437)
+Server ID: 65aa (65aa1ee3-63fa-40df-8117-50d104bb3000)
+Address: tcp:127.0.0.1:54083
+Status: cluster member
+Role: leader
+Term: 1
+Leader: self
+Vote: self
+
+Last Election won: 946 ms ago
+Election timer: 5000
+Log: [2, 5]
+Entries not yet committed: 0
+Entries not yet applied: 0
+Connections: <-c8f1 ->c8f1 <-5077 ->5077
+Disconnections: 0
+Servers:
+    5077 (5077 at tcp:127.0.0.3:54083) next_index=5 match_index=4 last msg 501 ms ago
+    c8f1 (c8f1 at tcp:127.0.0.2:54083) next_index=5 match_index=4 last msg 505 ms ago
+    65aa (65aa at tcp:127.0.0.1:54083) (self) next_index=2 match_index=4

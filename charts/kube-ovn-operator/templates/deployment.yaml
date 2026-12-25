@@ -1,0 +1,100 @@
+{{- $strategyType := required "operator.strategy.type is required" .Values.operator.strategy.type -}}
+{{- if not (or (eq $strategyType "RollingUpdate") (eq $strategyType "Recreate")) -}}
+{{- fail (printf "operator.strategy.type must be RollingUpdate or Recreate, got %q" $strategyType) -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kubeovn-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: {{ $strategyType }}
+    {{- if and (eq $strategyType "RollingUpdate") .Values.operator.strategy.rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml .Values.operator.strategy.rollingUpdate | nindent 6 }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "kubeovn-operator.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kubeovn-operator.podLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "kubeovn-operator.serviceAccountName" . }}
+      {{- with .Values.operator.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      priorityClassName: system-cluster-critical
+      securityContext:
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.operator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: operator
+          image: {{ include "kubeovn-operator.image" . | quote }}
+          imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
+          args:
+            - --namespace=$(POD_NAMESPACE)
+            - --webhook-cert-dir=/etc/webhook
+            - --webhook-port=9443
+            - --health-probe-bind-address=:8081
+            - --leader-elect=true
+            - --bundle=/etc/kube-ovn-operator/bundle.json
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: webhook
+              containerPort: 9443
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+              scheme: HTTP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+              scheme: HTTP
+          {{- with .Values.operator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: webhook-certs
+              mountPath: /etc/webhook
+              readOnly: true
+      volumes:
+        - name: webhook-certs
+          secret:
+            secretName: {{ include "kubeovn-operator.webhookSecretName" . }}
+            defaultMode: 0440

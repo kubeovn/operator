@@ -1,0 +1,90 @@
+{{- if .Values.cluster.create }}
+{{- if not .Values.cluster.spec }}
+{{- fail "cluster.spec is required when cluster.create is true" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kubeovn-operator.fullname" . }}-cluster-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook-weight: "-10"
+data:
+  installation.yaml: |
+    apiVersion: operator.kubeovn.io/v1alpha1
+    kind: KubeOVNInstallation
+    metadata:
+      name: cluster
+    spec:
+      {{- toYaml .Values.cluster.spec | nindent 6 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "kubeovn-operator.fullname" . }}-cluster-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook-weight: "0"
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "kubeovn-operator.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: cluster-init
+    spec:
+      serviceAccountName: {{ include "kubeovn-operator.serviceAccountName" . }}
+      {{- with .Values.operator.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      restartPolicy: Never
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      priorityClassName: system-cluster-critical
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.operator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: init
+          image: {{ include "kubeovn-operator.image" . | quote }}
+          imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
+          args:
+            - init
+            - --file=/etc/kube-ovn-operator/installation.yaml
+          {{- with .Values.operator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: installation
+              mountPath: /etc/kube-ovn-operator
+              readOnly: true
+      volumes:
+        - name: installation
+          configMap:
+            name: {{ include "kubeovn-operator.fullname" . }}-cluster-init
+{{- end }}

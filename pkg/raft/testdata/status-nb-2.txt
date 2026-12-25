@@ -1,0 +1,21 @@
+a143
+Name: OVN_Northbound
+Cluster ID: 3f82 (3f82a62a-547d-4963-8ebf-978e57c19653)
+Server ID: a143 (a143cfb1-869f-429d-9f71-013aee998e3b)
+Address: tcp:127.0.0.3:35051
+Status: cluster member
+Role: follower
+Term: 1
+Leader: 38ab
+Vote: unknown
+
+Election timer: 5000
+Log: [2, 5]
+Entries not yet committed: 0
+Entries not yet applied: 0
+Connections: ->0000 ->03fc <-38ab <-03fc
+Disconnections: 0
+Servers:
+    38ab (38ab at tcp:127.0.0.1:35051) last msg 506 ms ago
+    a143 (a143 at tcp:127.0.0.3:35051) (self)
+    03fc (03fc at tcp:127.0.0.2:35051) last msg 506 ms ago

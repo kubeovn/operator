@@ -1,0 +1,9 @@
+/bin/
+/dist/
+/coverage.out
+*.test
+*.prof
+.DS_Store
+.idea/
+/bundle.json
+/ovn-schemas/

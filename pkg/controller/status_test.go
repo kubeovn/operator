@@ -1,0 +1,185 @@
+package controller
+
+import (
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/kubeovn/kube-ovn-operator/pkg/model"
+)
+
+func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
+	ctx := t.Context()
+	reconciler, obj := writerFixture(t)
+	w, err := reconciler.open(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Bundle = contractBundle()
+	w.Now = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	binding := model.Binding{Node: "node-a", NodeUID: "uid-a", Address: "192.0.2.10", NBCID: "nb", SBCID: "sb", NBSID: "n1", SBSID: "s1"}
+	w.State.Bindings = []model.Binding{binding}
+	if result, err := commit(ctx, w.Pass); err != nil || !result.Done || !result.Changed {
+		t.Fatalf("first commit: %+v %v", result, err)
+	}
+
+	// Drop the status response, then reconstruct a fresh pass from just the journal.
+	next, err := reconciler.open(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Bundle = w.Bundle
+	projectSnapshot(next.Pass)
+	if next.Status["appliedRevision"] != int64(1) || str(next.Status, "bootstrap", "phase") != "Completed" {
+		t.Fatalf("status after handover: %v", next.Status)
+	}
+	if result, err := commit(ctx, next.Pass); err != nil || result.Changed {
+		t.Fatalf("duplicate commit: %+v %v", result, err)
+	}
+	next.Config["controller"] = map[string]any{"replicas": int64(2)}
+	startUpgrade(next.Pass, false)
+	if _, err := commit(ctx, next.Pass); err != nil {
+		t.Fatal(err)
+	}
+	if next.State.Applied.Revision != 2 || next.State.Applied.TopologyRevision != 1 {
+		t.Fatal("configuration changed the topology revision")
+	}
+	completed := str(next.Status, "upgrade", "completedTime")
+	if completed == "" {
+		t.Fatal("missing completion timestamp")
+	}
+	next.State.Bindings[0].Node = "node-b"
+	next.State.Bindings[0].NodeUID = "uid-b"
+	next.State.Bindings[0].Address = "192.0.2.11"
+	next.Now = next.Now.Add(time.Hour)
+	if _, err := commit(ctx, next.Pass); err != nil {
+		t.Fatal(err)
+	}
+	if next.State.Applied.Revision != 3 || next.State.Applied.TopologyRevision != 2 || str(next.Status, "upgrade", "completedTime") != completed {
+		t.Fatal("member replacement must not complete another release upgrade")
+	}
+}
+
+func TestAvailabilityRequiresBothLeadersAndNodeDataplane(t *testing.T) {
+	r, obj := writerFixture(t)
+	w, err := r.open(t.Context(), obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Bindings = []model.Binding{{Node: "a", NBCID: "nb", SBCID: "sb", NBSID: "n1", SBSID: "s1"}}
+	w.State.Applied = &model.Snapshot{Bindings: w.Bindings}
+	w.Pods[0] = &corev1.Pod{Spec: corev1.PodSpec{NodeName: "a"}}
+	db := model.Observation{
+		NB: model.Database{Connected: true, CID: "nb", SID: "n1", Role: "leader"},
+		SB: model.Database{Connected: true, CID: "sb", SID: "s1", Role: "leader"},
+	}
+	w.Observations[0] = db
+	var workloads []any
+	for _, name := range []string{"kube-ovn-controller", "ovs-ovn", "kube-ovn-cni"} {
+		workloads = append(workloads, map[string]any{"name": name, "ready": int64(1), "desired": int64(1)})
+	}
+	w.Status["components"] = workloads
+	check := func(available, degraded string) {
+		t.Helper()
+		report(w.Pass, model.Result{Done: true}, nil)
+		conditions, _, err := unstructured.NestedSlice(w.Status, "conditions")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]any{}
+		for _, c := range conditions {
+			v := c.(map[string]any)
+			got[v["type"].(string)] = v["status"]
+		}
+		if got["Available"] != available || got["Degraded"] != degraded {
+			t.Fatalf("conditions = %+v", got)
+		}
+	}
+	check("True", "False")
+	db.SB.Role = "candidate"
+	w.Observations[0] = db
+	check("False", "True")
+	db.SB.Role = "leader"
+	w.Observations[0] = db
+	cni := workloads[2].(map[string]any)
+	cni["desired"], cni["ready"] = int64(0), int64(0)
+	check("False", "False")
+}
+
+func TestCoreAvailableChecksEveryOVSGroup(t *testing.T) {
+	type workload struct {
+		name           string
+		desired, ready int64
+	}
+	tests := []struct {
+		name string
+		ovs  []workload
+		want bool
+	}{
+		{
+			name: "both OVS groups ready",
+			ovs:  []workload{{"ovs-ovn", 2, 2}, {"ovs-ovn-dpdk", 2, 2}},
+			want: true,
+		},
+		{
+			name: "both OVS groups ready in reverse order",
+			ovs:  []workload{{"ovs-ovn-dpdk", 2, 2}, {"ovs-ovn", 2, 2}},
+			want: true,
+		},
+		{
+			name: "first OVS group partially ready",
+			ovs:  []workload{{"ovs-ovn", 2, 1}, {"ovs-ovn-dpdk", 2, 2}},
+			want: false,
+		},
+		{
+			name: "second OVS group partially ready",
+			ovs:  []workload{{"ovs-ovn-dpdk", 2, 1}, {"ovs-ovn", 2, 2}},
+			want: false,
+		},
+		{
+			name: "zero-desired OVS group is ignored",
+			ovs:  []workload{{"ovs-ovn", 0, 0}, {"ovs-ovn-dpdk", 2, 2}},
+			want: true,
+		},
+		{
+			name: "zero-desired OVS group is ignored in reverse order",
+			ovs:  []workload{{"ovs-ovn-dpdk", 0, 0}, {"ovs-ovn", 2, 2}},
+			want: true,
+		},
+		{
+			name: "all OVS groups have zero desired replicas",
+			ovs:  []workload{{"ovs-ovn", 0, 0}, {"ovs-ovn-dpdk", 0, 0}},
+			want: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			components := []any{
+				map[string]any{"name": "kube-ovn-controller", "desired": int64(1), "ready": int64(1)},
+				map[string]any{"name": "kube-ovn-cni", "desired": int64(1), "ready": int64(1)},
+			}
+			for _, ovs := range test.ovs {
+				components = append(components, map[string]any{"name": ovs.name, "desired": ovs.desired, "ready": ovs.ready})
+			}
+			p := &model.Pass{Status: map[string]any{"components": components}}
+			if got := coreAvailable(p); got != test.want {
+				t.Fatalf("coreAvailable() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestPausedUpgradeRetainsInstalledProfile(t *testing.T) {
+	p := &model.Pass{Installation: model.Installation(), State: model.NewState("id"), Status: map[string]any{}, Paused: true, Managed: true}
+	p.Installation.SetGeneration(5)
+	p.Bundle = contractBundle()
+	p.State.Applied = &model.Snapshot{Bundle: p.Bundle, Revision: 3, ConfigHash: "old"}
+	p.Bundle.Version = "v1.99.0"
+	projectSnapshot(p)
+	pauseRelease(p)
+	if str(p.Status, "upgrade", "phase") != "Paused" || p.Status["currentVersion"] != p.State.Applied.Bundle.Version || p.Status["appliedRevision"] != int64(3) {
+		t.Fatalf("lost installed profile: %v", p.Status)
+	}
+}

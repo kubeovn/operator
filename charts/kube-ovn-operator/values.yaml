@@ -1,0 +1,20 @@
+# The Chart installs only the Kube-OVN Operator management plane.
+# Create KubeOVNInstallation/cluster separately or set cluster.create to true.
+
+operator:
+  image:
+    repository: registry.alauda.io/kubeovn/kube-ovn-operator
+    tag: ""
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+  nodeSelector: {}
+  resources: {}
+  tolerations: []
+  strategy:
+    type: RollingUpdate
+
+cluster:
+  # Create KubeOVNInstallation/cluster once with a post-install hook.
+  # This never templates Kube-OVN operand workloads.
+  create: false
+  spec: {}
