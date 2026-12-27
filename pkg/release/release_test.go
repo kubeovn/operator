@@ -30,9 +30,9 @@ func testBundle() model.Bundle {
 			ComponentNatGateway: testDigest("b"),
 			ComponentDPDK:       testDigest("c"),
 		},
-		Architectures: []string{"amd64", "arm64"},
-		UpgradeFrom:   []string{"v1.17.2"},
-		AdoptFrom:     []string{"v1.16.21", "v1.18.0"},
+		Architectures:       []string{"amd64", "arm64"},
+		UpgradeFrom:         []string{"v1.17.2"},
+		MinimumAdoptVersion: "v1.16.23",
 	}
 }
 
@@ -64,7 +64,7 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
   },
   "architectures": ["ARM64", "amd64", "amd64"],
   "upgradeFrom": ["v1.17.2", "v1.17.2"],
-  "adoptFrom": ["v1.18.0", "v1.16.21"]
+  "minimumAdoptVersion": " v1.16.23 "
 }`
 	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
@@ -82,8 +82,8 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
 	if !slices.Equal(bundle.UpgradeFrom, []string{"v1.17.2"}) {
 		t.Fatalf("upgradeFrom = %v", bundle.UpgradeFrom)
 	}
-	if !slices.Equal(bundle.AdoptFrom, []string{"v1.16.21", "v1.18.0"}) {
-		t.Fatalf("adoptFrom = %v", bundle.AdoptFrom)
+	if bundle.MinimumAdoptVersion != "v1.16.23" {
+		t.Fatalf("minimumAdoptVersion = %q", bundle.MinimumAdoptVersion)
 	}
 
 	yamlPath := filepath.Join(directory, "bundle.yaml")
@@ -115,6 +115,7 @@ func TestDecodeRejectsUnsafeBundleInputs(t *testing.T) {
 	}{
 		{name: "empty", raw: " \n"},
 		{name: "unknown field", raw: strings.Replace(string(validJSON), `{`, `{"unexpected":true,`, 1)},
+		{name: "obsolete adoption list", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"adoptFrom":["v1.16.23"]`, 1)},
 		{name: "trailing document", raw: string(validJSON) + "\n" + string(validJSON)},
 		{name: "missing version", raw: strings.Replace(string(validJSON), `"version":"v1.18.0",`, ``, 1)},
 		{name: "missing digest", raw: strings.Replace(string(validJSON), `"dpdk":"`+testDigest("c")+`"`, `"dpdk":""`, 1)},
@@ -122,6 +123,11 @@ func TestDecodeRejectsUnsafeBundleInputs(t *testing.T) {
 		{name: "unknown digest", raw: strings.Replace(string(validJSON), `"dpdk":`, `"unknown":`, 1)},
 		{name: "empty architectures", raw: strings.Replace(string(validJSON), `"architectures":["amd64","arm64"]`, `"architectures":[]`, 1)},
 		{name: "whitespace version", raw: strings.Replace(string(validJSON), `"version":"v1.18.0"`, `"version":"v1.18.0 bad"`, 1)},
+		{name: "non-semantic minimum adoption version", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.16"`, 1)},
+		{name: "prerelease minimum adoption version", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.16.23-rc.1"`, 1)},
+		{name: "minimum adoption version newer than target", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.19.0"`, 1)},
+		{name: "non-semantic adoption target", raw: strings.Replace(string(validJSON), `"version":"v1.18.0"`, `"version":"dev"`, 1)},
+		{name: "whitespace minimum adoption version", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.16.23 bad"`, 1)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -244,19 +250,33 @@ func TestValidateChecksNodeArchitectures(t *testing.T) {
 func TestValidateAdoptionQualification(t *testing.T) {
 	bundle := testBundle()
 	nodes := testNodes("amd64")
-	for _, source := range []string{"v1.16.21", "v1.18.0"} {
+	for _, source := range []string{"v1.16.23", "v1.17.5", "v1.18.0"} {
 		if err := Validate(bundle, nil, source, nodes); err != nil {
 			t.Fatalf("Validate(adopt %s) error = %v", source, err)
 		}
 	}
-	if err := Validate(bundle, nil, "v1.16.20", nodes); !errors.Is(err, ErrUnsupportedReleaseProfile) {
-		t.Fatalf("Validate(unqualified adoption) error = %v", err)
+	for _, tc := range []struct{ source, reason string }{
+		{"v1.16.22", `older than minimumAdoptVersion="v1.16.23"`},
+		{"v1.17.5-rc.1", "stable semantic version"},
+		{"unknown", "stable semantic version"},
+		{"v1.19.0", `downgrade to "v1.18.0"`},
+	} {
+		err := Validate(bundle, nil, tc.source, nodes)
+		var profile *ProfileError
+		if !errors.Is(err, ErrUnsupportedReleaseProfile) || !errors.As(err, &profile) ||
+			profile.Field != "source.version" || profile.Value != tc.source || !strings.Contains(profile.Message, tc.reason) {
+			t.Errorf("Validate(adopt %q) = %v, want source.version error containing %q", tc.source, err, tc.reason)
+		}
 	}
 
-	downgrade := bundle
-	downgrade.AdoptFrom = []string{"v1.19.0"}
-	if err := Validate(downgrade, nil, "v1.19.0", nodes); err == nil || !strings.Contains(err.Error(), "downgrade") {
-		t.Fatalf("Validate(adoption downgrade) error = %v", err)
+	noAdoption := bundle
+	noAdoption.MinimumAdoptVersion = ""
+	if err := Validate(noAdoption, nil, "", nodes); err != nil {
+		t.Fatalf("Validate(install without minimum) error = %v", err)
+	}
+	if err := Validate(noAdoption, nil, "v1.18.0", nodes); !errors.Is(err, ErrUnsupportedReleaseProfile) ||
+		!strings.Contains(err.Error(), "minimumAdoptVersion is unset") {
+		t.Fatalf("Validate(adoption without minimum) error = %v", err)
 	}
 }
 

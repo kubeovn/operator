@@ -307,8 +307,8 @@ func newAdoptionFixture(t *testing.T, voters int) *adoptionFixture {
 			"natGw":   "sha256:" + strings.Repeat("3", 64),
 			"dpdk":    "sha256:" + strings.Repeat("4", 64),
 		},
-		Architectures: []string{"amd64"},
-		AdoptFrom:     []string{testSourceVersion, testTargetVersion},
+		Architectures:       []string{"amd64"},
+		MinimumAdoptVersion: testSourceVersion,
 	}
 
 	installation := model.Installation()

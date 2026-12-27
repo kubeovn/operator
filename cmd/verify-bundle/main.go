@@ -91,7 +91,10 @@ func printUsage(w io.Writer) {
 }
 
 func crossVersionSources(bundle model.Bundle) ([]string, error) {
-	versions := slices.Concat([]string{bundle.Version}, bundle.UpgradeFrom, bundle.AdoptFrom)
+	versions := slices.Concat([]string{bundle.Version}, bundle.UpgradeFrom)
+	if bundle.MinimumAdoptVersion != "" {
+		versions = append(versions, bundle.MinimumAdoptVersion)
+	}
 	sources := slices.DeleteFunc(versions, func(version string) bool { return version == bundle.Version })
 	if len(sources) == 0 {
 		return nil, nil

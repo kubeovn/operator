@@ -177,12 +177,17 @@ func WriteFile(path string, bundle model.Bundle) error {
 
 // Normalize validates a bundle and returns its canonical immutable copy.
 func Normalize(bundle model.Bundle) (model.Bundle, error) {
+	return normalize(bundle, "")
+}
+
+func normalize(bundle model.Bundle, source string) (model.Bundle, error) {
 	out := model.Bundle{
-		OperatorVersion:  strings.TrimSpace(bundle.OperatorVersion),
-		Version:          strings.TrimSpace(bundle.Version),
-		TemplateRevision: strings.TrimSpace(bundle.TemplateRevision),
-		ProfileID:        strings.TrimSpace(bundle.ProfileID),
-		Digests:          maps.Clone(bundle.Digests),
+		OperatorVersion:     strings.TrimSpace(bundle.OperatorVersion),
+		Version:             strings.TrimSpace(bundle.Version),
+		TemplateRevision:    strings.TrimSpace(bundle.TemplateRevision),
+		ProfileID:           strings.TrimSpace(bundle.ProfileID),
+		MinimumAdoptVersion: strings.TrimSpace(bundle.MinimumAdoptVersion),
+		Digests:             maps.Clone(bundle.Digests),
 	}
 	for _, field := range []struct {
 		path  string
@@ -213,10 +218,48 @@ func Normalize(bundle model.Bundle) (model.Bundle, error) {
 	if out.UpgradeFrom, err = cleanValues("upgradeFrom", bundle.UpgradeFrom, false); err != nil {
 		return model.Bundle{}, err
 	}
-	if out.AdoptFrom, err = cleanValues("adoptFrom", bundle.AdoptFrom, false); err != nil {
+	if err := validateAdoption(out, source); err != nil {
 		return model.Bundle{}, err
 	}
 	return out, nil
+}
+
+func validateAdoption(bundle model.Bundle, source string) error {
+	minimum, target := bundle.MinimumAdoptVersion, bundle.Version
+	if minimum == "" {
+		if source != "" {
+			return profileError("source.version", source, "adoption is disabled because minimumAdoptVersion is unset")
+		}
+		return nil
+	}
+	if hasControlOrSpace(minimum) {
+		return profileError("minimumAdoptVersion", minimum, "must not contain whitespace or control characters")
+	}
+	minimumVersion, err := utilversion.ParseSemantic(minimum)
+	if err != nil || minimumVersion.PreRelease() != "" {
+		return profileError("minimumAdoptVersion", minimum, "must be a stable semantic version")
+	}
+	targetVersion, err := utilversion.ParseSemantic(target)
+	if err != nil {
+		return profileError("version", target, "must be a semantic version when minimumAdoptVersion is set")
+	}
+	if targetVersion.LessThan(minimumVersion) {
+		return profileError("minimumAdoptVersion", minimum, fmt.Sprintf("must not be newer than version=%q", target))
+	}
+	if source == "" {
+		return nil
+	}
+	sourceVersion, err := utilversion.ParseSemantic(source)
+	if err != nil || sourceVersion.PreRelease() != "" {
+		return profileError("source.version", source, "must be a stable semantic version")
+	}
+	if sourceVersion.LessThan(minimumVersion) {
+		return profileError("source.version", source, fmt.Sprintf("older than minimumAdoptVersion=%q", minimum))
+	}
+	if targetVersion.LessThan(sourceVersion) {
+		return profileError("source.version", source, fmt.Sprintf("component downgrade to %q is not allowed", target))
+	}
+	return nil
 }
 
 func normalizeDigests(bundle *model.Bundle) error {
@@ -381,27 +424,20 @@ func imageError(field, value, message string) error {
 // Validate checks the release profile against all supplied Nodes, the last
 // committed snapshot and, during adoption, the detected source version.
 func Validate(bundle model.Bundle, previous *model.Snapshot, source string, nodes []corev1.Node) error {
-	current, err := Normalize(bundle)
+	source = strings.TrimSpace(source)
+	current, err := normalize(bundle, source)
 	if err != nil {
 		return err
 	}
 	if err := validateNodeArchitectures(current, nodes); err != nil {
 		return err
 	}
-	source = strings.TrimSpace(source)
 	if previous != nil {
 		if err := validatePreviousBundle(previous.Bundle); err != nil {
 			return err
 		}
-	}
-	if source != "" {
-		if err := validateAdoption(current, source); err != nil {
-			return err
-		}
-	}
-	if previous != nil && source == "" {
-		if err := validateTransition(previous.Bundle, current); err != nil {
-			return err
+		if source == "" {
+			return validateTransition(previous.Bundle, current)
 		}
 	}
 	return nil
@@ -436,16 +472,6 @@ func validateNodeArchitectures(bundle model.Bundle, nodes []corev1.Node) error {
 		}
 	}
 	return nil
-}
-
-func validateAdoption(bundle model.Bundle, source string) error {
-	if !slices.Contains(bundle.AdoptFrom, source) {
-		return profileError("adoptFrom", source, "source version is not qualified for adoption")
-	}
-	if source == bundle.Version {
-		return nil
-	}
-	return ensureForwardVersion("adoptFrom", source, bundle.Version)
 }
 
 func validateTransition(previous, current model.Bundle) error {

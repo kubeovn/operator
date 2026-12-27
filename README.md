@@ -77,7 +77,9 @@ helm template kube-ovn-operator ./charts/kube-ovn-operator \
 
 The image must contain one qualified release bundle at `/etc/kube-ovn-operator/bundle.json`. `bundle.json` is not committed to this repository because component versions, image digests, and compatibility ranges belong to a release build.
 
-Required fields are `operatorVersion`, `version`, `templateRevision`, `profileID`, `digests`, and `architectures`. `digests` must contain lowercase `sha256` digests for `kubeovn`, `natGw`, and `dpdk`. Optional arrays `upgradeFrom` and `adoptFrom` declare the source versions admitted by that bundle. Cross-version qualification is offline and never inferred at runtime.
+Required fields are `operatorVersion`, `version`, `templateRevision`, `profileID`, `digests`, and `architectures`. `digests` must contain lowercase `sha256` digests for `kubeovn`, `natGw`, and `dpdk`.
+
+The optional `minimumAdoptVersion` is a stable semantic version no newer than `version`. Adoption admits stable Helm source versions from `minimumAdoptVersion` through `version`, inclusive. Omitting it disables adoption. The v1.18.0 baseline sets the minimum to `v1.16.23`. The optional `upgradeFrom` lists exact Operator-managed releases admitted for an upgrade. Version qualification is offline and never inferred at runtime.
 
 ```sh
 go run -mod=readonly ./cmd/verify-bundle bundle.json
@@ -94,7 +96,7 @@ go run -mod=readonly ./cmd/verify-bundle -verify-schema \
   -kube-ovn-dir ../kube-ovn -schema-dir ovn-schemas bundle.json
 ```
 
-This diagnostic checks the target Kube-OVN checkout's NB and SB `libovsdb` models against the source and target schemas. `-kube-ovn-dir` defaults to `../kube-ovn`. `-schema-dir` defaults to `ovn-schemas/` and must contain `<VERSION>/ovn-nb.ovsschema` and `<VERSION>/ovn-sb.ovsschema` for the target `version` and every distinct source in `upgradeFrom` and `adoptFrom`. A model mismatch indicates a possible transient wait during a mixed-version rollout. It does not prove end-to-end compatibility or show that qualification is impossible. Add a source version only after qualifying storage compatibility, client behavior, mixed-version rollout, and readiness with the actual images.
+This diagnostic checks the target Kube-OVN checkout's NB and SB `libovsdb` models against the source and target schemas. `-kube-ovn-dir` defaults to `../kube-ovn`. `-schema-dir` defaults to `ovn-schemas/` and must contain `<VERSION>/ovn-nb.ovsschema` and `<VERSION>/ovn-sb.ovsschema` for the target `version`, `minimumAdoptVersion` when set, and every `upgradeFrom` source. A model mismatch indicates a possible transient wait during a mixed-version rollout. The boundary check does not prove compatibility across the full admitted adoption range. Raise `minimumAdoptVersion` or add explicit upgrade sources only after qualifying storage compatibility, client behavior, mixed-version rollout, readiness, and the actual images.
 
 ## Install the management plane
 

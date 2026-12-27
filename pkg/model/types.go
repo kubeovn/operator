@@ -38,14 +38,14 @@ func SlotName(i int) string    { return fmt.Sprintf("central-%d", i) }
 func CentralName(i int) string { return fmt.Sprintf("ovn-central%d", i+1) }
 
 type Bundle struct {
-	OperatorVersion  string            `json:"operatorVersion"`
-	Version          string            `json:"version"`
-	TemplateRevision string            `json:"templateRevision"`
-	ProfileID        string            `json:"profileID"`
-	Digests          map[string]string `json:"digests"` // kubeovn, natGw, dpdk
-	Architectures    []string          `json:"architectures"`
-	UpgradeFrom      []string          `json:"upgradeFrom,omitempty"`
-	AdoptFrom        []string          `json:"adoptFrom,omitempty"`
+	OperatorVersion     string            `json:"operatorVersion"`
+	Version             string            `json:"version"`
+	TemplateRevision    string            `json:"templateRevision"`
+	ProfileID           string            `json:"profileID"`
+	Digests             map[string]string `json:"digests"` // kubeovn, natGw, dpdk
+	Architectures       []string          `json:"architectures"`
+	UpgradeFrom         []string          `json:"upgradeFrom,omitempty"`
+	MinimumAdoptVersion string            `json:"minimumAdoptVersion,omitempty"`
 }
 type Binding struct {
 	Node                            string

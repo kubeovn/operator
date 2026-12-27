@@ -23,20 +23,20 @@ func TestCrossVersionSources(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "sorted and deduplicated from both lists",
+			name: "minimum adoption boundary and upgrade sources",
 			bundle: model.Bundle{
-				Version:     "v1.18.0",
-				UpgradeFrom: []string{"v1.17.5", "v1.18.0", "v1.17.5"},
-				AdoptFrom:   []string{"v1.16.21", "v1.17.5", "v1.18.0"},
+				Version:             "v1.18.0",
+				UpgradeFrom:         []string{"v1.17.5", "v1.18.0", "v1.17.5"},
+				MinimumAdoptVersion: "v1.16.23",
 			},
-			want: []string{"v1.16.21", "v1.17.5"},
+			want: []string{"v1.16.23", "v1.17.5"},
 		},
 		{
 			name: "same version only",
 			bundle: model.Bundle{
-				Version:     "v1.18.0",
-				UpgradeFrom: []string{"v1.18.0"},
-				AdoptFrom:   []string{"v1.18.0"},
+				Version:             "v1.18.0",
+				UpgradeFrom:         []string{"v1.18.0"},
+				MinimumAdoptVersion: "v1.18.0",
 			},
 		},
 		{name: "no declarations", bundle: model.Bundle{Version: "v1.18.0"}},
@@ -44,24 +44,24 @@ func TestCrossVersionSources(t *testing.T) {
 		{
 			name: "opaque target with identical declarations",
 			bundle: model.Bundle{
-				Version:     "dev",
-				UpgradeFrom: []string{"dev"},
-				AdoptFrom:   []string{"dev"},
+				Version:             "dev",
+				UpgradeFrom:         []string{"dev"},
+				MinimumAdoptVersion: "dev",
 			},
 		},
 		{
 			name:    "non-semantic source",
-			bundle:  model.Bundle{Version: "v1.18.0", AdoptFrom: []string{"v1.16"}},
+			bundle:  model.Bundle{Version: "v1.18.0", MinimumAdoptVersion: "v1.16"},
 			wantErr: true,
 		},
 		{
 			name:    "path-like source",
-			bundle:  model.Bundle{Version: "v1.18.0", AdoptFrom: []string{"../v1.16.21"}},
+			bundle:  model.Bundle{Version: "v1.18.0", MinimumAdoptVersion: "../v1.16.23"},
 			wantErr: true,
 		},
 		{
 			name:    "non-semantic target",
-			bundle:  model.Bundle{Version: "development", AdoptFrom: []string{"v1.16.21"}},
+			bundle:  model.Bundle{Version: "development", MinimumAdoptVersion: "v1.16.23"},
 			wantErr: true,
 		},
 	}
@@ -81,7 +81,7 @@ func TestCrossVersionSources(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	t.Run("syntax only", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5"}, []string{"v1.16.21"})
+		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5"}, "v1.16.23")
 		called := false
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			called = true
@@ -100,7 +100,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("opaque version without cross-version sources skips schema inputs", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "dev", nil, nil)
+		bundlePath := writeTestBundle(t, "dev", nil, "")
 		called := false
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			called = true
@@ -120,7 +120,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("same version skips schema inputs", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.18.0"}, []string{"v1.18.0"})
+		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.18.0"}, "v1.18.0")
 		called := false
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			called = true
@@ -137,7 +137,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("cross version invokes helper with sorted distinct sources", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5", "v1.18.0", "v1.17.5"}, []string{"v1.16.21", "v1.17.5"})
+		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5", "v1.18.0", "v1.17.5"}, "v1.16.23")
 		schemaDir := filepath.Join(t.TempDir(), "schemas with space")
 		helperPath, err := filepath.Abs("hack/verify-ovn-schema.go")
 		if err != nil {
@@ -160,7 +160,7 @@ func TestRun(t *testing.T) {
 		}
 		wantArgs := []string{
 			"run", "-mod=readonly", helperPath, schemaDir,
-			"v1.18.0", "v1.16.21", "v1.17.5",
+			"v1.18.0", "v1.16.23", "v1.17.5",
 		}
 		if !slices.Equal(gotArgs, wantArgs) {
 			t.Fatalf("helper args = %v, want %v", gotArgs, wantArgs)
@@ -168,7 +168,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("helper failure is propagated", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5"}, []string{"v1.16.21"})
+		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5"}, "v1.16.23")
 		sentinel := errors.New("schema helper rejected source")
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			return sentinel
@@ -184,7 +184,7 @@ func TestRun(t *testing.T) {
 	})
 }
 
-func writeTestBundle(t *testing.T, version string, upgradeFrom, adoptFrom []string) string {
+func writeTestBundle(t *testing.T, version string, upgradeFrom []string, minimumAdoptVersion string) string {
 	t.Helper()
 	raw, err := json.Marshal(model.Bundle{
 		OperatorVersion:  "v0.1.0",
@@ -196,9 +196,9 @@ func writeTestBundle(t *testing.T, version string, upgradeFrom, adoptFrom []stri
 			"natGw":   "sha256:" + strings.Repeat("b", 64),
 			"dpdk":    "sha256:" + strings.Repeat("c", 64),
 		},
-		Architectures: []string{"amd64"},
-		UpgradeFrom:   upgradeFrom,
-		AdoptFrom:     adoptFrom,
+		Architectures:       []string{"amd64"},
+		UpgradeFrom:         upgradeFrom,
+		MinimumAdoptVersion: minimumAdoptVersion,
 	})
 	if err != nil {
 		t.Fatal(err)

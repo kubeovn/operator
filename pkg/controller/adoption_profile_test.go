@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -76,7 +75,7 @@ func TestAdoptionReducesCentralWhileClientsAreRollingOut(t *testing.T) {
 	r := helmAdoptionFixture(t)
 	// Keep the release constant to isolate the rollout dependency from OVS version pinning.
 	r.bundle.Version = "v1.16.21"
-	r.bundle.AdoptFrom = []string{r.bundle.Version}
+	r.bundle.MinimumAdoptVersion = r.bundle.Version
 	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
 	key := client.ObjectKey{Namespace: "kube-system", Name: "ovn-central"}
 	var endpointsPublished bool
@@ -134,8 +133,8 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 	ctx := t.Context()
 	r := helmAdoptionFixture(t)
 	const sourceVersion = "v1.16.21"
-	if slices.Contains(r.bundle.AdoptFrom, sourceVersion) {
-		t.Fatalf("fixture bundle unexpectedly admits %s", sourceVersion)
+	if r.bundle.MinimumAdoptVersion != "v1.16.23" {
+		t.Fatalf("fixture minimum adoption version = %q", r.bundle.MinimumAdoptVersion)
 	}
 	before := snapshotAdoptionSources(t, r, "kube-system")
 	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
@@ -164,7 +163,7 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 			t.Fatalf("attempt %d: config import phase = %q, want Succeeded", attempt+1, phase)
 		}
 		message := str(status, "adoption", "message")
-		for _, want := range []string{"unsupported release profile", "adoptFrom", sourceVersion, "not qualified for adoption"} {
+		for _, want := range []string{"unsupported release profile", `source.version="` + sourceVersion + `"`, `older than minimumAdoptVersion="v1.16.23"`} {
 			if !strings.Contains(message, want) {
 				t.Fatalf("attempt %d: diagnostic %q lacks %q", attempt+1, message, want)
 			}
@@ -198,7 +197,7 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 	// Correcting the bundle profile admits the same recorded import on the next
 	// pass. The pause keeps the assertion before version pinning and the first
 	// network write while still proving that the corrected bundle can be driven.
-	r.bundle.AdoptFrom = append(r.bundle.AdoptFrom, sourceVersion)
+	r.bundle.MinimumAdoptVersion = sourceVersion
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatalf("corrected bundle Reconcile() error = %v", err)
 	}

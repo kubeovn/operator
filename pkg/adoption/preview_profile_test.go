@@ -60,18 +60,18 @@ func TestPausedPreviewRequiresCompatibleBundle(t *testing.T) {
 		return name
 	}
 
-	f.pass.Bundle.AdoptFrom = []string{"v1.12.0"}
+	f.pass.Bundle.MinimumAdoptVersion = testTargetVersion
 	prepare("UnsupportedReleaseProfile", 0)
-	f.pass.Bundle.AdoptFrom = []string{testSourceVersion}
+	f.pass.Bundle.MinimumAdoptVersion = testSourceVersion
 	first := prepare("UpgradePaused", 1)
 	f.pass.Bundle.Digests["natGw"] = "sha256:" + strings.Repeat("b", 64)
 	second := prepare("UpgradePaused", 2)
 	if first == second {
 		t.Fatal("changing just the NAT image digest reused the stale plan")
 	}
-	f.pass.Bundle.AdoptFrom = []string{"v1.12.0"}
+	f.pass.Bundle.MinimumAdoptVersion = testTargetVersion
 	prepare("UnsupportedReleaseProfile", 2)
-	f.pass.Bundle.AdoptFrom = []string{testSourceVersion}
+	f.pass.Bundle.MinimumAdoptVersion = testSourceVersion
 	if restored := prepare("UpgradePaused", 2); restored != second {
 		t.Fatalf("restored preview = %q, want %q", restored, second)
 	}

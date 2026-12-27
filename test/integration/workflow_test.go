@@ -305,9 +305,9 @@ func workflowBundle() model.Bundle {
 			"natGw":   "sha256:" + strings.Repeat("b", 64),
 			"dpdk":    "sha256:" + strings.Repeat("c", 64),
 		},
-		Architectures: []string{"amd64"},
-		UpgradeFrom:   []string{"v1.17.2"},
-		AdoptFrom:     []string{"v1.18.0"},
+		Architectures:       []string{"amd64"},
+		UpgradeFrom:         []string{"v1.17.2"},
+		MinimumAdoptVersion: "v1.16.23",
 	}
 }
 
