@@ -900,6 +900,27 @@ func TestPinDisableHandlesDeletedMissingAndPartiallyRestoredNodes(t *testing.T) 
 	})
 }
 
+func TestReadVersionPinRetriesConnectionWithinTimeout(t *testing.T) {
+	target := pinTarget("node-a")
+	want := []string{"ovs-vsctl", "--timeout=10", "--retry", "--if-exists", "get", "Open_vSwitch", ".", versionPinExternal}
+	exec := &scriptedExecutor{handle: func(call execCall) (string, string, error) {
+		if !slices.Equal(call.command, want) {
+			t.Fatalf("read pin command = %v, want %v", call.command, want)
+		}
+		return "\"true\"\n", "", nil
+	}}
+	db := &databaseClient{exec: exec}
+	if got, err := db.readVersionPin(t.Context(), target); err != nil || got != "true" {
+		t.Fatalf("read pin = %q, err = %v", got, err)
+	}
+	exec.handle = func(execCall) (string, string, error) {
+		return "", "", context.DeadlineExceeded
+	}
+	if _, err := db.readVersionPin(t.Context(), target); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read pin timeout = %v", err)
+	}
+}
+
 func TestVersionPinCommandsAndValues(t *testing.T) {
 	if got := versionPinCommand("true"); !slices.Equal(got, []string{"ovs-vsctl", "--timeout=10", "set", "Open_vSwitch", ".", versionPinExternal + "=true"}) {
 		t.Fatalf("true command = %v", got)

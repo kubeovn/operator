@@ -121,8 +121,10 @@ func (d *databaseClient) readVersionPin(ctx context.Context, target ovsTarget) (
 	if target.pod == nil || target.container == "" {
 		return "", errors.New("read OVS version pin target: missing Pod or container")
 	}
+	// During a surge rollout the new OVS Pod briefly replaces the shared
+	// db.sock. Retry the connection within the existing read deadline.
 	stdout, err := d.run(ctx, target.pod, target.container,
-		"ovs-vsctl", "--timeout=10", "--if-exists", "get", "Open_vSwitch", ".", versionPinExternal)
+		"ovs-vsctl", "--timeout=10", "--retry", "--if-exists", "get", "Open_vSwitch", ".", versionPinExternal)
 	if err != nil {
 		return "", fmt.Errorf("read OVS version pin on Node %s Pod %s: %w", target.node, target.pod.Name, err)
 	}
