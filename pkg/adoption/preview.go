@@ -179,7 +179,13 @@ func verifyFrozenPreview(ctx context.Context, p *model.Pass) error {
 	if plan.ReleaseName != adoptString(p, "releaseName") || plan.ReleaseNamespace != adoptString(p, "releaseNamespace") {
 		return fmt.Errorf("frozen adoption preview %s/%s does not match the adopted release", namespace, name)
 	}
-	if plan.SourceHash != adoptString(p, "sourceHash") || plan.ConfigHash != adoptString(p, "configHash") {
+	// The plan hash pins the target, which an administrator may have edited
+	// while paused. The import hash pins the original Helm configuration.
+	importedHash, err := canonicalHash(nestedMap(adoptionState(p), adoptionImportedConfig))
+	if err != nil {
+		return err
+	}
+	if plan.SourceHash != adoptString(p, "sourceHash") || importedHash != adoptString(p, "configHash") {
 		return fmt.Errorf("frozen adoption preview %s/%s does not match imported evidence", namespace, name)
 	}
 	return nil

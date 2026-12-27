@@ -148,7 +148,8 @@ func TestPrepareRejectsHelmSourceDriftBeforeTakeover(t *testing.T) {
 	}
 }
 
-func TestSourceDriftPreservesAdminTargetAndImportedConfiguration(t *testing.T) {
+func pausedAdoptionWithEditedTarget(t *testing.T) (*adoptionFixture, *helmimport.Source) {
+	t.Helper()
 	f := newAdoptionFixture(t, 3)
 	stubAdoptionFunctions(t)
 	source := f.helmSource()
@@ -159,12 +160,6 @@ func TestSourceDriftPreservesAdminTargetAndImportedConfiguration(t *testing.T) {
 	if res, err := Prepare(t.Context(), f.pass); err != nil || res.Reason != "UpgradePaused" {
 		t.Fatalf("initial paused Prepare() = %#v, %v", res, err)
 	}
-	originalSourceHash := adoptString(f.pass, "sourceHash")
-	originalConfigHash, err := canonicalHash(nestedMap(adoptionState(f.pass), adoptionImportedConfig))
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	live := model.Installation()
 	if err := f.client.Get(t.Context(), client.ObjectKey{Name: model.Name}, live); err != nil {
 		t.Fatal(err)
@@ -184,6 +179,45 @@ func TestSourceDriftPreservesAdminTargetAndImportedConfiguration(t *testing.T) {
 	}
 	f.pass.Installation = live.DeepCopy()
 	f.pass.Config = deepCopyMap(liveConfig)
+	return f, source
+}
+
+func TestFrozenPreviewKeepsEditedTargetSeparateFromImport(t *testing.T) {
+	f, _ := pausedAdoptionWithEditedTarget(t)
+	originalPlan := adoptString(f.pass, "planHash")
+	if res, err := Prepare(t.Context(), f.pass); err != nil || res.Reason != "UpgradePaused" {
+		t.Fatalf("edited paused Prepare() = %#v, %v", res, err)
+	}
+	editedPlan := adoptString(f.pass, "planHash")
+	if editedPlan == originalPlan {
+		t.Fatal("the edited target did not change the preview")
+	}
+	f.pass.Paused = false
+	if res, err := Prepare(t.Context(), f.pass); err != nil || !res.Done {
+		t.Fatalf("resume Prepare() = %#v, %v", res, err)
+	}
+	if res, err := Migrate(t.Context(), f.pass); err != nil || !transferStarted(f.pass) {
+		t.Fatalf("start Migrate() = %#v, %v", res, err)
+	}
+	if res, err := Prepare(t.Context(), f.pass); err != nil || !res.Done {
+		t.Fatalf("Prepare() after transfer started = %#v, %v", res, err)
+	}
+	if adoptString(f.pass, "planHash") != editedPlan {
+		t.Fatal("transfer did not retain the edited preview")
+	}
+	nestedMap(adoptionState(f.pass), adoptionImportedConfig)["namespace"] = "changed"
+	if res, err := Prepare(t.Context(), f.pass); err != nil || res.Reason != "RecoveryRequired" {
+		t.Fatalf("Prepare() with changed import = %#v, %v", res, err)
+	}
+}
+
+func TestSourceDriftPreservesAdminTargetAndImportedConfiguration(t *testing.T) {
+	f, source := pausedAdoptionWithEditedTarget(t)
+	originalSourceHash := adoptString(f.pass, "sourceHash")
+	originalConfigHash, err := canonicalHash(nestedMap(adoptionState(f.pass), adoptionImportedConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	source.Revision++
 	source.Hash = strings.Repeat("f", 64)
