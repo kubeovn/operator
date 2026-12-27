@@ -33,7 +33,7 @@ func Base(in model.RenderInput) ([]client.Object, error) {
 		return nil, errors.New("render base: namespace is required")
 	}
 
-	crds, err := baseCRDs()
+	crds, err := baseCRDs(in.Config)
 	if err != nil {
 		return nil, err
 	}

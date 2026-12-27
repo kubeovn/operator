@@ -15,6 +15,8 @@ The management Chart installs the Operator Deployment, admission service, webhoo
 
 The Operator creates namespaced resources inside `spec.config.namespace`, Kube-OVN CRDs, Services, TLS material, and Kube-OVN workloads. Managed component health and applied state are derived from live workloads, services, EndpointSlices, and NB/SB state. Helm release storage is read only during adoption and is never a continuing source of desired state or managed health.
 
+When `spec.config.features.enableAnp` is true, the Operator also reconciles the cluster-wide Network Policy API CRDs. AdminNetworkPolicy and BaselineAdminNetworkPolicy use the upstream [v0.1.7 manifests](https://github.com/kubernetes-sigs/network-policy-api/tree/v0.1.7/config/crd/experimental). ClusterNetworkPolicy uses the [v0.3.1 manifest](https://github.com/kubernetes-sigs/network-policy-api/tree/v0.3.1/config/crd/experimental), which keeps `v1alpha2` served and uses `v1beta1` for storage. These manifests are distributed under the [Apache License 2.0](pkg/render/assets/crds/LICENSE.network-policy-api). Disabling ANP or uninstalling the network retains the CRDs.
+
 All network events feed one work queue with one active reconcile worker. Independent components can progress in the same pass, while Central restarts and database membership changes are serialized. A leader-election Lease prevents two Operator replicas from writing. The direct client performs live reads and writes, and metadata-only informers deliver change events without caching Secret contents.
 
 The main workflows are:

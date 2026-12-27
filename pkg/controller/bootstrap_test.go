@@ -10,8 +10,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -23,6 +25,53 @@ import (
 )
 
 type bootstrapDB struct{ inspections int }
+
+func establishTestCRD(mapper *meta.DefaultRESTMapper, crd *apiextv1.CustomResourceDefinition) {
+	crd.Status.Conditions = []apiextv1.CustomResourceDefinitionCondition{{Type: apiextv1.Established, Status: apiextv1.ConditionTrue}}
+	for _, version := range crd.Spec.Versions {
+		if version.Served {
+			mapper.Add(schema.GroupVersionKind{Group: crd.Spec.Group, Version: version.Name, Kind: crd.Spec.Names.Kind}, meta.RESTScopeRoot)
+		}
+	}
+}
+
+func TestCRDReadyWaitsForNewVersionDiscovery(t *testing.T) {
+	mapper := meta.NewDefaultRESTMapper(nil)
+	current := &apiextv1.CustomResourceDefinition{Spec: apiextv1.CustomResourceDefinitionSpec{
+		Group:    "policy.networking.k8s.io",
+		Names:    apiextv1.CustomResourceDefinitionNames{Kind: "ClusterNetworkPolicy"},
+		Versions: []apiextv1.CustomResourceDefinitionVersion{{Name: "v1alpha2", Served: true, Storage: true}},
+	}}
+	establishTestCRD(mapper, current)
+	desired := current.DeepCopy()
+	desired.Spec.Versions[0].Storage = false
+	desired.Spec.Versions = append(desired.Spec.Versions, apiextv1.CustomResourceDefinitionVersion{Name: "v1beta1", Served: true, Storage: true})
+	if ready, err := crdReady(mapper, desired, current); ready || err != nil {
+		t.Fatalf("CRD before update ready = %t, err = %v", ready, err)
+	}
+	current = desired.DeepCopy()
+	if ready, err := crdReady(mapper, desired, current); ready || err != nil {
+		t.Fatalf("CRD before v1beta1 discovery ready = %t, err = %v", ready, err)
+	}
+	establishTestCRD(mapper, current)
+	if ready, err := crdReady(mapper, desired, current); !ready || err != nil {
+		t.Fatalf("CRD after v1beta1 discovery ready = %t, err = %v", ready, err)
+	}
+	current.Spec.Versions[0].Storage, current.Spec.Versions[1].Storage = true, false
+	if ready, err := crdReady(mapper, desired, current); ready || err != nil {
+		t.Fatalf("CRD still storing v1alpha2 ready = %t, err = %v", ready, err)
+	}
+	current = desired.DeepCopy()
+	current.Spec.Versions[0].Served = false
+	if ready, err := crdReady(mapper, desired, current); ready || err != nil {
+		t.Fatalf("CRD with stale discovery ready = %t, err = %v", ready, err)
+	}
+	current = desired.DeepCopy()
+	current.Status.Conditions = nil
+	if ready, err := crdReady(mapper, desired, current); ready || err != nil {
+		t.Fatalf("CRD without Established ready = %t, err = %v", ready, err)
+	}
+}
 
 func (db *bootstrapDB) Inspect(context.Context, string, model.Binding) (model.Host, error) {
 	db.inspections++
@@ -59,14 +108,15 @@ func TestPausedReleaseAllowsBootstrapAndQuietRetry(t *testing.T) {
 	}
 	writes := []string{}
 	var sequence int
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(install, model.Member()).WithObjects(install, node).WithInterceptorFuncs(interceptor.Funcs{
+	mapper := meta.NewDefaultRESTMapper(nil)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithStatusSubresource(install, model.Member()).WithObjects(install, node).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			writes = append(writes, "create "+obj.GetName())
 			sequence++
 			obj.SetUID(types.UID(fmt.Sprintf("uid-%d", sequence)))
 			switch v := obj.(type) {
 			case *apiextv1.CustomResourceDefinition:
-				v.Status.Conditions = []apiextv1.CustomResourceDefinitionCondition{{Type: apiextv1.Established, Status: apiextv1.ConditionTrue}}
+				establishTestCRD(mapper, v)
 			case *corev1.Service:
 				v.Spec.ClusterIP = fmt.Sprintf("10.96.0.%d", sequence)
 			case *appsv1.Deployment, *appsv1.DaemonSet:

@@ -11,8 +11,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
@@ -242,6 +244,34 @@ func recoverAdoptionStart(ctx context.Context, p *model.Pass) error {
 	return errors.New("StartPending has no matching member")
 }
 
+// Established can stay true across version changes. Verify the storage
+// switch and discovery of the served APIs before starting consumers.
+func crdReady(mapper meta.RESTMapper, desired, current *apiextv1.CustomResourceDefinition) (bool, error) {
+	if !slices.ContainsFunc(current.Status.Conditions, func(c apiextv1.CustomResourceDefinitionCondition) bool {
+		return c.Type == apiextv1.Established && c.Status == apiextv1.ConditionTrue
+	}) {
+		return false, nil
+	}
+	gk := schema.GroupKind{Group: desired.Spec.Group, Kind: desired.Spec.Names.Kind}
+	for _, version := range desired.Spec.Versions {
+		if !version.Served {
+			continue
+		}
+		if !slices.ContainsFunc(current.Spec.Versions, func(v apiextv1.CustomResourceDefinitionVersion) bool {
+			return v.Name == version.Name && v.Served && v.Storage == version.Storage
+		}) {
+			return false, nil
+		}
+		if _, err := mapper.RESTMapping(gk, version.Name); err != nil {
+			if meta.IsNoMatchError(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("discover %s version %s: %w", desired.Name, version.Name, err)
+		}
+	}
+	return true, nil
+}
+
 func dependencies(ctx context.Context, p *model.Pass) (model.Result, error) {
 	base, err := render.Base(p.RenderInput)
 	if err != nil {
@@ -259,9 +289,11 @@ func dependencies(ctx context.Context, p *model.Pass) (model.Result, error) {
 		if err := p.Client.Get(ctx, client.ObjectKeyFromObject(crd), &current); err != nil {
 			return model.Result{}, err
 		}
-		if !slices.ContainsFunc(current.Status.Conditions, func(c apiextv1.CustomResourceDefinitionCondition) bool {
-			return c.Type == apiextv1.Established && c.Status == apiextv1.ConditionTrue
-		}) {
+		ready, err := crdReady(p.Client.RESTMapper(), crd, &current)
+		if err != nil {
+			return model.Result{}, err
+		}
+		if !ready {
 			return model.Result{Reason: "EstablishingCRDs", Message: crd.Name}, nil
 		}
 	}

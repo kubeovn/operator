@@ -14,6 +14,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,13 +43,14 @@ func helmAdoptionFixture(t *testing.T) *Reconciler {
 	install.SetFinalizers([]string{model.Finalizer})
 	install.Object["spec"] = map[string]any{"adoption": map[string]any{"mode": "Adopt", "releaseName": "network", "releaseNamespace": "store"}}
 	var sequence int
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(install, model.Member()).WithObjects(install).WithInterceptorFuncs(interceptor.Funcs{
+	mapper := meta.NewDefaultRESTMapper(nil)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithStatusSubresource(install, model.Member()).WithObjects(install).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			sequence++
 			obj.SetUID(types.UID(fmt.Sprintf("uid-%d", sequence)))
 			switch v := obj.(type) {
 			case *apiextv1.CustomResourceDefinition:
-				v.Status.Conditions = []apiextv1.CustomResourceDefinitionCondition{{Type: apiextv1.Established, Status: apiextv1.ConditionTrue}}
+				establishTestCRD(mapper, v)
 			case *corev1.Service:
 				if v.Spec.ClusterIP == "" {
 					v.Spec.ClusterIP = fmt.Sprintf("10.96.1.%d", sequence)

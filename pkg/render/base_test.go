@@ -123,6 +123,39 @@ func TestBasePackagedNetworkCRDs(t *testing.T) {
 	}
 }
 
+func TestBasePackagesPolicyAPIsForANP(t *testing.T) {
+	t.Parallel()
+	in := baseTestInput()
+	in.Config["features"] = map[string]any{"enableAnp": true}
+	served := map[string][]string{}
+	storage := map[string]string{}
+	for _, obj := range baseTestRender(t, in) {
+		crd, ok := obj.(*apiextv1.CustomResourceDefinition)
+		if !ok || crd.Spec.Group != "policy.networking.k8s.io" {
+			continue
+		}
+		for _, v := range crd.Spec.Versions {
+			if v.Served {
+				if v.Schema == nil || v.Schema.OpenAPIV3Schema == nil {
+					t.Fatalf("%s/%s has no schema", crd.Name, v.Name)
+				}
+				served[crd.Spec.Names.Kind] = append(served[crd.Spec.Names.Kind], v.Name)
+			}
+			if v.Storage {
+				storage[crd.Spec.Names.Kind] = v.Name
+			}
+		}
+	}
+	want := map[string][]string{
+		"AdminNetworkPolicy":         {"v1alpha1"},
+		"BaselineAdminNetworkPolicy": {"v1alpha1"},
+		"ClusterNetworkPolicy":       {"v1alpha2", "v1beta1"},
+	}
+	if !reflect.DeepEqual(served, want) || storage["ClusterNetworkPolicy"] != "v1beta1" {
+		t.Fatalf("policy APIs served = %v, storage = %v", served, storage)
+	}
+}
+
 func TestBaseRendersOnlySupportedBaseResources(t *testing.T) {
 	t.Parallel()
 	input := baseTestInput()

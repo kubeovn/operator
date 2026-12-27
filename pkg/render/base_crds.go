@@ -14,7 +14,11 @@ import (
 //go:embed assets/crds/*.yaml
 var baseCRDData embed.FS
 
-func baseCRDs() ([]client.Object, error) {
+func baseCRDs(config map[string]any) ([]client.Object, error) {
+	enableANP, err := baseConfigBool(config, false, "features", "enableAnp")
+	if err != nil {
+		return nil, err
+	}
 	entries, err := baseCRDData.ReadDir("assets/crds")
 	if err != nil {
 		return nil, fmt.Errorf("render base: read packaged CRDs: %w", err)
@@ -22,6 +26,9 @@ func baseCRDs() ([]client.Object, error) {
 	crds := make([]*apiextv1.CustomResourceDefinition, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
+			continue
+		}
+		if !enableANP && strings.HasPrefix(entry.Name(), "policy.networking.k8s.io_") {
 			continue
 		}
 		crd, err := baseDecodeCRD(entry.Name())

@@ -21,6 +21,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM --platform=${TARGETPLATFORM:-linux/amd64} ${RUNTIME_IMAGE}
 WORKDIR /
 COPY --from=builder /out/kube-ovn-operator /usr/local/bin/kube-ovn-operator
+COPY --chmod=0444 pkg/render/assets/crds/LICENSE.network-policy-api /usr/share/licenses/network-policy-api/LICENSE
 COPY --chmod=0444 bundle.json /etc/kube-ovn-operator/bundle.json
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/kube-ovn-operator"]

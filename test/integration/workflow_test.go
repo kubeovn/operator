@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -279,6 +280,7 @@ func workflowSpec() map[string]any {
 		"managementState": "Managed",
 		"config": map[string]any{
 			"namespace": workflowNamespace,
+			"features":  map[string]any{"enableAnp": true},
 			"image": map[string]any{
 				"registry": "registry.example.test",
 				"repositories": map[string]any{
@@ -485,6 +487,15 @@ func assertWorkflowRendered(ctx context.Context, c client.Client, db *workflowDa
 	}
 	if coreCRDs != 25 {
 		t.Fatalf("Kube-OVN CRDs = %d, want 25", coreCRDs)
+	}
+	for kind, version := range map[string]string{
+		"AdminNetworkPolicyList": "v1alpha1", "BaselineAdminNetworkPolicyList": "v1alpha1", "ClusterNetworkPolicyList": "v1beta1",
+	} {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(schema.GroupVersionKind{Group: "policy.networking.k8s.io", Version: version, Kind: kind})
+		if err := c.List(ctx, list); err != nil {
+			t.Fatalf("list %s/%s after enabling ANP: %v", version, kind, err)
+		}
 	}
 
 	for _, name := range []string{"system:ovn", "system:ovn-ovs", "system:kube-ovn-cni"} {
