@@ -48,6 +48,7 @@ There is no built-in rollback token or automatic rollback to an earlier deployme
 | `pkg/uninstall` | Dependency-ordered cleanup of verified owned resources. |
 | `charts/kube-ovn-operator` | Management-only Helm Chart and frozen CRDs. |
 | `test/integration` | Envtest API and reconciliation workflow tests. |
+| [`test/e2e`](test/e2e/README.md) | Ginkgo suites for installation, adoption, reconciliation, member replacement, networking and uninstall on a real cluster. |
 
 ## Initialization and generation
 
@@ -74,6 +75,8 @@ helm template kube-ovn-operator ./charts/kube-ovn-operator \
 ```
 
 `make check` runs formatting verification, `go vet`, unit tests, and `make build`, producing `bin/kube-ovn-operator`. `make test-integration` runs `./test/integration/...` with the `integration` build tag. When `KUBEBUILDER_ASSETS` is unset, the test tries to download envtest `1.34.1`. Set `KUBEBUILDER_ASSETS` to an existing binary directory for offline runs.
+
+Use `make test-kind` to validate the Kind workflow offline and `make test-e2e-list` to discover Ginkgo cases. With a local Operator image, `make e2e` provisions a three-node Kind cluster, installs the Operator, runs fresh installation and network checks, and deletes the cluster. For an existing cluster, `make test-e2e` defaults to read-only checks and requires an explicit kubeconfig and context. See the [E2E guide](test/e2e/README.md) for image requirements, adoption and debugging.
 
 ## Release bundle and image
 

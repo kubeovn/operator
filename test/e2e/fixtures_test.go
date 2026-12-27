@@ -1,0 +1,159 @@
+//go:build kindfixtures
+
+package e2e
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	sigsjson "sigs.k8s.io/json"
+
+	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
+	"github.com/kubeovn/kube-ovn-operator/pkg/config"
+)
+
+var fixtureFamilies = map[string]struct {
+	stack, pods, services  string
+	podCIDRs, serviceCIDRs map[string]any
+}{
+	"ipv4": {"IPv4", "10.16.0.0/16", "10.96.0.0/12", map[string]any{"v4": "10.16.0.0/16"}, map[string]any{"v4": "10.96.0.0/12"}},
+	"ipv6": {"IPv6", "fd00:10:16::/56", "fd00:10:96::/112", map[string]any{"v6": "fd00:10:16::/56"}, map[string]any{"v6": "fd00:10:96::/112"}},
+	"dual": {"Dual", "10.16.0.0/16,fd00:10:16::/56", "10.96.0.0/12,fd00:10:96::/112", map[string]any{"v4": "10.16.0.0/16", "v6": "fd00:10:16::/56"}, map[string]any{"v4": "10.96.0.0/12", "v6": "fd00:10:96::/112"}},
+}
+
+func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
+	cases := []struct {
+		suite, family   string
+		nodes, replicas int
+		registry        string
+	}{
+		{"management", "ipv4", 1, 1, ""},
+		{"single", "ipv4", 2, 1, ""},
+		{"install", "ipv6", 3, 3, ""},
+		{"replace", "dual", 4, 3, "registry.example.test/kube-ovn"},
+		{"placement", "ipv4", 5, 3, ""},
+		{"placement", "ipv4", 6, 3, ""},
+	}
+	for _, tc := range cases {
+		suite, family, registry := tc.suite, tc.family, tc.registry
+		nodes, replicas := tc.nodes, tc.replicas
+		t.Run(fmt.Sprintf("%s-%d-%s", family, nodes, suite), func(t *testing.T) {
+			state, extra := t.TempDir(), []string{}
+			if registry != "" {
+				extra = append(extra, "E2E_IMAGE_REGISTRY="+registry)
+			}
+			runKindFixture(t, state, suite, family, nodes, replicas, extra...)
+			assertKindProfile(t, fixtureFile(t, state, "kind.json"), nodes, family)
+			raw := fixtureFile(t, state, "installation.json")
+			fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
+			root := fixtureDecode[map[string]any](t, raw)
+			rawSpec := root["spec"].(map[string]any)
+			fixtureEqual(t, "Installation", []any{root["apiVersion"], root["kind"], root["metadata"].(map[string]any)["name"], rawSpec["managementState"]}, []any{operatorv1.GroupVersion.String(), "KubeOVNInstallation", operatorv1.InstallationName, "Managed"})
+			configMap := rawSpec["config"].(map[string]any)
+			fixtureEqual(t, "central.replicas", configMap["central"].(map[string]any)["replicas"], int64(replicas))
+			if registry != "" {
+				fixtureEqual(t, "image.registry", configMap["image"].(map[string]any)["registry"], registry)
+			}
+			resolved, err := config.Resolve(configMap)
+			if err != nil {
+				t.Fatalf("pkg/config.Resolve rejected generated spec.config: %v", err)
+			}
+			profile := fixtureFamilies[family]
+			networking := resolved["networking"].(map[string]any)
+			fixtureEqual(t, "resolved network", []any{networking["stack"], networking["pods"].(map[string]any)["cidr"], networking["services"].(map[string]any)["cidr"]}, []any{profile.stack, profile.podCIDRs, profile.serviceCIDRs})
+			central := resolved["central"].(map[string]any)
+			fixtureEqual(t, "resolved Central", []any{central["replicas"], central["nodeSelector"]}, []any{int64(replicas), map[string]any{"kube-ovn/role": "master"}})
+		})
+	}
+}
+
+func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
+	t.Run("chart-values", func(t *testing.T) {
+		state := t.TempDir()
+		runKindFixture(t, state, "chart", "ipv4", 3, 3)
+		raw := fixtureFile(t, state, "installation.json")
+		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
+		values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "values.json"))
+		image := values["operator"].(map[string]any)["image"].(map[string]any)
+		fixtureEqual(t, "chart values", []any{values["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{true, "localhost:5000/kubeovn/kube-ovn-operator", "dev"})
+		fixtureEqual(t, "chart cluster.spec", values["cluster"].(map[string]any)["spec"], fixtureDecode[map[string]any](t, raw)["spec"])
+	})
+	t.Run("management-values", func(t *testing.T) {
+		state := t.TempDir()
+		runKindFixture(t, state, "management", "ipv4", 1, 1)
+		operator := fixtureDecode[map[string]any](t, fixtureFile(t, state, "operator.json"))
+		image := operator["operator"].(map[string]any)["image"].(map[string]any)
+		fixtureEqual(t, "chart values", []any{operator["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{false, "localhost:5000/kubeovn/kube-ovn-operator", "dev"})
+	})
+	t.Run("adoption-paused", func(t *testing.T) {
+		state := t.TempDir()
+		runKindFixture(t, state, "adopt", "ipv4", 3, 3, "E2E_HELM_RELEASE=legacy-ovn", "E2E_HELM_NAMESPACE=legacy-system")
+		raw := fixtureFile(t, state, "installation.json")
+		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
+		spec := fixtureDecode[map[string]any](t, raw)["spec"].(map[string]any)
+		_, hasConfig := spec["config"]
+		fixtureEqual(t, "adoption", []any{hasConfig, spec["adoption"], spec["upgrade"]}, []any{false, map[string]any{"mode": "Adopt", "releaseName": "legacy-ovn", "releaseNamespace": "legacy-system"}, map[string]any{"paused": true}})
+	})
+}
+
+func runKindFixture(t *testing.T, state, suite, family string, nodes, replicas int, extra ...string) {
+	t.Helper()
+	profile := fixtureFamilies[family]
+	command := exec.Command("python3", "../../hack/e2e/fixtures.py")
+	command.Env = append([]string{
+		"PATH=" + os.Getenv("PATH"), "KIND_STATE_DIR=" + state, "KIND_SUITE=" + suite,
+		fmt.Sprintf("KIND_NODES=%d", nodes), fmt.Sprintf("CENTRAL_REPLICAS=%d", replicas),
+		"E2E_IP_FAMILY=" + family, "KIND_POD_CIDR=" + profile.pods, "KIND_SERVICE_CIDR=" + profile.services,
+		"OPERATOR_IMAGE=localhost:5000/kubeovn/kube-ovn-operator:dev",
+	}, extra...)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("fixtures.py failed: %v\n%s", err, output)
+	}
+}
+
+func fixtureFile(t *testing.T, state, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(state, name))
+	if err != nil {
+		t.Fatalf("read generated %s: %v", name, err)
+	}
+	return data
+}
+
+func fixtureDecode[T any](t *testing.T, data []byte) T {
+	t.Helper()
+	var result T
+	strict, err := sigsjson.UnmarshalStrict(data, &result)
+	if err != nil || len(strict) != 0 {
+		t.Fatalf("decode fixture: %v %v", err, strict)
+	}
+	return result
+}
+
+func fixtureEqual(t *testing.T, name string, got, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s = %#v, want %#v", name, got, want)
+	}
+}
+
+func assertKindProfile(t *testing.T, data []byte, nodes int, family string) {
+	t.Helper()
+	kind := fixtureDecode[map[string]any](t, data)
+	fixtureEqual(t, "Kind identity", []any{kind["kind"], kind["apiVersion"]}, []any{"Cluster", "kind.x-k8s.io/v1alpha4"})
+	profile := fixtureFamilies[family]
+	networking := kind["networking"].(map[string]any)
+	fixtureEqual(t, "Kind networking", []any{networking["disableDefaultCNI"], networking["ipFamily"], networking["podSubnet"], networking["serviceSubnet"]}, []any{true, family, profile.pods, profile.services})
+	items := kind["nodes"].([]any)
+	roles := make([]string, len(items))
+	for i, item := range items {
+		roles[i] = item.(map[string]any)["role"].(string)
+		fixtureEqual(t, "Kind node labels", item.(map[string]any)["labels"], map[string]any{"kube-ovn/role": "master", "type": "kind"})
+	}
+	fixtureEqual(t, "Kind node roles", strings.Join(roles, ","), "control-plane"+strings.Repeat(",worker", nodes-1))
+}

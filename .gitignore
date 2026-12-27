@@ -7,3 +7,4 @@
 .idea/
 /bundle.json
 /ovn-schemas/
+/hack/e2e/__pycache__/

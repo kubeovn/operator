@@ -61,3 +61,6 @@ verify-generated:
 
 test-integration:
 	$(GO) test $(GOFLAGS) -tags=integration -count=1 ./test/integration/...
+
+include makefiles/e2e.mk
+include makefiles/kind.mk

@@ -1,0 +1,152 @@
+//go:build e2e && kindfixtures
+
+package e2e
+
+import (
+	"testing"
+
+	"github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
+)
+
+func TestInstallationReadyRequiresCurrentConditions(t *testing.T) {
+	in := &operatorv1.KubeOVNInstallation{}
+	in.Generation = 2
+	in.Status.ObservedGeneration = ptr.To(in.Generation)
+	in.Status.CurrentVersion = ptr.To("v1.18.0")
+	in.Status.AppliedRevision = ptr.To[int64](1)
+	in.Status.Conditions = []metav1.Condition{
+		{Type: "Available", Status: metav1.ConditionTrue, ObservedGeneration: in.Generation},
+		{Type: "Progressing", Status: metav1.ConditionFalse, ObservedGeneration: in.Generation},
+		{Type: "Degraded", Status: metav1.ConditionFalse, ObservedGeneration: in.Generation},
+	}
+	if ready, issue := frameworkInstallationReady(in); !ready {
+		t.Fatalf("complete installation was rejected: %s", issue)
+	}
+	for i, cond := range in.Status.Conditions {
+		t.Run(cond.Type, func(t *testing.T) {
+			missing, unknown, stale := in.DeepCopy(), in.DeepCopy(), in.DeepCopy()
+			missing.Status.Conditions = append(missing.Status.Conditions[:i], missing.Status.Conditions[i+1:]...)
+			unknown.Status.Conditions[i].Status = metav1.ConditionUnknown
+			stale.Status.Conditions[i].ObservedGeneration--
+			for reason, current := range map[string]*operatorv1.KubeOVNInstallation{"missing": missing, "unknown": unknown, "stale": stale} {
+				if ready, issue := frameworkInstallationReady(current); ready || issue == "" {
+					t.Errorf("%s condition returned ready=%t issue=%q", reason, ready, issue)
+				}
+			}
+		})
+	}
+}
+
+func useFixtureClient(t *testing.T, objects ...client.Object) {
+	t.Helper()
+	previous := f
+	t.Cleanup(func() { f = previous })
+	f = &Framework{Client: fake.NewClientBuilder().WithObjects(objects...).Build()}
+}
+
+func TestDeploymentPods(t *testing.T) {
+	labels := map[string]string{"app": "operator"}
+	meta := func(name string, owners ...metav1.OwnerReference) metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: name, Namespace: "management", UID: types.UID(name), Labels: labels, OwnerReferences: owners}
+	}
+	deployment := &appsv1.Deployment{
+		ObjectMeta: meta("operator"),
+		Spec:       appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+	}
+	deploymentRef := *metav1.NewControllerRef(deployment, appsv1.SchemeGroupVersion.WithKind("Deployment"))
+	rs := &appsv1.ReplicaSet{ObjectMeta: meta("owned", deploymentRef)}
+	deploymentRef.UID = "previous-deployment"
+	oldRS := &appsv1.ReplicaSet{ObjectMeta: meta("old", deploymentRef)}
+	rsKind := appsv1.SchemeGroupVersion.WithKind("ReplicaSet")
+	rsRef := *metav1.NewControllerRef(rs, rsKind)
+	active := &corev1.Pod{ObjectMeta: meta("active", rsRef)}
+	terminating := &corev1.Pod{ObjectMeta: meta("terminating", rsRef)}
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	terminating.Finalizers = []string{"example.com/cleanup"}
+	passiveRef := rsRef
+	passiveRef.Controller = ptr.To(false)
+	staleRef := rsRef
+	staleRef.UID = "previous-rs"
+	useFixtureClient(t, rs, oldRS, active, terminating,
+		&corev1.Pod{ObjectMeta: meta("foreign", *metav1.NewControllerRef(oldRS, rsKind))},
+		&corev1.Pod{ObjectMeta: meta("orphan")},
+		&corev1.Pod{ObjectMeta: meta("non-controller", passiveRef)},
+		&corev1.Pod{ObjectMeta: meta("stale", staleRef)},
+	)
+	g := gomega.NewWithT(t)
+	all, err := deploymentPods(t.Context(), f.Client, deployment)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(all).To(gomega.ConsistOf(gomega.HaveField("Name", active.Name), gomega.HaveField("Name", terminating.Name)))
+	current, err := activeDeploymentPods(t.Context(), deployment)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(current).To(gomega.ConsistOf(gomega.HaveField("Name", active.Name)))
+}
+
+func TestNetworkPodRetained(t *testing.T) {
+	gomega.RegisterTestingT(t)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "test", UID: "pod"},
+		Spec:       corev1.PodSpec{NodeName: "node1"},
+		Status:     corev1.PodStatus{PodIPs: []corev1.PodIP{{IP: "10.16.0.2"}, {IP: "fd00::2"}}},
+	}
+	useFixtureClient(t, pod)
+	networkAssertPodRetained(t.Context(), f, pod)
+	before := pod.DeepCopy()
+	before.Status.PodIPs[1].IP = "fd00::3"
+	err := gomega.InterceptGomegaFailure(func() {
+		networkAssertPodRetained(t.Context(), f, before)
+	})
+	if err == nil {
+		t.Error("accepted a change to the secondary Pod IP")
+	}
+}
+
+func TestSmokeServiceBackends(t *testing.T) {
+	leader := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "central", UID: "leader", Labels: map[string]string{"role": "nb"}},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "ovn-nb", Namespace: "test"},
+		Spec:       corev1.ServiceSpec{Selector: leader.Labels, ClusterIP: "10.96.0.1"},
+	}
+	endpoint := discoveryv1.Endpoint{
+		Addresses:  []string{leader.Status.PodIP},
+		Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		TargetRef:  &corev1.ObjectReference{Kind: "Pod", UID: leader.UID},
+	}
+	follower := endpoint.DeepCopy()
+	follower.TargetRef.UID = "follower"
+	for _, tc := range []struct {
+		name      string
+		endpoints []discoveryv1.Endpoint
+		valid     bool
+	}{
+		{"leader", []discoveryv1.Endpoint{endpoint}, true},
+		{"follower", []discoveryv1.Endpoint{*follower}, false},
+		{"duplicate", []discoveryv1.Endpoint{endpoint, endpoint}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFixtureClient(t, &discoveryv1.EndpointSlice{
+				ObjectMeta:  metav1.ObjectMeta{Name: "nb", Namespace: service.Namespace, Labels: map[string]string{discoveryv1.LabelServiceName: service.Name}},
+				AddressType: discoveryv1.AddressTypeIPv4,
+				Ports:       []discoveryv1.EndpointPort{{Port: ptr.To[int32](6641)}},
+				Endpoints:   tc.endpoints,
+			})
+			err := smokeVerifyServiceBackends(t.Context(), service.Namespace, service, []int32{6641}, map[types.UID]*corev1.Pod{leader.UID: leader})
+			if (err == nil) != tc.valid {
+				t.Fatalf("backend check returned %v, want valid=%v", err, tc.valid)
+			}
+		})
+	}
+}
