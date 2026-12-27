@@ -365,6 +365,7 @@ func TestCommitAdoptionKeepsPrivateEvidence(t *testing.T) {
 	}
 	w.State.Adoption = a
 	w.State.Bindings = []model.Binding{{Node: "node", Address: "192.0.2.3"}}
+	createCommitMember(t, w)
 	w.State.Source["source"] = types.UID("uid")
 	w.State.SharedTemplate = []byte("source")
 	w.Status["adoption"] = map[string]any{"sourceImageDigest": "stale", "phase": "Verifying", "driftSummary": "summary"}

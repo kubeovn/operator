@@ -14,9 +14,8 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-func projectCentralStatus(p *model.Pass, snapshot *centralObservation) {
+func projectCentralStatus(p *model.Pass, bindings []model.Binding) {
 	central := map[string]any{"mode": "Cluster"}
-	bindings := snapshot.bindings
 	if p.State.Applied != nil && (len(bindings) == 1 || len(bindings) == 3) {
 		central["replicas"] = int64(len(bindings))
 		nodeIPs := make([]string, 0, len(bindings))
@@ -42,7 +41,7 @@ func projectCentralStatus(p *model.Pass, snapshot *centralObservation) {
 		}
 	}
 
-	nb, sb := summarizeDatabases(bindings, snapshot.pods, snapshot.observations)
+	nb, sb := summarizeDatabases(bindings, p.Pods, p.Observations)
 	central["northboundHealthyMembers"] = int64(nb.healthy)
 	central["southboundHealthyMembers"] = int64(sb.healthy)
 	if len(nb.leaders) == 1 {
@@ -127,16 +126,50 @@ func updateMemberStatuses(ctx context.Context, p *model.Pass, snapshot *centralO
 		if found && reflect.DeepEqual(current, desired) {
 			continue
 		}
-		next := member.DeepCopy()
-		if next.GetObjectKind().GroupVersionKind().Empty() {
-			next.SetGroupVersionKind(model.Member().GroupVersionKind())
+		if err := writeMemberStatus(ctx, p, member, desired); err != nil {
+			return err
 		}
-		next.Object["status"] = desired
-		if err := p.Client.Status().Update(ctx, next); err != nil {
-			return fmt.Errorf("update %s status: %w", name, err)
-		}
-		*member = *next
 	}
+	return nil
+}
+
+// PublishCommittedPlacement mirrors a newly saved topology before the
+// Installation reports convergence.
+func PublishCommittedPlacement(ctx context.Context, p *model.Pass) error {
+	for slot, binding := range p.State.Applied.Bindings {
+		name := model.SlotName(slot)
+		member := p.Members[name]
+		if member == nil {
+			return fmt.Errorf("publish committed placement: missing OVNCentralMember %s", name)
+		}
+		current, found, err := unstructured.NestedMap(member.Object, "status")
+		if err != nil {
+			return fmt.Errorf("read %s status: %w", member.GetName(), err)
+		}
+		if !found {
+			current = map[string]any{}
+		}
+		projectCommittedPlacement(p, current, binding)
+		if err := writeMemberStatus(ctx, p, member, current); err != nil {
+			return err
+		}
+	}
+	// Observe counted voters against the previous binding. Publish counts
+	// and leaders for the new one only after every member write succeeded.
+	projectCentralStatus(p, p.State.Applied.Bindings)
+	return nil
+}
+
+func writeMemberStatus(ctx context.Context, p *model.Pass, member *unstructured.Unstructured, desired map[string]any) error {
+	next := member.DeepCopy()
+	if next.GroupVersionKind().Empty() {
+		next.SetGroupVersionKind(model.Member().GroupVersionKind())
+	}
+	next.Object["status"] = desired
+	if err := p.Client.Status().Update(ctx, next); err != nil {
+		return fmt.Errorf("update %s status: %w", member.GetName(), err)
+	}
+	*member = *next
 	return nil
 }
 

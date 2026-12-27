@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -404,6 +405,73 @@ func TestReplacementCommitWindows(t *testing.T) {
 	}
 	if got := evaluate(t, p, targets...); !got.Done {
 		t.Fatalf("pending snapshot publication evaluate = %+v", got)
+	}
+
+	// The replacement Pod must not count towards the old topology. Once
+	// committed, both counts and placement must describe the same revision
+	// without waiting for another Observe pass.
+	central := asMap(p.Status["central"])
+	if central["northboundHealthyMembers"] != int64(2) || central["southboundHealthyMembers"] != int64(2) {
+		t.Fatalf("health before commit = %v", central)
+	}
+	p.State.Applied.Bindings[0] = target
+	p.State.Applied.TopologyRevision++
+	if err := PublishCommittedPlacement(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	central = asMap(p.Status["central"])
+	if central["northboundHealthyMembers"] != int64(3) || central["southboundHealthyMembers"] != int64(3) ||
+		central["topologyRevision"] != int64(5) || asSlice(central["nodeIps"])[0] != target.Address ||
+		central["northboundLeader"] != p.Pods[1].Name || central["southboundLeader"] != p.Pods[2].Name {
+		t.Fatalf("health at commit = %v", central)
+	}
+}
+
+func TestPlacementPublicationRequiresEveryMember(t *testing.T) {
+	p, _, _ := centralFixture(3)
+	delete(p.Members, model.SlotName(1))
+	if err := PublishCommittedPlacement(t.Context(), p); err == nil || !strings.Contains(err.Error(), model.SlotName(1)) {
+		t.Fatalf("publish incomplete member inventory = %v", err)
+	}
+}
+
+func TestPlacementPublicationRecoversAfterFailedMemberWrite(t *testing.T) {
+	p, probe, _ := centralFixture(3)
+	target := prepareHealthyReplacement(t, p, probe)
+	observe(t, p)
+	previous := p.Status["central"]
+	p.State.Applied.Bindings[0] = target
+	p.State.Applied.TopologyRevision++
+
+	// The journal is committed but the second member disappears before its
+	// status write. The error response must not mix two topology revisions.
+	missing := p.Members[model.SlotName(1)]
+	if err := p.Client.Delete(t.Context(), missing); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishCommittedPlacement(t.Context(), p); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected missing member, got %v", err)
+	}
+	if !reflect.DeepEqual(p.Status["central"], previous) {
+		t.Fatalf("published partial topology on error: %v", p.Status["central"])
+	}
+
+	// The next observation rebuilds placement from the committed bindings.
+	missing.SetResourceVersion("")
+	missing.SetUID("recreated")
+	delete(missing.Object, "status")
+	if err := p.Client.Create(t.Context(), missing); err != nil {
+		t.Fatal(err)
+	}
+	observe(t, p)
+	if central := asMap(p.Status["central"]); central["topologyRevision"] != int64(5) ||
+		central["northboundHealthyMembers"] != int64(3) || central["southboundHealthyMembers"] != int64(3) {
+		t.Fatalf("health after retry: %v", central)
+	}
+	for slot := range p.State.Applied.Bindings {
+		if memberStatus(p, slot)["topologyRevision"] != int64(5) {
+			t.Fatalf("slot %d did not recover the committed placement", slot)
+		}
 	}
 }
 

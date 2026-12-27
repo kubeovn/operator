@@ -1016,6 +1016,12 @@ func lifecycleRequireReady(ctx context.Context, c client.Client, t *testing.T, r
 	if phase, _, _ := unstructured.NestedString(member.Object, "status", "phase"); phase != "Ready" {
 		t.Fatalf("member status.phase = %q, want Ready", phase)
 	}
+	if node, _, _ := unstructured.NestedString(member.Object, "status", "currentNode"); node != workflowNodeName {
+		t.Fatalf("member status.currentNode at convergence = %q, want %q", node, workflowNodeName)
+	}
+	if topology, _, _ := unstructured.NestedInt64(member.Object, "status", "topologyRevision"); topology != 1 {
+		t.Fatalf("member status.topologyRevision at convergence = %d, want 1", topology)
+	}
 	workflowRequireCondition(t, member, "Ready", "True")
 }
 

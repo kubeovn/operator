@@ -6,9 +6,57 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
+
+func createCommitMember(t *testing.T, w *writer) *unstructured.Unstructured {
+	t.Helper()
+	member := model.Member()
+	member.SetName(model.SlotName(0))
+	member.Object["spec"] = map[string]any{
+		"nodeName": w.State.Bindings[0].Node, "installationRef": map[string]any{"uid": string(w.UID), "name": model.Name},
+	}
+	if err := w.Client.Create(t.Context(), member); err != nil {
+		t.Fatal(err)
+	}
+	w.Members[member.GetName()] = member
+	return member
+}
+
+func TestCommitPublishesMemberPlacementBeforeConvergence(t *testing.T) {
+	ctx := t.Context()
+	r, obj := writerFixture(t)
+	w, err := r.open(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Bundle = contractBundle()
+	w.State.Bindings = []model.Binding{{Node: "node-a", NodeUID: "uid-a", Address: "192.0.2.10", StoragePath: "/etc/origin/ovn"}}
+	member := createCommitMember(t, w)
+	member.Object["status"] = map[string]any{"phase": "Ready", "northbound": map[string]any{"role": "Leader"}}
+	if err := w.Client.Status().Update(ctx, member); err != nil {
+		t.Fatal(err)
+	}
+	for revision := int64(1); revision <= 2; revision++ {
+		binding := w.State.Bindings[0]
+		if result, err := commit(ctx, w.Pass); err != nil || !result.Done {
+			t.Fatalf("commit: %+v, %v", result, err)
+		}
+		live := model.Member()
+		if err := w.Client.Get(ctx, client.ObjectKeyFromObject(member), live); err != nil {
+			t.Fatal(err)
+		}
+		s := section(live.Object, "status")
+		if s["currentNode"] != binding.Node || s["currentNodeUid"] != string(binding.NodeUID) ||
+			s["address"] != binding.Address || str(s, "storage", "path") != binding.StoragePath ||
+			s["topologyRevision"] != revision || s["phase"] != "Ready" || str(s, "northbound", "role") != "Leader" {
+			t.Fatalf("member status at commit %d: %v", revision, s)
+		}
+		w.State.Bindings[0] = model.Binding{Node: "node-b", NodeUID: "uid-b", Address: "192.0.2.11", StoragePath: "/etc/origin/ovn"}
+	}
+}
 
 func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 	ctx := t.Context()
@@ -21,6 +69,7 @@ func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 	w.Now = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	binding := model.Binding{Node: "node-a", NodeUID: "uid-a", Address: "192.0.2.10", NBCID: "nb", SBCID: "sb", NBSID: "n1", SBSID: "s1"}
 	w.State.Bindings = []model.Binding{binding}
+	createCommitMember(t, w)
 	if result, err := commit(ctx, w.Pass); err != nil || !result.Done || !result.Changed {
 		t.Fatalf("first commit: %+v %v", result, err)
 	}
@@ -31,6 +80,9 @@ func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Bundle = w.Bundle
+	if err := loadMembers(ctx, next.Pass); err != nil {
+		t.Fatal(err)
+	}
 	projectSnapshot(next.Pass)
 	if next.Status["appliedRevision"] != int64(1) || str(next.Status, "bootstrap", "phase") != "Completed" {
 		t.Fatalf("status after handover: %v", next.Status)

@@ -92,7 +92,7 @@ func Observe(ctx context.Context, p *model.Pass) error {
 		}
 		return err
 	}
-	projectCentralStatus(p, snapshot)
+	projectCentralStatus(p, snapshot.bindings)
 	return updateMemberStatuses(ctx, p, snapshot)
 }
 

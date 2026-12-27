@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
@@ -132,6 +133,11 @@ func commit(ctx context.Context, p *model.Pass) (model.Result, error) {
 	}
 	if err := p.Writer.Save(ctx); err != nil {
 		return model.Result{}, err
+	}
+	if old == nil || old.TopologyRevision != snapshot.TopologyRevision {
+		if err := health.PublishCommittedPlacement(ctx, p); err != nil {
+			return model.Result{}, err
+		}
 	}
 	projectSnapshot(p)
 	return model.Result{Done: true, Changed: true}, nil

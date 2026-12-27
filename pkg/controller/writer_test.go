@@ -26,7 +26,7 @@ func writerFixture(t *testing.T) (*Reconciler, *unstructured.Unstructured) {
 	install.SetFinalizers([]string{model.Finalizer})
 	install.SetGeneration(1)
 	install.Object["spec"] = map[string]any{"config": map[string]any{"namespace": "kube-system"}}
-	c := fake.NewClientBuilder().WithStatusSubresource(install).WithObjects(install).WithInterceptorFuncs(interceptor.Funcs{
+	c := fake.NewClientBuilder().WithStatusSubresource(install, model.Member()).WithObjects(install).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			obj.SetUID(types.UID(obj.GetName() + "-uid"))
 			if err := c.Create(ctx, obj, opts...); err != nil {
