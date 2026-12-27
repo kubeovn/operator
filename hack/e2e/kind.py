@@ -94,7 +94,6 @@ class Cluster:
                           E2E_INSTALLATION=str(self.state / "installation.json"),
                           E2E_CHART_VALUES=str(self.state / "values.json"),
                           E2E_CHART_PATH=str(ROOT / "charts/kube-ovn-operator"))
-        os.environ.setdefault("E2E_NETWORK_IMAGE", "docker.io/rancher/mirrored-library-busybox:1.36.1")
         os.environ.setdefault("E2E_TIMEOUT", "10m")
 
     def generate(self):
@@ -180,14 +179,22 @@ class Cluster:
 
     def prepare(self, action):
         record = self.connect()
+        profile = record["profile"]
+        suite = profile["KIND_SUITE"]
         if record["stage"] == "init" or action == "load":
+            # These references can be supplied after init. Pin them when
+            # loading so a later stage uses the same images in a new shell.
+            if "network" in FLOWS[suite] or suite in ("adopt-edit", "upgrade"):
+                profile["E2E_NETWORK_IMAGE"] = os.environ.setdefault(
+                    "E2E_NETWORK_IMAGE", "docker.io/rancher/mirrored-library-busybox:1.36.1")
+            if suite == "upgrade":
+                profile["E2E_UPGRADE_IMAGE"] = os.environ["E2E_UPGRADE_IMAGE"]
             run("bash", SCRIPTS / "load-images.sh")
             if record["stage"] == "init":
                 record["stage"] = "loaded"
                 self.save(record)
         if action == "load" or record["stage"] == "installed":
             return
-        suite = record["profile"]["KIND_SUITE"]
         if suite.startswith("adopt"):
             run("bash", SCRIPTS / "adopt.sh")
         if suite != "chart":
@@ -251,12 +258,14 @@ def main(action):
         if action in ("load", "install", "diagnose") and not staged:
             raise ValueError("run make kind-init first")
         suite = profile["KIND_SUITE"]
-        if action in ("install", "run"):
-            required = (("E2E_HELM_CHART", "E2E_HELM_VALUES") if suite.startswith("adopt")
-                        else ("E2E_UPGRADE_IMAGE", "E2E_TARGET_VERSION") if suite == "upgrade" else ())
-            for key in required:
-                if not os.getenv(key):
-                    raise ValueError(f"{suite} requires {key}")
+        required = ()
+        if suite.startswith("adopt") and action in ("install", "run"):
+            required = ("E2E_HELM_CHART", "E2E_HELM_VALUES")
+        elif suite == "upgrade" and action in ("load", "install", "run"):
+            required = ("E2E_UPGRADE_IMAGE",) if action == "load" else ("E2E_UPGRADE_IMAGE", "E2E_TARGET_VERSION")
+        for key in required:
+            if not os.getenv(key):
+                raise ValueError(f"{suite} requires {key}")
         artifacts = Path(os.getenv("ARTIFACTS", ROOT / "dist/e2e")).resolve()
         artifacts.mkdir(parents=True, exist_ok=True)
         output = Path(tempfile.mkdtemp(prefix=cluster.name + "-", dir=artifacts))

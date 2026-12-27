@@ -56,7 +56,7 @@ make kind-diagnose
 make kind-clean
 ```
 
-Staged clusters stay up until `make kind-clean`. The runner checks the control-plane container ID before reuse or deletion. It rejects conflicting settings such as a different `OPERATOR_IMAGE` or `E2E_IMAGE_REGISTRY` when loading, installing or running tests. Keep the state directory until cleanup. Create a clean cluster for each lifecycle. A retained Installation or host database can invalidate later tests.
+Staged clusters stay up until `make kind-clean`. The runner checks the control-plane container ID before reuse or deletion. It rejects conflicting settings such as a different `OPERATOR_IMAGE` or `E2E_IMAGE_REGISTRY` when loading, installing or running tests. For workflows that use `E2E_NETWORK_IMAGE` or `E2E_UPGRADE_IMAGE`, set these before loading images. Later stages reuse the recorded references and reject changes. Keep the state directory until cleanup. Create a clean cluster for each lifecycle. A retained Installation or host database can invalidate later tests.
 
 If creation succeeds but recording ownership fails, automatic cleanup first checks the cluster CA against the private kubeconfig. With `KIND_KEEP=true` or if that check fails, the cluster can remain without an ownership record. In that case `make kind-clean` cannot remove it. Verify the cluster identity before manual cleanup.
 

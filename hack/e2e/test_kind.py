@@ -117,6 +117,27 @@ class KindWorkflow(unittest.TestCase):
         self.assertEqual(os.environ["OPERATOR_IMAGE"], "operator:v1")
         self.assertEqual(os.environ["E2E_IMAGE_REGISTRY"], "registry.example/release")
 
+    def test_staged_upgrade_uses_images_from_load(self):
+        os.environ.update(KIND_SUITE="upgrade", E2E_TARGET_VERSION="v1.18.0")
+        kind.main("init")
+        with self.assertRaisesRegex(ValueError, "upgrade requires E2E_UPGRADE_IMAGE"):
+            kind.main("load")
+        images = {"E2E_UPGRADE_IMAGE": "operator:v2", "E2E_NETWORK_IMAGE": "busybox:v1"}
+        with patch.dict(os.environ, images):
+            kind.main("load")
+        for key in images:
+            with self.subTest(key=key), patch.dict(os.environ, {key: "different:v3"}):
+                with self.assertRaisesRegex(ValueError, key + " differs"):
+                    kind.main("run")
+        self.assertNotIn("install.sh", self.events)
+        self.assertFalse(self.suites)
+        with patch.dict(os.environ, {"ARTIFACTS": str(self.base), "E2E_TARGET_VERSION": "v1.18.0"}, clear=True):
+            kind.main("run")
+            self.assertEqual(self.suites, ["install", "upgrade"])
+            self.assertEqual(self.events.count("load-images.sh"), 1)
+            for key, value in images.items():
+                self.assertEqual(os.environ[key], value)
+
     def test_failed_kind_create_leaves_cleanup_to_kind(self):
         self.failure = "create cluster"
         with self.assertRaises(subprocess.CalledProcessError):
