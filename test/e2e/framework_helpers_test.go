@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/onsi/gomega"
@@ -42,6 +43,83 @@ func TestInstallationReadyRequiresCurrentConditions(t *testing.T) {
 				if ready, issue := frameworkInstallationReady(current); ready || issue == "" {
 					t.Errorf("%s condition returned ready=%t issue=%q", reason, ready, issue)
 				}
+			}
+		})
+	}
+}
+
+func TestReconciliationReadyRequiresAuthoritativeState(t *testing.T) {
+	in := &operatorv1.KubeOVNInstallation{}
+	in.Name = operatorv1.InstallationName
+	in.UID = "installation-uid"
+	in.Generation = 2
+	in.Spec.Config = &operatorv1.Config{Namespace: ptr.To("kube-ovn")}
+	in.Status.ObservedGeneration = ptr.To(in.Generation)
+	in.Status.AppliedRevision = ptr.To[int64](3)
+	in.Status.AppliedConfigHash = ptr.To("config-hash")
+	in.Status.CurrentVersion = ptr.To("v1.18.0")
+	in.Status.Central = &operatorv1.CentralStatus{TopologyRevision: ptr.To[int64](2)}
+	binding := frameworkBindingStatus{
+		Node: "node-1", NodeUID: "node-uid", Address: "192.0.2.1",
+		StorageID: "storage-id", StoragePath: "/etc/origin/ovn",
+		NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid",
+	}
+	recon := &frameworkReconciliation{
+		InstallationUID: string(in.UID),
+		Namespace:       "kube-ovn",
+		Applied: &frameworkAppliedState{
+			Revision: 3, TopologyRevision: 2,
+			Config:     map[string]any{"namespace": "kube-ovn"},
+			ConfigHash: "config-hash",
+			Bundle:     frameworkBundleSnapshot{Version: "v1.18.0", TemplateRevision: "template-rev"},
+			Bindings:   []frameworkBindingStatus{binding},
+		},
+		Bindings:  []frameworkBindingStatus{binding},
+		Inventory: map[string]json.RawMessage{"Deployment/kube-ovn/example": json.RawMessage(`{"uid":"resource-uid"}`)},
+	}
+	if issue := frameworkReconciliationReadyIssue(in, recon); issue != "" {
+		t.Fatalf("complete reconciliation was rejected: %s", issue)
+	}
+
+	mutations := map[string]func(*operatorv1.KubeOVNInstallation, *frameworkReconciliation){
+		"missing reconciliation": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { *r = frameworkReconciliation{} },
+		"wrong UID":              func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { r.InstallationUID = "other" },
+		"empty namespace":        func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { r.Namespace = "" },
+		"missing applied":        func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { r.Applied = nil },
+		"empty config": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Applied.Config = nil
+		},
+		"empty inventory": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Inventory = nil
+		},
+		"pending": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Pending = json.RawMessage(`{"key":"Deployment/kube-ovn/example","action":"delete"}`)
+		},
+		"cleanup": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Cleanup = json.RawMessage(`{"entries":[]}`)
+		},
+		"active slot": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { r.ActiveSlot = "central-0" },
+		"moveRef": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.MoveRef = &frameworkMoveReference{Name: "central-0", UID: "member-uid", Digest: "digest"}
+		},
+		"topology mismatch": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Bindings[0].Node = "node-2"
+		},
+		"revision mismatch": func(i *operatorv1.KubeOVNInstallation, _ *frameworkReconciliation) {
+			i.Status.AppliedRevision = ptr.To[int64](2)
+		},
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			currentInstallation := in.DeepCopy()
+			currentReconciliation := *recon
+			appliedCopy := *recon.Applied
+			appliedCopy.Bindings = append([]frameworkBindingStatus(nil), recon.Applied.Bindings...)
+			currentReconciliation.Applied = &appliedCopy
+			currentReconciliation.Bindings = append([]frameworkBindingStatus(nil), recon.Bindings...)
+			mutate(currentInstallation, &currentReconciliation)
+			if issue := frameworkReconciliationReadyIssue(currentInstallation, &currentReconciliation); issue == "" {
+				t.Fatal("mutated reconciliation was accepted")
 			}
 		})
 	}

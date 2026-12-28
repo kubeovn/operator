@@ -76,8 +76,9 @@ var _ = ginkgo.Describe("Kube-OVN managed cluster smoke checks", ginkgo.Label("s
 
 		ginkgo.By("verifying Installation conditions and committed versions and revisions")
 		current := waitReady(ctx)
-		smokeAssertInstallationStatus(current)
+		smokeAssertInstallationStatus(ctx, current)
 		namespace := operandNamespace(ctx)
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
 
 		ginkgo.By("verifying component status agrees with live Deployments and DaemonSets")
 		smokeAssertWorkloads(ctx, current, namespace)
@@ -103,7 +104,7 @@ var _ = ginkgo.Describe("Kube-OVN managed cluster smoke checks", ginkgo.Label("s
 	})
 })
 
-func smokeAssertInstallationStatus(in *operatorv1.KubeOVNInstallation) {
+func smokeAssertInstallationStatus(ctx context.Context, in *operatorv1.KubeOVNInstallation) {
 	ginkgo.GinkgoHelper()
 	gomega.Expect(in).NotTo(gomega.BeNil())
 	gomega.Expect(in.Status.ObservedGeneration).NotTo(gomega.BeNil())
@@ -130,6 +131,15 @@ func smokeAssertInstallationStatus(in *operatorv1.KubeOVNInstallation) {
 	}
 	gomega.Expect(in.Status.AppliedRevision).NotTo(gomega.BeNil())
 	gomega.Expect(*in.Status.AppliedRevision).To(gomega.BeNumerically(">", 0))
+	reconciliation, _ := frameworkAssertReconciliationReady(ctx, in)
+	gomega.Expect(reconciliation.Applied.ConfigHash).To(gomega.Equal(*in.Status.AppliedConfigHash))
+	gomega.Expect(reconciliation.Applied.Revision).To(gomega.Equal(*in.Status.AppliedRevision))
+	gomega.Expect(reconciliation.Applied.Bundle.Version).To(gomega.Equal(*in.Status.CurrentVersion))
+	gomega.Expect(in.Status.Central).NotTo(gomega.BeNil())
+	gomega.Expect(in.Status.Central.Replicas).NotTo(gomega.BeNil())
+	replicas := int(*in.Status.Central.Replicas)
+	gomega.Expect(reconciliation.Applied.Bindings).To(gomega.HaveLen(replicas))
+	gomega.Expect(reconciliation.Bindings).To(gomega.HaveLen(replicas))
 }
 
 func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *operatorv1.KubeOVNInstallation, namespace string) []corev1.Pod {
@@ -146,6 +156,11 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 	g.Expect(central.TopologyRevision).NotTo(gomega.BeNil())
 	g.Expect(*central.TopologyRevision).To(gomega.BeNumerically(">=", 1))
 	g.Expect(central.NodeIPs).To(gomega.HaveLen(replicas))
+	_, reconciliation, err := frameworkFetchReconciliation(ctx)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(reconciliation.Applied).NotTo(gomega.BeNil())
+	g.Expect(reconciliation.Applied.TopologyRevision).To(gomega.Equal(*central.TopologyRevision))
+	g.Expect(reconciliation.Applied.Bindings).To(gomega.HaveLen(replicas))
 
 	seenIPs := make(map[string]bool, replicas)
 	canonicalNodeIPs := make([]string, replicas)
@@ -178,6 +193,7 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 	for slot := 0; slot < replicas; slot++ {
 		name := fmt.Sprintf("central-%d", slot)
 		workloadName := fmt.Sprintf("ovn-central%d", slot+1)
+		binding := reconciliation.Applied.Bindings[slot]
 		member, found := membersByName[name]
 		g.Expect(found).To(gomega.BeTrue(), "OVNCentralMember/%s must exist", name)
 		g.Expect(member.Spec.InstallationRef.Name).To(gomega.Equal(operatorv1.InstallationName))
@@ -201,6 +217,19 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 		g.Expect(address).To(gomega.Equal(canonicalNodeIPs[slot]), "OVNCentralMember/%s address must align with status.central.nodeIps", name)
 		g.Expect(member.Status.TopologyRevision).NotTo(gomega.BeNil())
 		g.Expect(*member.Status.TopologyRevision).To(gomega.Equal(*central.TopologyRevision))
+		g.Expect(binding.Node).To(gomega.Equal(member.Spec.NodeName), "status.reconciliation binding %d node", slot)
+		g.Expect(binding.NodeUID).To(gomega.Equal(string(*member.Status.CurrentNodeUID)), "status.reconciliation binding %d nodeUID", slot)
+		g.Expect(binding.Address).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d address", slot)
+		bindingAddress, err := smokeCanonicalIP(binding.Address)
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "status.reconciliation binding %d address", slot)
+		g.Expect(bindingAddress).To(gomega.Equal(address), "status.reconciliation binding %d address", slot)
+		g.Expect(binding.StorageID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d storageID", slot)
+		g.Expect(member.Status.Storage).NotTo(gomega.BeNil(), "OVNCentralMember/%s status.storage", name)
+		g.Expect(binding.StoragePath).To(gomega.Equal(member.Status.Storage.Path), "status.reconciliation binding %d storagePath", slot)
+		g.Expect(binding.NBCID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d nbCID", slot)
+		g.Expect(binding.NBSID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d nbSID", slot)
+		g.Expect(binding.SBCID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d sbCID", slot)
+		g.Expect(binding.SBSID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d sbSID", slot)
 
 		node := &corev1.Node{}
 		g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: member.Spec.NodeName}, node)).To(gomega.Succeed())
@@ -248,6 +277,10 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 		g.Expect(strings.TrimSpace(sb.ClusterID)).NotTo(gomega.BeEmpty(), "%s Southbound cluster ID", name)
 		g.Expect(strings.TrimSpace(nb.ServerID)).NotTo(gomega.BeEmpty(), "%s Northbound server ID", name)
 		g.Expect(strings.TrimSpace(sb.ServerID)).NotTo(gomega.BeEmpty(), "%s Southbound server ID", name)
+		g.Expect(centralE2EIDMatches(binding.NBCID, nb.ClusterID)).To(gomega.BeTrue(), "status.reconciliation binding %d nbCID", slot)
+		g.Expect(centralE2EIDMatches(binding.NBSID, nb.ServerID)).To(gomega.BeTrue(), "status.reconciliation binding %d nbSID", slot)
+		g.Expect(centralE2EIDMatches(binding.SBCID, sb.ClusterID)).To(gomega.BeTrue(), "status.reconciliation binding %d sbCID", slot)
+		g.Expect(centralE2EIDMatches(binding.SBSID, sb.ServerID)).To(gomega.BeTrue(), "status.reconciliation binding %d sbSID", slot)
 		g.Expect(nbServerIDs[nb.ServerID]).To(gomega.BeFalse(), "duplicate Northbound server ID %s", nb.ServerID)
 		g.Expect(sbServerIDs[sb.ServerID]).To(gomega.BeFalse(), "duplicate Southbound server ID %s", sb.ServerID)
 		nbServerIDs[nb.ServerID] = true

@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -24,58 +23,26 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 )
 
 const (
-	uninstallE2EEnvUID              = "E2E_UNINSTALL_UID"
-	uninstallE2EInstallationFinal   = "operator.kubeovn.io/primary-cni-owner"
-	uninstallE2EHoldFinalizer       = "e2e.operator.kubeovn.io/uninstall-hold"
-	uninstallE2EInstallationWebhook = "validate-installation.operator.kubeovn.io"
-	uninstallE2EController          = "kube-ovn-controller"
-	uninstallE2ECNIDaemonSet        = "kube-ovn-cni"
-	uninstallE2ENetworkWarning      = "Deleting KubeOVNInstallation/cluster"
-	uninstallE2ENetworkImpact       = "interrupt Pod networking"
-	uninstallE2ERetainedLabel       = "e2e.operator.kubeovn.io/retained"
+	uninstallE2EEnvUID            = "E2E_UNINSTALL_UID"
+	uninstallE2EInstallationFinal = "operator.kubeovn.io/primary-cni-owner"
+	uninstallE2EHoldFinalizer     = "e2e.operator.kubeovn.io/uninstall-hold"
+	uninstallE2EController        = "kube-ovn-controller"
+	uninstallE2ECNIDaemonSet      = "kube-ovn-cni"
+	uninstallE2ERetainedLabel     = "e2e.operator.kubeovn.io/retained"
 )
-
-type uninstallE2EWarningRecorder struct {
-	mu       sync.Mutex
-	messages []string
-}
-
-func (r *uninstallE2EWarningRecorder) HandleWarningHeader(_ int, _, text string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.messages = append(r.messages, text)
-}
-
-func (r *uninstallE2EWarningRecorder) reset() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.messages = nil
-}
-
-func (r *uninstallE2EWarningRecorder) containsNetworkWarning() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, message := range r.messages {
-		if strings.Contains(message, uninstallE2ENetworkWarning) && strings.Contains(message, uninstallE2ENetworkImpact) {
-			return true
-		}
-	}
-	return false
-}
 
 var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"), ginkgo.Serial, ginkgo.Ordered, func() {
 	var (
 		expectedUID    types.UID
 		namespace      string
 		admission      client.Client
-		warningRecords *uninstallE2EWarningRecorder
+		warningRecords *frameworkWarningRecorder
 	)
 
 	ginkgo.BeforeAll(func(ctx ginkgo.SpecContext) {
@@ -89,12 +56,7 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 		expectedUID = ready.UID
 		namespace = operandNamespace(ctx)
 
-		config := rest.CopyConfig(f.Config)
-		warningRecords = &uninstallE2EWarningRecorder{}
-		config.WarningHandler = warningRecords
-		var err error
-		admission, err = client.New(config, client.Options{Scheme: f.Client.Scheme()})
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		admission, warningRecords = frameworkWarningClient()
 	})
 
 	ginkgo.It("should reject ordinary or ambiguous deletion without changing the Installation", func(ctx ginkgo.SpecContext) {
@@ -120,15 +82,15 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 			options = append(options, client.DryRunAll)
 			target := installation(ctx).DeepCopy()
 			err := admission.Delete(ctx, target, options...)
-			uninstallE2EExpectDenied(err, uninstallE2EInstallationWebhook, "ProtectedNetworkUninstall")
-			gomega.Expect(warningRecords.containsNetworkWarning()).To(gomega.BeTrue(), "a rejected network deletion must include the disruption warning")
+			uninstallE2EExpectDenied(err, "ProtectedNetworkUninstall")
+			gomega.Expect(warningRecords.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "a rejected network deletion must include the disruption warning")
 		}
 
 		ginkgo.By("rejecting collection deletion")
 		warningRecords.reset()
 		err := admission.DeleteAllOf(ctx, &operatorv1.KubeOVNInstallation{}, client.DryRunAll)
-		uninstallE2EExpectDenied(err, uninstallE2EInstallationWebhook, "ProtectedNetworkUninstall")
-		gomega.Expect(warningRecords.containsNetworkWarning()).To(gomega.BeTrue(), "a rejected collection deletion must include the disruption warning")
+		uninstallE2EExpectDenied(err, "ProtectedNetworkUninstall")
+		gomega.Expect(warningRecords.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "a rejected collection deletion must include the disruption warning")
 
 		ginkgo.By("confirming all rejected dry-run requests left the live singleton untouched")
 		live := waitReady(ctx)
@@ -158,8 +120,8 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 		warningRecords.reset()
 		current := installation(ctx)
 		err = admission.Delete(ctx, current.DeepCopy(), append(validOptions, client.DryRunAll)...)
-		uninstallE2EExpectDenied(err, uninstallE2EInstallationWebhook, "ManagementStateUnmanaged")
-		gomega.Expect(warningRecords.containsNetworkWarning()).To(gomega.BeTrue(), "a managed-state rejection must include the disruption warning")
+		uninstallE2EExpectDenied(err, "ManagementStateUnmanaged")
+		gomega.Expect(warningRecords.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "a managed-state rejection must include the disruption warning")
 
 		stillPresent := installation(ctx)
 		gomega.Expect(stillPresent.UID).To(gomega.Equal(expectedUID))
@@ -174,6 +136,7 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 		gomega.Expect(ready.Finalizers).To(gomega.ContainElement(uninstallE2EInstallationFinal))
 		gomega.Expect(ready.Spec.ManagementState == nil || *ready.Spec.ManagementState == operatorv1.ManagementStateManaged).To(gomega.BeTrue())
 		namespace = operandNamespace(ctx)
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
 
 		suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
 		tenantName := "e2e-uninstall-tenant-" + suffix
@@ -282,7 +245,7 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 		current := installation(ctx)
 		err = admission.Delete(ctx, current.DeepCopy(), append(append([]client.DeleteOption{}, authorizedOptions...), client.DryRunAll)...)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(warningRecords.containsNetworkWarning()).To(gomega.BeTrue(), "an admitted network deletion must include the disruption warning")
+		gomega.Expect(warningRecords.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "an admitted network deletion must include the disruption warning")
 		afterDryRun := installation(ctx)
 		gomega.Expect(afterDryRun.UID).To(gomega.Equal(expectedUID))
 		gomega.Expect(afterDryRun.DeletionTimestamp).To(gomega.BeNil(), "an authorized dry run must not start deletion")
@@ -290,7 +253,7 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 		ginkgo.By("submitting the UID-guarded authorized uninstall")
 		warningRecords.reset()
 		gomega.Expect(admission.Delete(ctx, current.DeepCopy(), authorizedOptions...)).To(gomega.Succeed())
-		gomega.Expect(warningRecords.containsNetworkWarning()).To(gomega.BeTrue(), "an admitted network deletion must include the disruption warning")
+		gomega.Expect(warningRecords.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "an admitted network deletion must include the disruption warning")
 
 		blocker := fmt.Sprintf("Deployment/%s/%s", namespace, uninstallE2EController)
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -312,6 +275,11 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 			g.Expect(terminating.Status.Uninstall.Message).NotTo(gomega.BeNil())
 			g.Expect(strings.TrimSpace(*terminating.Status.Uninstall.Message)).NotTo(gomega.BeEmpty())
 			g.Expect(terminating.Status.Uninstall.BlockingResources).To(gomega.ContainElement(blocker))
+			_, reconciliation, fetchErr := frameworkFetchReconciliation(ctx)
+			g.Expect(fetchErr).NotTo(gomega.HaveOccurred())
+			g.Expect(reconciliation.InstallationUID).To(gomega.Equal(string(expectedUID)))
+			g.Expect(reconciliation.Namespace).To(gomega.Equal(namespace))
+			g.Expect(frameworkJSONFieldAbsent(reconciliation.Cleanup)).To(gomega.BeFalse(), "authorized deletion must persist structured cleanup state")
 		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 
 		ginkgo.By("verifying cleanup has not advanced to the node networking DaemonSet")
@@ -354,6 +322,7 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(remaining).To(gomega.BeEmpty())
 		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
 
 		ginkgo.By("confirming the management plane and admission protection remain available")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -365,9 +334,10 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 
 		admissionE2ECheckSingleton(ctx)
-		// A request with valid coordinates and config passes CEL. Only the
-		// Installation webhook rejects supplying config on an Adopt CREATE.
-		ginkgo.By("checking that the Installation webhook still rejects an Adopt request with config")
+		frameworkAssertNativePolicies(ctx, f.OperatorNamespace)
+		// A request with valid coordinates and config passes CEL. The native
+		// Installation admission policy rejects supplying config on an Adopt CREATE.
+		ginkgo.By("checking that the native Installation policy still rejects an Adopt request with config")
 		mode, release, releaseNamespace := operatorv1.AdoptionModeAdopt, "kube-ovn", "kube-system"
 		invalidImport := &operatorv1.KubeOVNInstallation{
 			ObjectMeta: metav1.ObjectMeta{Name: operatorv1.InstallationName},
@@ -377,7 +347,7 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 			},
 		}
 		err = f.Client.Create(ctx, invalidImport, client.DryRunAll)
-		uninstallE2EExpectDenied(err, uninstallE2EInstallationWebhook, "ConfigImportRequired")
+		e2eExpectVAPDenied(err, e2ePolicyInstallation, "ConfigImportRequired")
 
 		ginkgo.By("confirming CRDs, the namespace, tenant data, unowned Secrets and existing Helm history were retained")
 		for name, uid := range retainedCRDs {
@@ -410,12 +380,9 @@ var _ = ginkgo.Describe("Kube-OVN protected uninstall", ginkgo.Label("uninstall"
 	})
 })
 
-func uninstallE2EExpectDenied(err error, webhook, reason string) {
+func uninstallE2EExpectDenied(err error, reason string) {
 	ginkgo.GinkgoHelper()
-	gomega.Expect(err).To(gomega.HaveOccurred())
-	gomega.Expect(apierrors.IsForbidden(err)).To(gomega.BeTrue(), "expected Forbidden from %s, got %v", webhook, err)
-	gomega.Expect(err.Error()).To(gomega.ContainSubstring(fmt.Sprintf("admission webhook %q denied the request", webhook)))
-	gomega.Expect(err.Error()).To(gomega.ContainSubstring(reason))
+	e2eExpectVAPDenied(err, e2ePolicyInstallation, reason)
 }
 
 func uninstallE2EOperatorDeployment(ctx context.Context) (*appsv1.Deployment, error) {

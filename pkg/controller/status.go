@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/adoption"
 	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
@@ -160,6 +161,9 @@ func topologyChanged(a, b []model.Binding) bool {
 }
 
 func projectSnapshot(p *model.Pass) {
+	if p == nil || p.State == nil {
+		return
+	}
 	snap := p.State.Applied
 	if snap == nil {
 		return
@@ -202,16 +206,14 @@ func copyFields(src map[string]any, fields ...string) map[string]any {
 }
 
 // Only project fields declared by the Installation status schema. The source
-// coordinates and ServiceAccount pull-secret mapping stay in the journal.
+// coordinates and ServiceAccount pull-secret mapping stay in reconciliation
+// state.
 func adoptionStatus(src map[string]any) map[string]any {
 	out := copyFields(src, "phase", "targetVersion", "sourceImageDigest", "targetImageDigest",
 		"observedGeneration", "reason", "lastCheckpoint", "sharedReplicasTarget", "currentMember",
-		"completedMembers", "detectedVersion", "driftSummary", "message")
+		"completedMembers", "detectedVersion", "driftSummary", "message", "planHash")
 	if imp, ok := src["configImport"].(map[string]any); ok {
 		out["configImport"] = copyFields(imp, "phase", "helmRevision", "sourceHash", "configHash")
-	}
-	if ref, ok := src["planRef"].(map[string]any); ok {
-		out["planRef"] = copyFields(ref, "namespace", "name", "uid")
 	}
 	return out
 }
@@ -240,9 +242,10 @@ func commitAdoption(p *model.Pass, count int) {
 	// Preserve only the historical evidence, not transient migration artifacts.
 	state.LastAdoption = adoptionStatus(history)
 	for k, v := range copyFields(history, "releaseName", "releaseNamespace", "workloadNamespace",
-		"helmRevision", "sourceHash", "configHash", "planHash", "accountPullSecrets") {
+		"helmRevision", "sourceHash", "configHash", "accountPullSecrets") {
 		state.LastAdoption[k] = v
 	}
+	adoption.CompleteAdoptionState(state)
 	state.Adopted = true
 	state.Adoption = map[string]any{}
 	state.SharedTemplate, state.Inputs = nil, nil
@@ -287,7 +290,19 @@ func clearAdoption(ctx context.Context, p *model.Pass) (model.Result, error) {
 }
 
 func (r *Reconciler) finish(ctx context.Context, w *writer, res model.Result, stepErr error) (reconcile.Result, error) {
+	if w == nil || w.Pass == nil {
+		return reconcile.Result{}, stepErr
+	}
 	p := w.Pass
+	if p.State == nil {
+		p.State = model.NewState(p.UID)
+	}
+	if p.Status == nil {
+		p.Status = map[string]any{}
+	}
+	if p.Installation == nil {
+		return reconcile.Result{}, errors.Join(stepErr, errors.New("reconciliation pass has no installation"))
+	}
 	if p.Installation.GetDeletionTimestamp() != nil && res.Done && stepErr == nil &&
 		p.State.Pending == nil && res.Reason != "CleanupBlocked" && str(p.Status, "uninstall", "phase") != "Blocked" {
 		if controllerutil.RemoveFinalizer(p.Installation, model.Finalizer) {
@@ -306,22 +321,37 @@ func (r *Reconciler) finish(ctx context.Context, w *writer, res model.Result, st
 	if stepErr == nil && p.State != nil && p.State.Applied != nil && !res.Changed {
 		observeCommitted(ctx, w, &res)
 	}
-	if p.Managed && w.store != nil && w.store.Exists && stepErr == nil {
+	if stepErr == nil && p.Managed && w.store != nil &&
+		(w.store.Exists || w.seedInitialCheckpoint) && p.Installation.GetDeletionTimestamp() == nil {
 		if err := w.Save(ctx); err != nil {
 			return reconcile.Result{}, err
 		}
 	}
 	s := p.Status
-	s["operatorVersion"], s["desiredVersion"], s["desiredTemplateRevision"] = r.bundle.OperatorVersion, r.bundle.Version, r.bundle.TemplateRevision
+	for key, value := range map[string]string{
+		"operatorVersion":         r.bundle.OperatorVersion,
+		"desiredVersion":          r.bundle.Version,
+		"desiredTemplateRevision": r.bundle.TemplateRevision,
+	} {
+		if stepErr != nil && res.Reason == "RecoveryRequired" {
+			if _, exists := s[key]; exists {
+				continue
+			}
+		}
+		s[key] = value
+	}
 	s["observedGeneration"] = p.Installation.GetGeneration()
 	report(p, res, stepErr)
+	syncDurableReconciliation(p)
 	if !reflect.DeepEqual(p.Installation.Object["status"], s) {
 		obj := p.Installation.DeepCopy()
 		obj.Object["status"] = s
 		if err := p.Client.Status().Update(ctx, obj); err != nil {
 			return reconcile.Result{}, errors.Join(stepErr, err)
 		}
+		*p.Installation = *obj
 	}
+	w.durableCheckpoints = snapshotCheckpointStatus(p.Status)
 	if res.Changed {
 		return reconcile.Result{RequeueAfter: time.Millisecond}, stepErr
 	}
@@ -333,7 +363,64 @@ func (r *Reconciler) finish(ctx context.Context, w *writer, res model.Result, st
 	return reconcile.Result{RequeueAfter: res.After}, stepErr
 }
 
+var managedStatusFields = map[string]bool{
+	"observedGeneration":      true,
+	"operatorVersion":         true,
+	"desiredVersion":          true,
+	"desiredTemplateRevision": true,
+	"currentVersion":          true,
+	"appliedRevision":         true,
+	"templateRevision":        true,
+	"imageDigest":             true,
+	"bootstrap":               true,
+	"appliedConfigHash":       true,
+	"adoption":                true,
+	"central":                 true,
+	"tls":                     true,
+	"upgrade":                 true,
+	"components":              true,
+	"conditions":              true,
+	"uninstall":               true,
+	"reconciliation":          true,
+}
+
+// syncDurableReconciliation keeps the status being written anchored to the
+// last acknowledged Installation checkpoint and retains unrelated status keys.
+func syncDurableReconciliation(p *model.Pass) {
+	if p == nil || p.Installation == nil || p.Status == nil {
+		return
+	}
+	live, found, err := unstructured.NestedMap(p.Installation.Object, "status")
+	if err != nil {
+		return
+	}
+	if found {
+		for key, value := range live {
+			if managedStatusFields[key] {
+				continue
+			}
+			if _, exists := p.Status[key]; !exists {
+				p.Status[key] = cloneStatusValue(value)
+			}
+		}
+		if reconciliation, ok := live["reconciliation"]; ok && reconciliation != nil {
+			p.Status["reconciliation"] = cloneStatusValue(reconciliation)
+			return
+		}
+	}
+	delete(p.Status, "reconciliation")
+}
+
 func report(p *model.Pass, res model.Result, stepErr error) {
+	if p == nil || p.Installation == nil {
+		return
+	}
+	if p.State == nil {
+		p.State = model.NewState(p.UID)
+	}
+	if p.Status == nil {
+		p.Status = map[string]any{}
+	}
 	s := p.Status
 	if p.Managed && p.Paused && p.State.Pending != nil && p.Installation.GetDeletionTimestamp() == nil {
 		if adopting(p) {
@@ -363,7 +450,7 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 	observed := observationsComplete(p)
 	hasQuorum := observed && quorum(p) && reason != "CentralQuorumLost"
 	available := committed && observed && coreAvailable(p) && hasQuorum
-	transition := p.State.ActiveSlot != "" || len(p.State.Move) != 0 || adoptionUnsettled(p.State.Adoption)
+	transition := p.State.ActiveSlot != "" || len(p.State.Move) != 0 || model.AdoptionUnsettled(p.State.Adoption)
 	topology := committed && !transition && topologyMatches(p)
 	observedTopology := committed && !transition && len(p.State.Applied.Bindings) > 0 &&
 		len(p.Bindings) == len(p.State.Applied.Bindings) && observed
@@ -407,7 +494,7 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 	held := res.Reason == "UpgradePaused" || str(s, "upgrade", "phase") == "Paused" && p.Paused && res.Done
 	releaseOpen := p.State.Release != nil && str(s, "upgrade", "phase") != "Paused" && str(s, "adoption", "phase") != "Paused"
 	unsettled := p.State.Pending != nil || transition || res.Reason == "ReconciliationPausePending" || releaseOpen || updating(p)
-	handoff := res.Done && res.Reason == "ReconciliationPaused" && p.State.Pending == nil && len(p.State.Move) == 0 && !adoptionUnsettled(p.State.Adoption)
+	handoff := res.Done && res.Reason == "ReconciliationPaused" && p.State.Pending == nil && len(p.State.Move) == 0 && !model.AdoptionUnsettled(p.State.Adoption)
 	paused := !p.Managed && (!unsettled || handoff) && stepErr == nil
 	availableReason, availableMessage := reason, res.Message
 	switch {
@@ -610,7 +697,7 @@ func topologyMatches(p *model.Pass) bool {
 }
 
 func fault(reason string) bool {
-	if reason == "DowngradeNotSupported" || reason == "InsufficientCentralNodes" {
+	if reason == "DowngradeNotSupported" || reason == "InsufficientCentralNodes" || reason == "PolicyAPIsUnavailable" {
 		return true
 	}
 	for _, word := range []string{"Blocked", "Failed", "Invalid", "Unsupported", "Mismatch", "RecoveryRequired", "Unsafe", "ImagePull", "RolloutHung", "QuorumLost", "ExistingInstallation", "NeverPull", "ImportRequired", "Conflict", "TimedOut"} {

@@ -7,19 +7,15 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
-)
-
-const (
-	admissionE2EMemberWebhook    = "validate-member.operator.kubeovn.io"
-	admissionE2EConfigMapWebhook = "validate-configmap.operator.kubeovn.io"
-	admissionE2EJournalName      = "kube-ovn-operator-applied-config"
 )
 
 var _ = ginkgo.Describe("Kube-OVN Operator admission", ginkgo.Label("admission"), ginkgo.Serial, func() {
@@ -123,8 +119,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator admission", ginkgo.Label("admission")
 			client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":["e2e.operator.kubeovn.io/protected"]}}`)),
 			client.DryRunAll,
 		)
-		admissionE2EExpectWebhookDenied(err, admissionE2EMemberWebhook, "InvalidCentralMember")
-		gomega.Expect(err.Error()).To(gomega.ContainSubstring("metadata.finalizers is managed by the Operator"))
+		e2eExpectVAPDenied(err, e2ePolicyMember, "InvalidCentralMember", "metadata.finalizers is managed by the Operator")
 
 		ginkgo.By("rejecting a change to the owning Installation reference")
 		originalInstallationRef := live.Spec.InstallationRef
@@ -143,15 +138,21 @@ var _ = ginkgo.Describe("Kube-OVN Operator admission", ginkgo.Label("admission")
 
 		ginkgo.By("rejecting administrator deletion of an Operator-managed Member")
 		err = f.Client.Delete(ctx, live.DeepCopy(), client.DryRunAll)
-		admissionE2EExpectWebhookDenied(err, admissionE2EMemberWebhook, "MemberManagedByOperator")
+		e2eExpectVAPDeniedPrefix(err, e2ePolicyMember, "MemberManagedByOperator")
+		postDelete := &operatorv1.OVNCentralMember{}
+		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: member.Name}, postDelete)).To(gomega.Succeed())
+		gomega.Expect(postDelete.UID).To(gomega.Equal(live.UID))
+		gomega.Expect(postDelete.Spec.NodeName).To(gomega.Equal(originalNode))
+		gomega.Expect(postDelete.Spec.InstallationRef).To(gomega.Equal(originalInstallationRef))
 	})
 
-	ginkgo.It("should protect the Operator journal while allowing unrelated ConfigMaps", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("should keep Operator state out of ConfigMaps while protecting status and deletion through native policies", func(ctx ginkgo.SpecContext) {
 		current := installation(ctx)
 		namespace := operandNamespace(ctx)
 		gomega.Expect(namespace).NotTo(gomega.BeEmpty(), "the ready Installation must configure a workload namespace")
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
 
-		ginkgo.By("allowing an unrelated ConfigMap outside the protected name prefix")
+		ginkgo.By("allowing unrelated ConfigMaps")
 		unrelated := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "kube-ovn-e2e-unrelated-" + string(current.UID),
@@ -159,31 +160,131 @@ var _ = ginkgo.Describe("Kube-OVN Operator admission", ginkgo.Label("admission")
 			},
 			Data: map[string]string{"purpose": "admission-control"},
 		}
-		gomega.Expect(f.Client.Create(ctx, unrelated, client.DryRunAll)).To(gomega.Succeed())
+		gomega.Expect(f.Client.Create(ctx, unrelated)).To(gomega.Succeed())
+		gomega.Expect(f.Client.Patch(
+			ctx,
+			unrelated.DeepCopy(),
+			client.RawPatch(types.MergePatchType, []byte(`{"data":{"updated":"true"}}`)),
+		)).To(gomega.Succeed())
+		gomega.Expect(f.Client.Delete(ctx, unrelated, client.Preconditions{UID: &unrelated.UID})).To(gomega.Succeed())
 
-		ginkgo.By("rejecting creation of a ConfigMap in the reserved journal namespace prefix")
-		reservedArchive := &corev1.ConfigMap{
+		ginkgo.By("allowing a ConfigMap in the old prototype state prefix because no policy matches ConfigMaps")
+		prototypeArchive := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      admissionE2EJournalName + "-e2e-" + string(current.UID),
+				Name:      e2eOperatorStateCMPrefix + "e2e-" + string(current.UID),
 				Namespace: namespace,
 			},
 		}
-		err := f.Client.Create(ctx, reservedArchive, client.DryRunAll)
-		admissionE2EExpectWebhookDenied(err, admissionE2EConfigMapWebhook, "ProtectedOperatorRecord")
+		gomega.Expect(f.Client.Create(ctx, prototypeArchive)).To(gomega.Succeed())
+		gomega.Expect(f.Client.Delete(ctx, prototypeArchive, client.Preconditions{UID: &prototypeArchive.UID})).To(gomega.Succeed())
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
 
-		ginkgo.By("rejecting ordinary updates and deletion of the active Operator journal")
-		journal := &corev1.ConfigMap{}
-		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: admissionE2EJournalName}, journal)).To(gomega.Succeed(), "the ready Installation must have an active Operator journal")
-		err = f.Client.Patch(
+		ginkgo.By("rejecting administrator tampering with Installation status and pending state")
+		beforeReconciliation, _ := frameworkAssertReconciliationReady(ctx, current)
+		for _, patch := range []string{
+			`{"status":{"reconciliation":{"pending":{"key":"Deployment/kube-ovn/ovn-central1","action":"delete"}}}}`,
+			`{"status":{"reconciliation":null}}`,
+		} {
+			err := f.Client.Status().Patch(
+				ctx,
+				current.DeepCopy(),
+				client.RawPatch(types.MergePatchType, []byte(patch)),
+				client.DryRunAll,
+			)
+			e2eExpectVAPDenied(err, e2ePolicyStatus, "KubeOVNInstallation status may only be updated by the Kube-OVN Operator")
+		}
+
+		ginkgo.By("rejecting administrator tampering with Member status and replacement checkpoints")
+		members := &operatorv1.OVNCentralMemberList{}
+		gomega.Expect(f.Client.List(ctx, members)).To(gomega.Succeed())
+		gomega.Expect(members.Items).NotTo(gomega.BeEmpty())
+		err := f.Client.Status().Patch(
 			ctx,
-			journal.DeepCopy(),
-			client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"e2e.operator.kubeovn.io/dry-run":"true"}}}`)),
+			members.Items[0].DeepCopy(),
+			client.RawPatch(types.MergePatchType, []byte(`{"status":{"replacementCheckpoint":{"current":{"digest":"forged","move":{"slot":"central-0"}}}}}`)),
 			client.DryRunAll,
 		)
-		admissionE2EExpectWebhookDenied(err, admissionE2EConfigMapWebhook, "ProtectedOperatorRecord")
+		e2eExpectVAPDenied(err, e2ePolicyStatus, "MemberManagedByOperator", "OVNCentralMember status may only be updated by the Kube-OVN Operator")
 
-		err = f.Client.Delete(ctx, journal.DeepCopy(), client.DryRunAll)
-		admissionE2EExpectWebhookDenied(err, admissionE2EConfigMapWebhook, "ProtectedOperatorRecord")
+		ginkgo.By("proving the native deletion guard and warning without changing the live Installation")
+		warningClient, warnings := frameworkWarningClient()
+		warnings.reset()
+		err = warningClient.Delete(ctx, current.DeepCopy(), client.DryRunAll)
+		e2eExpectVAPDenied(err, e2ePolicyInstallation, "ProtectedNetworkUninstall")
+		gomega.Expect(warnings.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "a rejected network deletion must include the disruption warning")
+
+		live := waitReady(ctx)
+		gomega.Expect(live.UID).To(gomega.Equal(current.UID))
+		gomega.Expect(live.DeletionTimestamp).To(gomega.BeNil())
+		afterReconciliation, _ := frameworkAssertReconciliationReady(ctx, live)
+		gomega.Expect(afterReconciliation.Applied.Revision).To(gomega.Equal(beforeReconciliation.Applied.Revision))
+		gomega.Expect(afterReconciliation.Applied.ConfigHash).To(gomega.Equal(beforeReconciliation.Applied.ConfigHash))
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
+	})
+
+	ginkgo.It("should keep deletion and status protection while the Operator is stopped", func(ctx ginkgo.SpecContext) {
+		before := waitReady(ctx)
+		beforeReconciliation, _ := frameworkAssertReconciliationReady(ctx, before)
+		namespace := operandNamespace(ctx)
+		operator := &appsv1.Deployment{}
+		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: f.OperatorNamespace, Name: f.OperatorName}, operator)).To(gomega.Succeed())
+		replicas := ptr.Deref(operator.Spec.Replicas, 1)
+		gomega.Expect(replicas).To(gomega.BeNumerically(">", 0))
+
+		restoreNeeded := true
+		restoreOperator := func(restoreCtx context.Context) {
+			if restoreNeeded {
+				scaleOperator(restoreCtx, operator, replicas)
+				restoreNeeded = false
+			}
+		}
+		ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+			restoreOperator(cleanupCtx)
+		})
+		scaleOperator(ctx, operator, 0)
+		pods, err := deploymentPods(ctx, f.Client, operator)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(pods).To(gomega.BeEmpty(), "all old Operator Pods must exit before inspecting native admission")
+
+		ginkgo.By("confirming the native delete guard and warning no longer depend on a running Operator or webhook")
+		current := installation(ctx)
+		warningClient, warnings := frameworkWarningClient()
+		warnings.reset()
+		err = warningClient.Delete(ctx, current.DeepCopy(), client.DryRunAll)
+		e2eExpectVAPDenied(err, e2ePolicyInstallation, "ProtectedNetworkUninstall")
+		gomega.Expect(warnings.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "a denied delete must include the disruption warning while the Operator is stopped")
+
+		ginkgo.By("allowing an authorized dry-run delete with a warning while the Operator is stopped")
+		authorized := []client.DeleteOption{
+			client.Preconditions{UID: &current.UID},
+			client.GracePeriodSeconds(0),
+			client.PropagationPolicy(metav1.DeletePropagationBackground),
+			client.DryRunAll,
+		}
+		warnings.reset()
+		gomega.Expect(warningClient.Delete(ctx, current.DeepCopy(), authorized...)).To(gomega.Succeed())
+		gomega.Expect(warnings.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "an admitted delete must include the disruption warning while the Operator is stopped")
+
+		ginkgo.By("confirming /status remains protected while the Operator is stopped")
+		err = f.Client.Status().Patch(
+			ctx,
+			current.DeepCopy(),
+			client.RawPatch(types.MergePatchType, []byte(`{"status":{"reconciliation":{"pending":{"key":"forged","action":"delete"}}}}`)),
+			client.DryRunAll,
+		)
+		e2eExpectVAPDenied(err, e2ePolicyStatus, "KubeOVNInstallation status may only be updated by the Kube-OVN Operator")
+
+		live := installation(ctx)
+		gomega.Expect(live.UID).To(gomega.Equal(before.UID))
+		gomega.Expect(live.DeletionTimestamp).To(gomega.BeNil())
+
+		restoreOperator(ctx)
+		after := waitReady(ctx)
+		gomega.Expect(after.UID).To(gomega.Equal(before.UID))
+		afterReconciliation, _ := frameworkAssertReconciliationReady(ctx, after)
+		gomega.Expect(afterReconciliation.Applied.Revision).To(gomega.Equal(beforeReconciliation.Applied.Revision))
+		gomega.Expect(afterReconciliation.Applied.ConfigHash).To(gomega.Equal(beforeReconciliation.Applied.ConfigHash))
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
 	})
 })
 
@@ -201,7 +302,7 @@ func admissionE2ECheckSingleton(ctx context.Context) {
 		},
 	}
 	err := f.Client.Create(ctx, nonSingleton, client.DryRunAll)
-	// The CRD's CEL rule can reject this request before the webhook runs.
+	// The CRD CEL rule or the native admission policy can reject this request.
 	admissionE2EExpectAdmissionRejected(err, "NonSingletonInstallation", "KubeOVNInstallation must be named cluster")
 }
 
@@ -209,14 +310,6 @@ func admissionE2EPatchInstallation(ctx ginkgo.SpecContext, current *operatorv1.K
 	ginkgo.GinkgoHelper()
 	err := dryRunInstallationPatch(ctx, current, patch)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-}
-
-func admissionE2EExpectWebhookDenied(err error, webhookName, reasonCode string) {
-	ginkgo.GinkgoHelper()
-	gomega.Expect(err).To(gomega.HaveOccurred())
-	gomega.Expect(apierrors.IsForbidden(err)).To(gomega.BeTrue(), "expected a Forbidden response from %s, got %v", webhookName, err)
-	gomega.Expect(err.Error()).To(gomega.ContainSubstring(webhookName))
-	gomega.Expect(err.Error()).To(gomega.ContainSubstring(reasonCode))
 }
 
 func admissionE2EExpectAdmissionRejected(err error, substrings ...string) {
@@ -227,6 +320,7 @@ func admissionE2EExpectAdmissionRejected(err error, substrings ...string) {
 		"expected an Invalid or Forbidden admission response, got %v",
 		err,
 	)
+	gomega.Expect(err.Error()).NotTo(gomega.ContainSubstring("admission webhook"))
 	for _, substring := range substrings {
 		gomega.Expect(err.Error()).To(gomega.ContainSubstring(substring))
 	}

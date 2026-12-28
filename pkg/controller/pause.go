@@ -54,6 +54,12 @@ func recordedWorkloads(p *model.Pass) ([]client.Object, error) {
 }
 
 func observeRecorded(ctx context.Context, p *model.Pass) (model.Result, error) {
+	savedNamespace := p.Namespace
+	if namespace := observationNamespace(p); namespace != "" {
+		p.Namespace = namespace
+	}
+	defer func() { p.Namespace = savedNamespace }()
+
 	if len(p.Bindings) > 0 {
 		if err := loadServices(ctx, p); err != nil && !apierrors.IsNotFound(err) {
 			return model.Result{}, err
@@ -72,18 +78,29 @@ func observeRecorded(ctx context.Context, p *model.Pass) (model.Result, error) {
 	return health.Evaluate(ctx, p, objects)
 }
 
-func roundInFlight(a map[string]any) bool {
-	switch str(a, "lastCheckpoint") {
-	case "ScalePending":
-		return a["scaleWriteStarted"] == true
-	case "DeparturePending", "StartPending", "VerifyingMember":
-		return true
+// observationNamespace keeps live observation on the original recorded
+// placement when a pass evaluates a different target namespace.
+func observationNamespace(p *model.Pass) string {
+	if p == nil {
+		return ""
 	}
-	return false
+	if namespace := writerObservationNamespace(p.Writer); namespace != "" {
+		return namespace
+	}
+	return p.Namespace
 }
 
-func adoptionUnsettled(a map[string]any) bool {
-	return roundInFlight(a) || str(a, "pendingMetadataObject") != "" || str(a, "pendingPodPatch") != ""
+func writerObservationNamespace(candidate model.Writer) string {
+	switch typed := candidate.(type) {
+	case *writer:
+		return typed.recordNamespace
+	case pinWriter:
+		return writerObservationNamespace(typed.Writer)
+	case transferWriter:
+		return writerObservationNamespace(typed.Writer)
+	default:
+		return ""
+	}
 }
 
 func observePaused(ctx context.Context, p *model.Pass) (model.Result, error) {
@@ -125,7 +142,7 @@ func observePause(ctx context.Context, p *model.Pass) (model.Result, bool, error
 		}
 	}
 	pending := p.State.Pending != nil || p.State.ActiveSlot != "" && !activeVerified || len(p.State.Move) > 0 ||
-		adoptionUnsettled(p.State.Adoption) || !state.Done && (p.State.Release != nil || updating(p))
+		model.AdoptionUnsettled(p.State.Adoption) || !state.Done && (p.State.Release != nil || updating(p))
 	switch {
 	case p.Managed:
 		pauseRelease(p)
@@ -256,7 +273,7 @@ func pauseAdoption(ctx context.Context, p *model.Pass) (model.Result, error) {
 	res := model.Result{Reason: "UpgradePaused"}
 	// Only the released slot can require additional network writes. Never
 	// revisit generic dependencies, client updates or the next scale here.
-	if roundInFlight(a) || str(a, "pendingMetadataObject") != "" {
+	if model.AdoptionRoundInFlight(a) || str(a, "pendingMetadataObject") != "" {
 		bundle, ok := a["transferBundle"].(map[string]any)
 		if !ok {
 			return blocked("RecoveryRequired", errors.New("missing recorded adoption bundle")), nil
@@ -313,7 +330,7 @@ func pauseAdoption(ctx context.Context, p *model.Pass) (model.Result, error) {
 			res.Reason, res.Message, res.After = "UpgradePausePending", state.Message, state.After
 		}
 	}
-	if adoptionUnsettled(a) || res.Reason == "UpgradePausePending" {
+	if model.AdoptionUnsettled(a) || res.Reason == "UpgradePausePending" {
 		res.Reason = "UpgradePausePending"
 		if res.Message == "" {
 			res.Message = "Waiting for the recorded transfer step to settle."

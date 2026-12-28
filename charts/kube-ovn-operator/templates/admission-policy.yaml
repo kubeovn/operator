@@ -1,0 +1,348 @@
+{{- $operatorServiceAccount := include "kubeovn-operator.serviceAccountName" . -}}
+{{- $operatorUsername := printf "system:serviceaccount:%s:%s" .Release.Namespace $operatorServiceAccount -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-ovn-operator-installation
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [operator.kubeovn.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [kubeovninstallations]
+        scope: Cluster
+  variables:
+    - name: isOperator
+      expression: >-
+        request.userInfo.username == {{ $operatorUsername | quote }}
+    - name: oldFinalizers
+      expression: >-
+        oldObject != null && has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []
+    - name: newFinalizers
+      expression: >-
+        object != null && has(object.metadata.finalizers) ? object.metadata.finalizers : []
+    - name: oldOwnerReferences
+      expression: >-
+        oldObject != null && has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []
+    - name: newOwnerReferences
+      expression: >-
+        object != null && has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []
+    - name: adoptionMode
+      expression: >-
+        object != null && has(object.spec) && has(object.spec.adoption) && has(object.spec.adoption.mode)
+        ? object.spec.adoption.mode : 'Disabled'
+    - name: oldAdoptionMode
+      expression: >-
+        oldObject != null && has(oldObject.spec) && has(oldObject.spec.adoption) && has(oldObject.spec.adoption.mode)
+        ? oldObject.spec.adoption.mode : 'Disabled'
+    - name: hasNewConfig
+      expression: >-
+        object != null && has(object.spec) && has(object.spec.config)
+    - name: hasOldConfig
+      expression: >-
+        oldObject != null && has(oldObject.spec) && has(oldObject.spec.config)
+    - name: networkEvidence
+      expression: >-
+        oldObject != null && has(oldObject.status) && (
+          has(oldObject.status.appliedRevision) ||
+          has(oldObject.status.currentVersion) ||
+          (has(oldObject.status.bootstrap) &&
+           has(oldObject.status.bootstrap.operandWriteStarted) &&
+           oldObject.status.bootstrap.operandWriteStarted) ||
+          (has(oldObject.status.adoption) &&
+           (has(oldObject.status.adoption.lastCheckpoint) ||
+            has(oldObject.status.adoption.planHash))))
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' || variables.adoptionMode != 'Adopt' || !variables.hasNewConfig
+      message: "ConfigImportRequired: Adopt CREATE must omit spec.config, including an empty object, so the Operator can import the deployed Helm settings"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || variables.isOperator ||
+        variables.hasOldConfig || !variables.hasNewConfig ||
+        (variables.adoptionMode != 'Adopt' && variables.oldAdoptionMode != 'Adopt')
+      message: "ConfigImportRequired: spec.config on an Adopt request is written by the Operator after verified Helm import"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || variables.isOperator ||
+        variables.newFinalizers == variables.oldFinalizers
+      message: "InvalidAdmissionRequest: metadata.finalizers is managed by the Operator"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || variables.isOperator ||
+        variables.newOwnerReferences == variables.oldOwnerReferences
+      message: "InvalidAdmissionRequest: metadata.ownerReferences is managed by the Operator"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || (has(request.name) && request.name != '')
+      message: "ProtectedNetworkUninstall: collection deletion is not an authorized KubeOVNInstallation uninstall; delete the named singleton cluster"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || (has(request.name) && request.name == 'cluster')
+      message: "NonSingletonInstallation: KubeOVNInstallation must be named cluster"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' ||
+        (has(request.options) && request.options != null &&
+         has(request.options.gracePeriodSeconds) && request.options.gracePeriodSeconds == 0 &&
+         has(request.options.propagationPolicy) && request.options.propagationPolicy == 'Background' &&
+         (!has(request.options.orphanDependents) || !request.options.orphanDependents))
+      message: "ProtectedNetworkUninstall: explicit gracePeriodSeconds 0, propagationPolicy Background and no orphanDependents are required"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || oldObject == null ||
+        !has(oldObject.spec.managementState) || oldObject.spec.managementState == 'Managed'
+      message: "ManagementStateUnmanaged: authorized uninstall requires spec.managementState: Managed"
+      reason: Forbidden
+    # This policy may be preapplied before the CRD upgrade; dyn is used only for the new adoptionPending property.
+    - expression: >-
+        request.operation != 'DELETE' || oldObject == null ||
+        !has(oldObject.status) ||
+        !has(oldObject.status.reconciliation) ||
+        oldObject.status.reconciliation == null ||
+        (!has(oldObject.status.reconciliation.pending) &&
+         (!has(dyn(oldObject.status.reconciliation).adoptionPending) ||
+          dyn(oldObject.status.reconciliation).adoptionPending != true))
+      message: "PendingNetworkAction: an issued network action is unresolved; wait for reconciliation to settle it before uninstalling"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || oldObject == null ||
+        !has(oldObject.status) || !has(oldObject.status.reconciliation) ||
+        (oldObject.status.reconciliation != null &&
+         type(oldObject.status.reconciliation) == type({}) &&
+         has(oldObject.status.reconciliation.installationUID) &&
+         oldObject.status.reconciliation.installationUID == oldObject.metadata.uid)
+      message: "ProtectedNetworkUninstall: InvalidOperatorJournal: malformed or wrong-UID status.reconciliation; refusing uninstall"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || oldObject == null ||
+        !has(oldObject.status) || has(oldObject.status.reconciliation) ||
+        !variables.networkEvidence
+      message: "ProtectedNetworkUninstall: InvalidOperatorJournal: status.reconciliation is missing while network evidence exists; refusing uninstall"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-ovn-operator-installation
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: kube-ovn-operator-installation
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-ovn-operator-member
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: operator.kubeovn.io/v1alpha1
+    kind: KubeOVNInstallation
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [operator.kubeovn.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [ovncentralmembers]
+        scope: Cluster
+  variables:
+    - name: isOperator
+      expression: >-
+        request.userInfo.username == {{ $operatorUsername | quote }}
+    - name: oldFinalizers
+      expression: >-
+        oldObject != null && has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []
+    - name: newFinalizers
+      expression: >-
+        object != null && has(object.metadata.finalizers) ? object.metadata.finalizers : []
+    - name: oldOwnerReferences
+      expression: >-
+        oldObject != null && has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []
+    - name: newOwnerReferences
+      expression: >-
+        object != null && has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' || variables.isOperator
+      message: "MemberManagedByOperator: OVNCentralMember records are initialized by the Kube-OVN Operator"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'CREATE' || !has(params.metadata.deletionTimestamp)
+      message: "InvalidCentralMember: the owning KubeOVNInstallation is being deleted"
+      reason: Forbidden
+    - expression: >-
+        params != null && object.spec.installationRef.uid == params.metadata.uid
+      message: "InvalidCentralMember: installationRef.uid does not match live KubeOVNInstallation/cluster UID"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || oldObject.spec.installationRef == object.spec.installationRef
+      message: "InvalidCentralMember: spec.installationRef is immutable"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || variables.isOperator ||
+        !has(params.metadata.deletionTimestamp)
+      message: "InstallationDeleting: member placement cannot change while the Installation is being uninstalled"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || variables.isOperator ||
+        variables.newOwnerReferences == variables.oldOwnerReferences
+      message: "InvalidCentralMember: metadata.ownerReferences is managed by the Operator"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'UPDATE' || variables.isOperator ||
+        variables.newFinalizers == variables.oldFinalizers
+      message: "InvalidCentralMember: metadata.finalizers is managed by the Operator"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-ovn-operator-member
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: kube-ovn-operator-member
+  paramRef:
+    name: cluster
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-ovn-operator-member-delete
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [operator.kubeovn.io]
+        apiVersions: [v1alpha1]
+        operations: [DELETE]
+        resources: [ovncentralmembers]
+        scope: Cluster
+  validations:
+    - expression: >-
+        has(request.name) && request.name != ''
+      message: "MemberProtected: collection deletion of OVNCentralMember records is not allowed"
+      reason: Forbidden
+    - expression: >-
+        !has(request.name) || request.name == '' ||
+        request.name in ['central-0', 'central-1', 'central-2']
+      message: "InvalidCentralMember: OVNCentralMember must use a supported Central position (central-0, central-1 or central-2)"
+      reason: Forbidden
+    - expression: >-
+        request.userInfo.username == {{ $operatorUsername | quote }}
+      message: "MemberManagedByOperator: OVNCentralMember records can only be deleted by the Kube-OVN Operator"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-ovn-operator-member-delete
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: kube-ovn-operator-member-delete
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-ovn-operator-status
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [operator.kubeovn.io]
+        apiVersions: [v1alpha1]
+        operations: [UPDATE]
+        resources: [kubeovninstallations/status, ovncentralmembers/status]
+        scope: Cluster
+  validations:
+    - expression: >-
+        request.resource.resource != 'kubeovninstallations' ||
+        request.userInfo.username == {{ $operatorUsername | quote }}
+      message: "InvalidAdmissionRequest: KubeOVNInstallation status may only be updated by the Kube-OVN Operator"
+      reason: Forbidden
+    - expression: >-
+        request.resource.resource != 'ovncentralmembers' ||
+        request.userInfo.username == {{ $operatorUsername | quote }}
+      message: "MemberManagedByOperator: OVNCentralMember status may only be updated by the Kube-OVN Operator"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-ovn-operator-status
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: kube-ovn-operator-status
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-ovn-operator-network-warning
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [operator.kubeovn.io]
+        apiVersions: [v1alpha1]
+        operations: [DELETE]
+        resources: [kubeovninstallations]
+        scope: Cluster
+  validations:
+    - expression: "false"
+      message: "Deleting KubeOVNInstallation/cluster removes the primary CNI and can interrupt Pod networking across the cluster."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-ovn-operator-network-warning
+  labels:
+    {{- include "kubeovn-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: kube-ovn-operator-network-warning
+  validationActions: [Warn]

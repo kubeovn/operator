@@ -14,7 +14,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/types"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -55,6 +54,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		return r.finish(ctx, w, blocked("RecoveryRequired", err), err)
 	}
+	if !w.store.Exists && requiresRecordedState(w.Status) {
+		err := errors.New("reconciliation checkpoint is missing for populated Installation status")
+		return r.finish(ctx, w, blocked("RecoveryRequired", err), err)
+	}
+	if w.store.Exists && committedAppliedMissing(w.Status, w.State) {
+		err := errors.New("committed reconciliation applied state is missing while Installation status records an applied release")
+		return r.finish(ctx, w, blocked("RecoveryRequired", err), err)
+	}
+	if w.store.Exists && invalidCommittedTopology(w.State) {
+		err := errors.New("committed reconciliation state requires matching applied and active Central bindings of one or three members")
+		return r.finish(ctx, w, blocked("RecoveryRequired", err), err)
+	}
 	result, err := r.step(ctx, w)
 	if errors.Is(err, errSuperseded) || apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
 		return reconcile.Result{RequeueAfter: time.Millisecond}, nil
@@ -93,25 +104,32 @@ func (r *Reconciler) open(ctx context.Context, obj *unstructured.Unstructured) (
 		Client: r.client, DB: r.db, Status: status, Now: r.now().UTC().Truncate(time.Second),
 		Managed: managed, Paused: paused, Observations: map[int]model.Observation{}, State: model.NewState(obj.GetUID()),
 	}
-	w := &writer{Pass: p}
+	w := &writer{Pass: p, durableCheckpoints: snapshotCheckpointStatus(status)}
 	p.Writer = w
-	// During import the operand namespace may differ from the Helm storage namespace.
-	// An already recorded placement remains authoritative across edits and restarts.
-	found, err := journal.Find(ctx, r.client, p.UID)
+	store, err := journal.Open(ctx, p)
 	if err != nil {
+		p.State = model.NewState(obj.GetUID())
 		return w, err
 	}
-	if found != "" {
-		p.Namespace = found
+	if store == nil || store.State == nil {
+		p.State = model.NewState(obj.GetUID())
+		return w, errors.New("reconciliation state is unavailable")
 	}
-	store, err := openJournal(ctx, r.client, p.Namespace, p.UID)
-	if err != nil {
-		return w, err
+	p.State = store.State
+	// The recorded placement namespace remains authoritative across edits and
+	// restarts. A fresh adoption may establish it on first save.
+	if store.Namespace != "" {
+		p.Namespace = store.Namespace
 	}
-	if !store.Exists && (status["appliedRevision"] != nil || started(status)) {
-		return w, errors.New("trusted network journal is missing")
+	if p.Namespace == "" {
+		p.State = model.NewState(obj.GetUID())
+		return w, errors.New("reconciliation namespace is empty")
 	}
-	w.store, p.State, w.recordNamespace = store, store.State, p.Namespace
+	w.store, w.recordNamespace = store, p.Namespace
+	w.durableState = cloneState(p.State)
+	if !store.Exists && len(status) > 0 && !requiresRecordedState(status) && !observationOnlyStatus(status) {
+		w.seedInitialCheckpoint = true
+	}
 	p.Bindings = p.State.Bindings
 	p.Legacy = p.State.Adopted || adopting(p)
 	p.AccountPullSecrets = map[string]bool{}
@@ -127,52 +145,116 @@ func (r *Reconciler) open(ctx context.Context, obj *unstructured.Unstructured) (
 	return w, nil
 }
 
-// openJournal keeps the active record strictly UID-bound. When an earlier
-// Installation UID released its object but left the fixed active name behind,
-// preserve that evidence under its UID before opening a fresh state record,
-// unless the live Installation is stale, Unmanaged, deleting or already
-// applied or started.
-func openJournal(ctx context.Context, c client.Client, namespace string, uid types.UID) (*journal.Store, error) {
-	store, err := journal.Open(ctx, c, namespace, uid)
-	if !errors.Is(err, journal.ErrUIDMismatch) {
-		return store, err
+var committedStatusFields = []string{"appliedRevision", "appliedConfigHash", "currentVersion", "templateRevision", "imageDigest"}
+
+func committedAppliedMissing(status map[string]any, state *model.State) bool {
+	if state == nil || state.Applied != nil {
+		return false
 	}
-	live := model.Installation()
-	if getErr := c.Get(ctx, client.ObjectKey{Name: model.Name}, live); getErr != nil {
-		return nil, fmt.Errorf("read live KubeOVNInstallation %s: %w", model.Name, getErr)
-	}
-	if live.GetUID() != uid {
-		return nil, fmt.Errorf("%w: live KubeOVNInstallation UID %q does not match opening UID %q",
-			journal.ErrUIDMismatch, live.GetUID(), uid)
-	}
-	if str(live.Object, "spec", "managementState") == "Unmanaged" {
-		return nil, fmt.Errorf("cannot archive journal while live KubeOVNInstallation %s is Unmanaged", model.Name)
-	}
-	if live.GetDeletionTimestamp() != nil {
-		return nil, fmt.Errorf("cannot archive journal while live KubeOVNInstallation %s is being deleted", model.Name)
-	}
-	status := map[string]any{}
-	if live.Object["status"] != nil {
-		current, _, statusErr := unstructured.NestedMap(live.Object, "status")
-		if statusErr != nil {
-			return nil, fmt.Errorf("read live KubeOVNInstallation status: %w", statusErr)
+	for _, key := range committedStatusFields {
+		if status[key] != nil {
+			return true
 		}
-		status = current
 	}
-	if status["appliedRevision"] != nil {
-		return nil, errors.New("cannot archive journal after the network has been applied")
+	return false
+}
+
+func invalidCommittedTopology(state *model.State) bool {
+	if state == nil || state.Applied == nil {
+		return false
+	}
+	expected := len(state.Applied.Bindings)
+	return (expected != 1 && expected != 3) || len(state.Bindings) != expected
+}
+
+// requiresRecordedState reports whether populated public status carries applied
+// or pending network evidence that must have a structured reconciliation
+// checkpoint. Observation-only and pre-transfer diagnostic status can proceed
+// into a first checkpoint or explicit withdrawal.
+func requiresRecordedState(status map[string]any) bool {
+	if len(status) == 0 {
+		return false
+	}
+	if _, exists := status["reconciliation"]; exists {
+		return true
+	}
+	for _, key := range committedStatusFields {
+		if status[key] != nil {
+			return true
+		}
 	}
 	if started(status) {
-		return nil, errors.New("cannot archive journal after reconciliation has started")
+		return true
 	}
-	archived, archiveErr := journal.ArchiveStale(ctx, c, namespace, uid)
-	if archiveErr != nil {
-		return nil, archiveErr
+	if b, ok := status["bootstrap"].(map[string]any); ok {
+		if str(b, "lastCheckpoint") != "" {
+			return true
+		}
+		switch str(b, "phase") {
+		case "Applying", "Completed":
+			return true
+		}
 	}
-	if !archived {
-		return nil, err
+	if a, ok := status["adoption"].(map[string]any); ok && len(a) > 0 {
+		if a["planHash"] != nil || a["plan"] != nil {
+			return true
+		}
+		if str(a, "lastCheckpoint") != "" || a["currentMember"] != nil || a["sharedReplicasTarget"] != nil {
+			return true
+		}
+		if statusListLen(a["completedMembers"]) > 0 {
+			return true
+		}
+		switch str(a, "phase") {
+		case "ApplyingComponents", "MigratingCentral", "Verifying", "Adopted":
+			return true
+		}
 	}
-	return journal.Open(ctx, c, namespace, uid)
+	if u, ok := status["upgrade"].(map[string]any); ok && len(u) > 0 {
+		if u["attemptId"] != nil || u["checkpoint"] != nil || u["completedTime"] != nil {
+			return true
+		}
+		if phase := str(u, "phase"); phase != "" && phase != "Idle" {
+			return true
+		}
+	}
+	if m, _ := status["uninstall"].(map[string]any); len(m) > 0 {
+		return true
+	}
+	if m, _ := status["central"].(map[string]any); len(m) > 0 {
+		return true
+	}
+	if statusListLen(status["components"]) > 0 {
+		return true
+	}
+	if m, _ := status["tls"].(map[string]any); len(m) > 0 {
+		return true
+	}
+	return false
+}
+
+func statusListLen(value any) int {
+	switch typed := value.(type) {
+	case []any:
+		return len(typed)
+	case []string:
+		return len(typed)
+	default:
+		return 0
+	}
+}
+
+func observationOnlyStatus(status map[string]any) bool {
+	if status["observedGeneration"] == nil {
+		return false
+	}
+	for _, key := range []string{"operatorVersion", "desiredVersion", "desiredTemplateRevision"} {
+		if _, exists := status[key]; !exists {
+			return false
+		}
+	}
+	conditions, ok := status["conditions"].([]any)
+	return ok && len(conditions) > 0
 }
 
 func started(status map[string]any) bool {
@@ -181,6 +263,12 @@ func started(status map[string]any) bool {
 }
 
 func adopting(p *model.Pass) bool {
+	if p == nil {
+		return false
+	}
+	if p.State == nil {
+		return str(p.Installation.Object, "spec", "adoption", "mode") == "Adopt"
+	}
 	return p.State.Applied == nil && (str(p.Installation.Object, "spec", "adoption", "mode") == "Adopt" || len(p.State.Adoption) > 0)
 }
 
@@ -196,6 +284,10 @@ func (r *Reconciler) step(ctx context.Context, w *writer) (model.Result, error) 
 		}
 		if !p.Managed {
 			return model.Result{Reason: "ReconciliationPaused", Message: "Unmanaged. Cleanup waits for Managed."}, nil
+		}
+		if model.AdoptionUnsettled(p.State.Adoption) {
+			err := errors.New("adoption checkpoint is unsettled; refusing to start uninstall cleanup")
+			return blocked("RecoveryRequired", err), err
 		}
 		return uninstall.Reconcile(ctx, p)
 	}
@@ -309,9 +401,8 @@ func prepare(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if err != nil {
 		return blocked("InvalidConfiguration", err), nil
 	}
-	p.Config = cfg
-	p.Namespace = str(cfg, "namespace")
-	if p.Namespace == "" {
+	namespace := str(cfg, "namespace")
+	if namespace == "" {
 		return blocked("InvalidConfiguration", errors.New("empty workload namespace")), nil
 	}
 	baseline := p.State.Inputs
@@ -323,6 +414,8 @@ func prepare(ctx context.Context, p *model.Pass) (model.Result, error) {
 			return blocked("UnsafeConfigurationChange", err), nil
 		}
 	}
+	p.Config = cfg
+	p.Namespace = namespace
 	nodes := &corev1.NodeList{}
 	if err := p.Client.List(ctx, nodes); err != nil {
 		return model.Result{}, err
@@ -340,6 +433,9 @@ func prepare(ctx context.Context, p *model.Pass) (model.Result, error) {
 	p.Images, err = release.Images(p.Bundle, cfg)
 	if err != nil {
 		return profileFailure(err)
+	}
+	if res, err := preflightPolicyAPIs(ctx, p); err != nil || !res.Done {
+		return res, err
 	}
 	if len(p.Bindings) == 0 {
 		if applied != nil || adopting(p) {

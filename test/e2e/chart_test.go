@@ -3,15 +3,11 @@
 package e2e
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,18 +25,23 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 )
 
-const chartE2EChartName = "kube-ovn-operator"
+const (
+	chartE2EChartName = "kube-ovn-operator"
+	chartE2EHoldLabel = "kube-ovn-e2e-hold"
+	chartE2EHoldValue = "absent"
+)
 
 var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("chart"), ginkgo.Serial, func() {
-	ginkgo.It("installs the singleton once and changes only the Operator strategy on upgrade", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("creates the singleton once before Operator readiness and changes only the Operator strategy on upgrade", func(ctx ginkgo.SpecContext) {
 		valuesPath := chartE2ERequireValuesPath()
 		values := chartE2ELoadValues(valuesPath)
 		chartPath := chartE2EChartPath()
@@ -48,15 +49,24 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 		operatorNamespace := f.OperatorNamespace
 		fullname := chartE2EChartName
 
-		ginkgo.By("verifying the target is an empty disposable cluster")
+		ginkgo.By("verifying the target is an empty disposable cluster with no Node matching the temporary hold selector")
 		for _, crdName := range []string{
 			"kubeovninstallations.operator.kubeovn.io",
 			"ovncentralmembers.operator.kubeovn.io",
 		} {
 			chartE2EExpectNotFound(ctx, client.ObjectKey{Name: crdName}, &apiextensionsv1.CustomResourceDefinition{})
 		}
+		holdSelector := map[string]string{chartE2EHoldLabel: chartE2EHoldValue}
+		nodes := &corev1.NodeList{}
+		gomega.Expect(f.Client.List(ctx, nodes)).To(gomega.Succeed())
+		gomega.Expect(nodes.Items).NotTo(gomega.BeEmpty(), "the chart E2E flow requires at least one Node")
+		for i := range nodes.Items {
+			node := &nodes.Items[i]
+			gomega.Expect(installE2ENodeMatches(node, holdSelector)).To(gomega.BeFalse(),
+				"Node/%s must not match the temporary hold selector %v", node.Name, holdSelector)
+		}
 
-		ginkgo.By("installing the management chart with post-install singleton creation")
+		ginkgo.By("installing the management chart without --wait and with an unmatched temporary nodeSelector to hold the Operator Deployment")
 		chartE2ERunHelm(ctx,
 			"install", releaseName, chartPath,
 			"--namespace", operatorNamespace,
@@ -64,10 +74,47 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 			"--kubeconfig", f.Kubeconfig,
 			"--kube-context", f.KubeContext,
 			"-f", valuesPath,
-			"--wait",
-			"--wait-for-jobs",
+			"--set-string", "operator.nodeSelector."+chartE2EHoldLabel+"="+chartE2EHoldValue,
 			"--timeout", timeout.String(),
 		)
+
+		ginkgo.By("verifying the held Operator Deployment has desired replica 1, zero ready replicas, and a selector that matches no Node")
+		heldDeployment := &appsv1.Deployment{}
+		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: operatorNamespace, Name: fullname}, heldDeployment)).To(gomega.Succeed())
+		chartE2EExpectOperatorDeployment(heldDeployment, operatorNamespace, fullname, values.Operator)
+		gomega.Expect(heldDeployment.Spec.Replicas).NotTo(gomega.BeNil())
+		gomega.Expect(*heldDeployment.Spec.Replicas).To(gomega.Equal(int32(1)))
+		gomega.Expect(heldDeployment.Spec.Template.Spec.NodeSelector).To(gomega.HaveKeyWithValue(chartE2EHoldLabel, chartE2EHoldValue))
+		gomega.Expect(heldDeployment.Status.ReadyReplicas).To(gomega.Equal(int32(0)), "the held Operator Deployment must have zero ready replicas")
+		gomega.Expect(heldDeployment.Status.AvailableReplicas).To(gomega.Equal(int32(0)), "the held Operator Deployment must have zero available replicas")
+		var heldPod corev1.Pod
+		gomega.Eventually(func(g gomega.Gomega) {
+			pods, err := deploymentPods(ctx, f.Client, heldDeployment)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(pods).To(gomega.HaveLen(1), "the held Operator Deployment must own exactly one Pod")
+			pod := pods[0]
+			g.Expect(pod.Spec.NodeName).To(gomega.BeEmpty(), "held Operator Pod %s/%s must remain unscheduled", pod.Namespace, pod.Name)
+			g.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodPending), "held Operator Pod %s/%s must remain Pending", pod.Namespace, pod.Name)
+			g.Expect(frameworkPodReady(&pod)).To(gomega.BeFalse(), "held Operator Pod %s/%s must not be Ready", pod.Namespace, pod.Name)
+			heldPod = pod
+		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+
+		ginkgo.By("verifying the post-install hook stored the singleton before any Operator readiness or reconciliation")
+		currentInstallation := &operatorv1.KubeOVNInstallation{}
+		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, currentInstallation)).To(gomega.Succeed())
+		gomega.Expect(currentInstallation.UID).NotTo(gomega.BeEmpty())
+		gomega.Expect(currentInstallation.Generation).To(gomega.BeNumerically(">", 0))
+		heldUID := currentInstallation.UID
+		heldSpec := currentInstallation.Spec.DeepCopy()
+		gomega.Expect(currentInstallation.Status).To(gomega.BeZero(), "held Installation must not publish any status before the Operator runs")
+		chartE2EExpectSpecContains(currentInstallation.Spec, values.Cluster.Spec)
+		chartE2EExpectDirectInstallationHook(ctx, operatorNamespace, fullname, currentInstallation, true)
+		chartE2EExpectExactlyOneInstallation(ctx)
+		chartE2EExpectManagementReleaseBoundary(ctx, releaseName, operatorNamespace, true)
+		blockedE2EAssertNoResources(ctx)
+		frameworkAssertNoOperatorStateConfigMap(ctx, operandNamespace(ctx))
+		_, _ = fmt.Fprintf(ginkgo.GinkgoWriter, "held Operator Deployment desiredReplicas=%d readyReplicas=%d pod=%s/%s phase=%s nodeName=%q, KubeOVNInstallation UID=%s\n",
+			*heldDeployment.Spec.Replicas, heldDeployment.Status.ReadyReplicas, heldPod.Namespace, heldPod.Name, heldPod.Status.Phase, heldPod.Spec.NodeName, heldUID)
 
 		ginkgo.By("waiting for both management CRDs to be established")
 		for _, crdName := range []string{
@@ -77,25 +124,51 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 			chartE2EWaitForCRD(ctx, crdName, timeout, poll)
 		}
 
-		ginkgo.By("waiting for the host-networked Operator Deployment")
-		deployment := chartE2EWaitForOperatorDeployment(ctx, operatorNamespace, fullname, timeout, poll)
-		chartE2EExpectOperatorDeployment(deployment, operatorNamespace, fullname, values.Operator)
-
-		ginkgo.By("verifying the post-install hook created exactly the requested singleton")
-		currentInstallation := chartE2EWaitForInstallation(ctx, timeout, poll)
-		chartE2EExpectSpecContains(currentInstallation.Spec, values.Cluster.Spec)
-		chartE2EExpectExactlyOneInstallation(ctx)
-		chartE2EExpectHookResourcesRemoved(ctx, operatorNamespace, fullname, timeout, poll)
-		chartE2EExpectManagementReleaseBoundary(ctx, releaseName, operatorNamespace, true)
-
-		ginkgo.By("verifying admission is serving before relying on the managed network")
+		ginkgo.By("verifying native admission policies are installed without a self-hosted webhook, CA, or Service and enforce deletion protection")
+		chartE2EExpectNoLegacyAdmission(ctx, operatorNamespace, fullname)
+		chartE2EExpectNativeAdmissionContract(ctx, operatorNamespace)
+		heldNative := chartE2ESnapshotNativeAdmission(ctx)
 		chartE2EExpectAdmissionActive(ctx, currentInstallation)
 
-		ginkgo.By("waiting for the managed Installation to converge")
-		currentInstallation = waitReady(ctx)
+		ginkgo.By("restoring Operator scheduling with the original chart values and no extra selector")
+		chartE2ERunHelm(ctx,
+			"upgrade", releaseName, chartPath,
+			"--namespace", operatorNamespace,
+			"--kubeconfig", f.Kubeconfig,
+			"--kube-context", f.KubeContext,
+			"--reset-values",
+			"-f", valuesPath,
+			"--wait",
+			"--timeout", timeout.String(),
+		)
 
-		trustBefore := chartE2EInspectAdmissionTrust(ctx, operatorNamespace, fullname)
-		chartE2EValidateAdmissionCertificate(ctx, operatorNamespace, fullname)
+		ginkgo.By("verifying the restored Operator Deployment becomes Ready with the original selector")
+		deployment := chartE2EWaitForOperatorDeployment(ctx, operatorNamespace, fullname, timeout, poll)
+		chartE2EExpectOperatorDeployment(deployment, operatorNamespace, fullname, values.Operator)
+		gomega.Expect(deployment.Spec.Template.Spec.NodeSelector).NotTo(gomega.HaveKey(chartE2EHoldLabel), "the restore upgrade must remove the temporary hold selector")
+
+		ginkgo.By("verifying the same Installation UID and spec converge without resubmission")
+		restored := installation(ctx)
+		gomega.Expect(restored.UID).To(gomega.Equal(heldUID))
+		gomega.Expect(restored.Spec).To(gomega.Equal(*heldSpec), "the restore upgrade must not alter the existing Installation spec")
+		chartE2EExpectExactlyOneInstallation(ctx)
+		chartE2EExpectDirectInstallationHook(ctx, operatorNamespace, fullname, restored, false)
+		chartE2EExpectManagementReleaseBoundary(ctx, releaseName, operatorNamespace, false)
+		chartE2EExpectNoLegacyAdmission(ctx, operatorNamespace, fullname)
+		chartE2EExpectNativeAdmissionContract(ctx, operatorNamespace)
+		nativeBefore := chartE2ESnapshotNativeAdmission(ctx)
+		gomega.Expect(nativeBefore).To(gomega.Equal(heldNative), "native admission policies and bindings must be reused across the restore upgrade")
+		chartE2EExpectAdmissionActive(ctx, restored)
+
+		currentInstallation = waitReady(ctx)
+		gomega.Expect(currentInstallation.UID).To(gomega.Equal(heldUID))
+		gomega.Expect(currentInstallation.Spec).To(gomega.Equal(*heldSpec))
+		reconciliation, _ := frameworkAssertReconciliationReady(ctx, currentInstallation)
+		gomega.Expect(reconciliation.Applied.ConfigHash).NotTo(gomega.BeEmpty())
+		gomega.Expect(reconciliation.Inventory).NotTo(gomega.BeEmpty())
+		frameworkAssertNoOperatorStateConfigMap(ctx, operandNamespace(ctx))
+		_, _ = fmt.Fprintf(ginkgo.GinkgoWriter, "restored Operator Deployment readyReplicas=%d, KubeOVNInstallation UID=%s appliedRevision=%d topologyRevision=%d\n",
+			deployment.Status.ReadyReplicas, currentInstallation.UID, reconciliation.Applied.Revision, reconciliation.Applied.TopologyRevision)
 
 		ginkgo.By("changing only operator.strategy from RollingUpdate to Recreate through the same release")
 		overridePath := filepath.Join(ginkgo.GinkgoT().TempDir(), "recreate-strategy.yaml")
@@ -116,7 +189,6 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 			"-f", valuesPath,
 			"-f", overridePath,
 			"--wait",
-			"--wait-for-jobs",
 			"--timeout", timeout.String(),
 		)
 
@@ -137,21 +209,22 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 			g.Expect(uids).To(gomega.Equal(podUIDsBeforeUpgrade), "a strategy-only chart upgrade must not recycle the Operator Pod")
 		}, 4*time.Second, poll).WithContext(ctx).Should(gomega.Succeed())
 
-		ginkgo.By("verifying the existing Installation intent, admission trust, and single release identity are preserved")
+		ginkgo.By("verifying the existing Installation intent, native policy identities, and single release identity are preserved")
 		installationAfterUpgrade := installation(ctx)
 		gomega.Expect(installationAfterUpgrade.UID).To(gomega.Equal(installationBeforeUpgrade.UID))
 		gomega.Expect(installationAfterUpgrade.Spec).To(gomega.Equal(installationBeforeUpgrade.Spec), "a management-chart upgrade must not overwrite the existing Installation spec")
 		chartE2EExpectExactlyOneInstallation(ctx)
-		chartE2EExpectHookResourcesRemoved(ctx, operatorNamespace, fullname, timeout, poll)
+		chartE2EExpectDirectInstallationHook(ctx, operatorNamespace, fullname, installationAfterUpgrade, false)
 		chartE2EExpectManagementReleaseBoundary(ctx, releaseName, operatorNamespace, false)
-
-		trustAfter := chartE2EInspectAdmissionTrust(ctx, operatorNamespace, fullname)
-		gomega.Expect(trustAfter).To(gomega.Equal(trustBefore), "the admission certificate and trust bundle must be reused across a management-chart upgrade")
-		chartE2EValidateAdmissionCertificate(ctx, operatorNamespace, fullname)
+		chartE2EExpectNoLegacyAdmission(ctx, operatorNamespace, fullname)
+		chartE2EExpectNativeAdmissionContract(ctx, operatorNamespace)
+		nativeAfter := chartE2ESnapshotNativeAdmission(ctx)
+		gomega.Expect(nativeAfter).To(gomega.Equal(nativeBefore), "native admission policies and bindings must be reused across a management-chart upgrade")
 		chartE2EExpectAdmissionActive(ctx, installationAfterUpgrade)
 
 		ginkgo.By("confirming the preserved Installation remains available")
-		waitReady(ctx)
+		final := waitReady(ctx)
+		gomega.Expect(final.UID).To(gomega.Equal(installationBeforeUpgrade.UID))
 	})
 })
 
@@ -193,6 +266,10 @@ func chartE2ELoadValues(path string) chartE2EValues {
 
 	strategyType := chartE2EStringField(values.Operator, "strategy", "type")
 	gomega.Expect(strategyType == "" || strategyType == "RollingUpdate").To(gomega.BeTrue(), "E2E_CHART_VALUES must start with operator.strategy.type RollingUpdate, got %q", strategyType)
+	if selector, ok := values.Operator["nodeSelector"].(map[string]any); ok {
+		_, exists := selector[chartE2EHoldLabel]
+		gomega.Expect(exists).To(gomega.BeFalse(), "E2E_CHART_VALUES must not define the temporary hold label %s", chartE2EHoldLabel)
+	}
 	return values
 }
 
@@ -237,9 +314,16 @@ func chartE2ERunHelm(ctx context.Context, args ...string) string {
 
 func chartE2EExpectAdmissionActive(ctx context.Context, current *operatorv1.KubeOVNInstallation) {
 	ginkgo.GinkgoHelper()
-	err := f.Client.Delete(ctx, current.DeepCopy(), client.DryRunAll,
-		client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationForeground))
-	admissionE2EExpectWebhookDenied(err, "validate-installation.operator.kubeovn.io", "ProtectedNetworkUninstall")
+	warningClient, warnings := frameworkWarningClient()
+	var denial error
+	gomega.Eventually(func(g gomega.Gomega) {
+		warnings.reset()
+		denial = warningClient.Delete(ctx, current.DeepCopy(), client.DryRunAll)
+		g.Expect(denial).To(gomega.HaveOccurred(), "the dry-run Installation deletion must be denied once native admission policies are active")
+		g.Expect(apierrors.IsForbidden(denial)).To(gomega.BeTrue(), "expected Forbidden from ValidatingAdmissionPolicy %s, got %v", e2ePolicyInstallation, denial)
+		g.Expect(warnings.contains(e2eNetworkWarningDelete, e2eNetworkWarningImpact)).To(gomega.BeTrue(), "a rejected network deletion must include the disruption warning")
+	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+	e2eExpectVAPDenied(denial, e2ePolicyInstallation, "ProtectedNetworkUninstall")
 }
 
 func chartE2EExpectNotFound(ctx context.Context, key client.ObjectKey, object client.Object) {
@@ -285,6 +369,20 @@ func chartE2EExpectOperatorDeployment(deployment *appsv1.Deployment, namespace, 
 	podSpec := deployment.Spec.Template.Spec
 	gomega.Expect(podSpec.HostNetwork).To(gomega.BeTrue())
 	gomega.Expect(podSpec.DNSPolicy).To(gomega.Equal(corev1.DNSClusterFirstWithHostNet))
+	gomega.Expect(podSpec.ServiceAccountName).To(gomega.Equal("kube-ovn-operator"))
+	for _, volume := range podSpec.Volumes {
+		gomega.Expect(volume.Name).NotTo(gomega.Equal("webhook-certs"))
+		gomega.Expect(volume.Secret).To(gomega.BeNil(), "the Operator must not mount a self-hosted webhook certificate Secret")
+	}
+	operatorGoContainer := installE2EContainer(&podSpec, "operator")
+	gomega.Expect(operatorGoContainer).NotTo(gomega.BeNil())
+	for _, arg := range operatorGoContainer.Args {
+		gomega.Expect(arg).NotTo(gomega.ContainSubstring("webhook"))
+	}
+	for _, port := range operatorGoContainer.Ports {
+		gomega.Expect(port.Name).NotTo(gomega.Equal("webhook"))
+		gomega.Expect(port.ContainerPort).NotTo(gomega.Equal(int32(9443)))
+	}
 
 	if len(values) == 0 {
 		gomega.Expect(deployment.Spec.Strategy.Type).To(gomega.Equal(appsv1.RollingUpdateDeploymentStrategyType))
@@ -355,17 +453,6 @@ func chartE2EExpectOperatorDeployment(deployment *appsv1.Deployment, namespace, 
 	}
 }
 
-func chartE2EWaitForInstallation(ctx context.Context, timeout, poll time.Duration) *operatorv1.KubeOVNInstallation {
-	ginkgo.GinkgoHelper()
-	current := &operatorv1.KubeOVNInstallation{}
-	gomega.Eventually(func(g gomega.Gomega) {
-		g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: "cluster"}, current)).To(gomega.Succeed())
-		g.Expect(current.UID).NotTo(gomega.BeEmpty())
-		g.Expect(current.Generation).To(gomega.BeNumerically(">", 0))
-	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
-	return current
-}
-
 func chartE2EExpectExactlyOneInstallation(ctx context.Context) {
 	ginkgo.GinkgoHelper()
 	list := &operatorv1.KubeOVNInstallationList{}
@@ -374,18 +461,56 @@ func chartE2EExpectExactlyOneInstallation(ctx context.Context) {
 	gomega.Expect(list.Items[0].Name).To(gomega.Equal("cluster"))
 }
 
-func chartE2EExpectHookResourcesRemoved(ctx context.Context, namespace, fullname string, timeout, poll time.Duration) {
+func chartE2EExpectDirectInstallationHook(ctx context.Context, namespace, fullname string, current *operatorv1.KubeOVNInstallation, expectHookInRelease bool) {
 	ginkgo.GinkgoHelper()
-	hookName := fullname + "-cluster-init"
-	gomega.Eventually(func(g gomega.Gomega) {
-		configMap := &corev1.ConfigMap{}
-		err := f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: hookName}, configMap)
-		g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "post-install ConfigMap %s/%s should be removed after hook success, got %v", namespace, hookName, err)
+	hooks := chartE2ERunHelm(ctx,
+		"get", "hooks", fullname,
+		"--namespace", namespace,
+		"--kubeconfig", f.Kubeconfig,
+		"--kube-context", f.KubeContext,
+	)
+	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("post-upgrade"), "a management-chart upgrade must not execute singleton creation again")
+	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("kind: Job"))
+	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("kind: ConfigMap"))
+	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("- init"))
+	if expectHookInRelease {
+		gomega.Expect(hooks).To(gomega.ContainSubstring("post-install"), "the Chart must define the one-time singleton creation as a post-install hook")
+		gomega.Expect(hooks).To(gomega.ContainSubstring("kind: KubeOVNInstallation"))
+		gomega.Expect(hooks).To(gomega.ContainSubstring("name: cluster"))
+	}
 
-		job := &batchv1.Job{}
-		err = f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: hookName}, job)
-		g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "post-install Job %s/%s should be removed after hook success, got %v", namespace, hookName, err)
-	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+	for _, kind := range []client.Object{
+		&corev1.ConfigMap{},
+		&batchv1.Job{},
+	} {
+		err := f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: fullname + "-cluster-init"}, kind)
+		gomega.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "post-install init %T %s/%s must be absent, got %v", kind, namespace, fullname, err)
+	}
+
+	gomega.Expect(current.Annotations).To(gomega.HaveKeyWithValue("helm.sh/hook", "post-install"))
+	gomega.Expect(current.Annotations).To(gomega.HaveKeyWithValue("helm.sh/resource-policy", "keep"))
+	gomega.Expect(current.Annotations["helm.sh/hook-delete-policy"]).To(gomega.ContainSubstring("hook-failed"))
+	gomega.Expect(current.Annotations["helm.sh/hook-delete-policy"]).NotTo(gomega.ContainSubstring("hook-succeeded"))
+	gomega.Expect(current.Annotations["helm.sh/hook-delete-policy"]).NotTo(gomega.ContainSubstring("before-hook-creation"))
+}
+
+func chartE2EDecodeYAMLObjects(data string) []*unstructured.Unstructured {
+	ginkgo.GinkgoHelper()
+	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(data), 4096)
+	objects := []*unstructured.Unstructured{}
+	for {
+		obj := &unstructured.Unstructured{}
+		err := decoder.Decode(obj)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred(), "decode Helm output as YAML objects")
+		if len(obj.Object) == 0 {
+			continue
+		}
+		objects = append(objects, obj)
+	}
+	return objects
 }
 
 func chartE2EExpectManagementReleaseBoundary(ctx context.Context, releaseName, namespace string, expectPostInstall bool) {
@@ -396,7 +521,23 @@ func chartE2EExpectManagementReleaseBoundary(ctx context.Context, releaseName, n
 		"--kubeconfig", f.Kubeconfig,
 		"--kube-context", f.KubeContext,
 	)
-	gomega.Expect(manifest).NotTo(gomega.ContainSubstring("kind: KubeOVNInstallation"), "the management release must not own KubeOVNInstallation/cluster")
+	manifestObjects := chartE2EDecodeYAMLObjects(manifest)
+	gomega.Expect(manifestObjects).NotTo(gomega.BeEmpty())
+	policyCount, bindingCount := 0, 0
+	for _, object := range manifestObjects {
+		switch object.GetKind() {
+		case "KubeOVNInstallation":
+			gomega.ExpectWithOffset(1, false).To(gomega.BeTrue(), "the management release must not own KubeOVNInstallation/%s", object.GetName())
+		case "Job", "ConfigMap", "Service", "Secret", "ValidatingWebhookConfiguration":
+			gomega.ExpectWithOffset(1, false).To(gomega.BeTrue(), "the management release must not render %s/%s", object.GetKind(), object.GetName())
+		case "ValidatingAdmissionPolicy":
+			policyCount++
+		case "ValidatingAdmissionPolicyBinding":
+			bindingCount++
+		}
+	}
+	gomega.ExpectWithOffset(1, policyCount).To(gomega.Equal(5), "the management release must render five ValidatingAdmissionPolicies")
+	gomega.ExpectWithOffset(1, bindingCount).To(gomega.Equal(5), "the management release must render five ValidatingAdmissionPolicyBindings")
 
 	hooks := chartE2ERunHelm(ctx,
 		"get", "hooks", releaseName,
@@ -404,85 +545,173 @@ func chartE2EExpectManagementReleaseBoundary(ctx context.Context, releaseName, n
 		"--kubeconfig", f.Kubeconfig,
 		"--kube-context", f.KubeContext,
 	)
+	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("post-upgrade"), "a management-chart upgrade must not execute singleton creation again")
+	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("kind: Job"))
+	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("kind: ConfigMap"))
 	if expectPostInstall {
 		gomega.Expect(hooks).To(gomega.ContainSubstring("post-install"), "the Chart must define the one-time singleton creation as a post-install hook")
+		gomega.Expect(hooks).To(gomega.ContainSubstring("kind: KubeOVNInstallation"))
 	}
-	gomega.Expect(hooks).NotTo(gomega.ContainSubstring("post-upgrade"), "a management-chart upgrade must not execute singleton creation again")
 }
 
-type chartE2EAdmissionTrust struct {
-	SecretUID        types.UID
-	SecretDataDigest string
-	WebhookUID       types.UID
-	CABundleDigest   string
-}
-
-func chartE2EInspectAdmissionTrust(ctx context.Context, namespace, fullname string) chartE2EAdmissionTrust {
+func chartE2EExpectNoLegacyAdmission(ctx context.Context, namespace, fullname string) {
 	ginkgo.GinkgoHelper()
-	secret := &corev1.Secret{}
-	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: fullname + "-webhook-cert"}, secret)).To(gomega.Succeed())
-	for _, key := range []string{"ca.crt", "tls.crt", "tls.key"} {
-		gomega.Expect(secret.Data[key]).NotTo(gomega.BeEmpty(), "admission Secret is missing %s", key)
+	for _, object := range []client.Object{
+		&corev1.Service{},
+		&corev1.Secret{},
+		&admissionregistrationv1.ValidatingWebhookConfiguration{},
+	} {
+		err := f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: fullname + "-webhook"}, object)
+		if _, ok := object.(*corev1.Secret); ok {
+			err = f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: fullname + "-webhook-cert"}, object)
+		}
+		if _, ok := object.(*admissionregistrationv1.ValidatingWebhookConfiguration); ok {
+			err = f.Client.Get(ctx, client.ObjectKey{Name: fullname + "-validating"}, object)
+		}
+		gomega.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "legacy admission resource %T must be absent, got %v", object, err)
 	}
 
-	webhooks := &admissionregistrationv1.ValidatingWebhookConfiguration{}
-	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: fullname + "-validating"}, webhooks)).To(gomega.Succeed())
-	gomega.Expect(webhooks.Webhooks).To(gomega.HaveLen(3))
-	var caBundle bytes.Buffer
-	for _, webhook := range webhooks.Webhooks {
-		gomega.Expect(webhook.ClientConfig.Service).NotTo(gomega.BeNil(), "webhook %s has no Service client configuration", webhook.Name)
-		gomega.Expect(webhook.ClientConfig.Service.Name).To(gomega.Equal(fullname + "-webhook"))
-		gomega.Expect(webhook.ClientConfig.Service.Namespace).To(gomega.Equal(namespace))
-		gomega.Expect(bytes.Equal(webhook.ClientConfig.CABundle, secret.Data["ca.crt"])).To(gomega.BeTrue(), "webhook %s CA bundle differs from the admission Secret", webhook.Name)
-		caBundle.Write(webhook.ClientConfig.CABundle)
+	jobs := &batchv1.JobList{}
+	gomega.Expect(f.Client.List(ctx, jobs, client.InNamespace(namespace))).To(gomega.Succeed())
+	gomega.Expect(jobs.Items).To(gomega.BeEmpty(), "the management Chart must not create Jobs")
+	services := &corev1.ServiceList{}
+	gomega.Expect(f.Client.List(ctx, services, client.InNamespace(namespace))).To(gomega.Succeed())
+	gomega.Expect(services.Items).To(gomega.BeEmpty(), "the management Chart must not create an admission Service")
+	secrets := &corev1.SecretList{}
+	gomega.Expect(f.Client.List(ctx, secrets, client.InNamespace(namespace))).To(gomega.Succeed())
+	for i := range secrets.Items {
+		gomega.Expect(secrets.Items[i].Type).NotTo(gomega.Equal(corev1.SecretTypeTLS), "the management Chart must not create an admission TLS Secret")
 	}
-
-	return chartE2EAdmissionTrust{
-		SecretUID:        secret.UID,
-		SecretDataDigest: chartE2EHashSecretData(secret.Data),
-		WebhookUID:       webhooks.UID,
-		CABundleDigest:   chartE2EHashBytes(caBundle.Bytes()),
-	}
+	err := f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: fullname + "-cluster-init"}, &corev1.ConfigMap{})
+	gomega.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "the management Chart must not create an init ConfigMap")
 }
 
-func chartE2EValidateAdmissionCertificate(ctx context.Context, namespace, fullname string) {
+type chartE2ENativeAdmissionSnapshot struct {
+	Policies map[string]chartE2EPolicySnapshot
+	Bindings map[string]chartE2EBindingSnapshot
+}
+
+type chartE2EPolicySnapshot struct {
+	UID         types.UID
+	Spec        admissionregistrationv1.ValidatingAdmissionPolicySpec
+	Labels      map[string]string
+	Annotations map[string]string
+}
+
+type chartE2EBindingSnapshot struct {
+	UID         types.UID
+	Spec        admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec
+	Labels      map[string]string
+	Annotations map[string]string
+}
+
+func chartE2ESnapshotNativeAdmission(ctx context.Context) chartE2ENativeAdmissionSnapshot {
 	ginkgo.GinkgoHelper()
-	secret := &corev1.Secret{}
-	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: fullname + "-webhook-cert"}, secret)).To(gomega.Succeed())
-	pair, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"])
-	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "admission certificate and private key do not match")
-	gomega.Expect(pair.Certificate).NotTo(gomega.BeEmpty())
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "parse admission certificate")
-
-	block, _ := pem.Decode(secret.Data["ca.crt"])
-	gomega.Expect(block).NotTo(gomega.BeNil(), "admission ca.crt is not PEM")
-	authority, err := x509.ParseCertificate(block.Bytes)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "parse admission CA")
-	gomega.Expect(leaf.CheckSignatureFrom(authority)).To(gomega.Succeed(), "admission certificate is not signed by the admission CA")
-	serviceDNS := fmt.Sprintf("%s-webhook.%s.svc", fullname, namespace)
-	gomega.Expect(leaf.VerifyHostname(serviceDNS)).To(gomega.Succeed(), "admission certificate does not cover %s", serviceDNS)
+	snapshot := chartE2ENativeAdmissionSnapshot{
+		Policies: map[string]chartE2EPolicySnapshot{},
+		Bindings: map[string]chartE2EBindingSnapshot{},
+	}
+	for _, name := range []string{
+		e2ePolicyInstallation,
+		e2ePolicyMember,
+		e2ePolicyMemberDelete,
+		e2ePolicyStatus,
+		e2ePolicyNetworkWarning,
+	} {
+		policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		err := f.Client.Get(ctx, client.ObjectKey{Name: name}, policy)
+		gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+		binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+		gomega.ExpectWithOffset(1, f.Client.Get(ctx, client.ObjectKey{Name: name}, binding)).To(gomega.Succeed())
+		snapshot.Policies[name] = chartE2EPolicySnapshot{
+			UID:         policy.UID,
+			Spec:        *policy.Spec.DeepCopy(),
+			Labels:      policy.Labels,
+			Annotations: policy.Annotations,
+		}
+		snapshot.Bindings[name] = chartE2EBindingSnapshot{
+			UID:         binding.UID,
+			Spec:        *binding.Spec.DeepCopy(),
+			Labels:      binding.Labels,
+			Annotations: binding.Annotations,
+		}
+	}
+	return snapshot
 }
 
-func chartE2EHashSecretData(data map[string][]byte) string {
-	keys := make([]string, 0, len(data))
-	for key := range data {
-		keys = append(keys, key)
+func chartE2EExpectNativeAdmissionContract(ctx context.Context, namespace string) {
+	ginkgo.GinkgoHelper()
+	frameworkAssertNativePolicies(ctx, namespace)
+
+	installationPolicy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: e2ePolicyInstallation}, installationPolicy)).To(gomega.Succeed())
+	gomega.Expect(chartE2EPolicyCovers(installationPolicy, "kubeovninstallations", "CREATE", "UPDATE", "DELETE")).To(gomega.BeTrue(), "installation policy must guard CREATE, UPDATE and DELETE")
+	encoded, err := json.Marshal(installationPolicy.Spec)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(string(encoded)).To(gomega.ContainSubstring("status.reconciliation.pending"), "installation delete policy must check oldObject.status.reconciliation.pending")
+	gomega.Expect(string(encoded)).To(gomega.ContainSubstring("status.reconciliation.installationUID"), "installation delete policy must validate the published reconciliation UID")
+
+	memberPolicy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: e2ePolicyMember}, memberPolicy)).To(gomega.Succeed())
+	gomega.Expect(chartE2EPolicyCovers(memberPolicy, "ovncentralmembers", "CREATE", "UPDATE")).To(gomega.BeTrue(), "member policy must guard CREATE and UPDATE")
+	memberDelete := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: e2ePolicyMemberDelete}, memberDelete)).To(gomega.Succeed())
+	gomega.Expect(chartE2EPolicyCovers(memberDelete, "ovncentralmembers", "DELETE")).To(gomega.BeTrue(), "member delete policy must guard DELETE")
+
+	statusPolicy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: e2ePolicyStatus}, statusPolicy)).To(gomega.Succeed())
+	gomega.Expect(chartE2EPolicyCovers(statusPolicy, "kubeovninstallations/status", "UPDATE")).To(gomega.BeTrue(), "status policy must guard Installation status")
+	gomega.Expect(chartE2EPolicyCovers(statusPolicy, "ovncentralmembers/status", "UPDATE")).To(gomega.BeTrue(), "status policy must guard Member status")
+
+	warningPolicy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: e2ePolicyNetworkWarning}, warningPolicy)).To(gomega.Succeed())
+	gomega.Expect(chartE2EPolicyCovers(warningPolicy, "kubeovninstallations", "DELETE")).To(gomega.BeTrue(), "network warning policy must match Installation DELETE")
+	warningBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: e2ePolicyNetworkWarning}, warningBinding)).To(gomega.Succeed())
+	gomega.Expect(warningBinding.Spec.ValidationActions).To(gomega.ContainElement(admissionregistrationv1.Warn))
+	for _, name := range []string{e2ePolicyInstallation, e2ePolicyMember, e2ePolicyMemberDelete, e2ePolicyStatus} {
+		binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+		gomega.ExpectWithOffset(1, f.Client.Get(ctx, client.ObjectKey{Name: name}, binding)).To(gomega.Succeed())
+		gomega.ExpectWithOffset(1, binding.Spec.ValidationActions).To(gomega.ContainElement(admissionregistrationv1.Deny), "%s binding must deny", name)
 	}
-	sort.Strings(keys)
-	hash := sha256.New()
-	for _, key := range keys {
-		hash.Write([]byte(key))
-		hash.Write([]byte{0})
-		hash.Write(data[key])
-		hash.Write([]byte{0})
-	}
-	return hex.EncodeToString(hash.Sum(nil))
 }
 
-func chartE2EHashBytes(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+func chartE2EPolicyCovers(policy *admissionregistrationv1.ValidatingAdmissionPolicy, resource string, operations ...string) bool {
+	if policy == nil || policy.Spec.MatchConstraints == nil {
+		return false
+	}
+	for _, rule := range policy.Spec.MatchConstraints.ResourceRules {
+		if !slicesContains(rule.Resources, resource) {
+			continue
+		}
+		matched := true
+		for _, operation := range operations {
+			found := false
+			for _, candidate := range rule.Operations {
+				if string(candidate) == operation {
+					found = true
+					break
+				}
+			}
+			if !found {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func slicesContains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 func chartE2EOperatorPodUIDs(ctx context.Context, deployment *appsv1.Deployment) []types.UID {

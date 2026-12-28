@@ -21,7 +21,7 @@ SCRIPTS = ROOT / "hack" / "e2e"
 FLOWS = {
     "management": ["management", "blocked"],
     "blocked": ["blocked"],
-    "install": ["management", "install", "smoke", "admission", "network"],
+    "install": ["install", "smoke", "admission", "network"],
     "placement": ["placement", "smoke"],
     "chart": ["chart", "smoke"],
     "adopt": ["adopt", "smoke", "network"],

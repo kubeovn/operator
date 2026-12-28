@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
@@ -161,16 +162,83 @@ func PublishCommittedPlacement(ctx context.Context, p *model.Pass) error {
 }
 
 func writeMemberStatus(ctx context.Context, p *model.Pass, member *unstructured.Unstructured, desired map[string]any) error {
-	next := member.DeepCopy()
+	name := member.GetName()
+	live := model.Member()
+	if err := p.Client.Get(ctx, client.ObjectKey{Name: name}, live); err != nil {
+		return fmt.Errorf("read %s status: %w", name, err)
+	}
+	if live.GetUID() != member.GetUID() {
+		return fmt.Errorf("read %s status: member UID changed from %q to %q", name, member.GetUID(), live.GetUID())
+	}
+	status := map[string]any{}
+	for key, value := range desired {
+		status[key] = cloneMemberStatusValue(value)
+	}
+	if retainMemberCheckpoint(p, name) {
+		if checkpoint, found, err := unstructured.NestedFieldCopy(live.Object, "status", "replacementCheckpoint"); err != nil {
+			return fmt.Errorf("read %s status replacementCheckpoint: %w", name, err)
+		} else if found && checkpoint != nil {
+			status["replacementCheckpoint"] = checkpoint
+		}
+	} else {
+		delete(status, "replacementCheckpoint")
+	}
+	next := live.DeepCopy()
 	if next.GroupVersionKind().Empty() {
 		next.SetGroupVersionKind(model.Member().GroupVersionKind())
 	}
-	next.Object["status"] = desired
+	next.Object["status"] = status
 	if err := p.Client.Status().Update(ctx, next); err != nil {
-		return fmt.Errorf("update %s status: %w", member.GetName(), err)
+		return fmt.Errorf("update %s status: %w", name, err)
 	}
 	*member = *next
 	return nil
+}
+
+func retainMemberCheckpoint(p *model.Pass, slotName string) bool {
+	if p == nil {
+		return false
+	}
+	if p.State != nil && len(p.State.Move) > 0 && asString(p.State.Move["slot"]) == slotName {
+		return true
+	}
+	if reconciliationMoveRefTargets(p.Status, slotName) {
+		return true
+	}
+	if p.Installation != nil {
+		if status, ok := p.Installation.Object["status"].(map[string]any); ok && reconciliationMoveRefTargets(status, slotName) {
+			return true
+		}
+	}
+	return false
+}
+
+func reconciliationMoveRefTargets(status map[string]any, slotName string) bool {
+	reconciliation := asMap(status["reconciliation"])
+	ref := asMap(reconciliation["moveRef"])
+	if len(ref) == 0 {
+		return false
+	}
+	return asString(ref["name"]) == slotName
+}
+
+func cloneMemberStatusValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			out[key] = cloneMemberStatusValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = cloneMemberStatusValue(item)
+		}
+		return out
+	default:
+		return typed
+	}
 }
 
 func slotForMemberName(name string) (int, bool) {
@@ -220,6 +288,9 @@ func desiredMemberStatus(
 	}
 	if sb := observedDatabase(observation.SB); sb != nil {
 		status["southbound"] = sb
+	}
+	if checkpoint, found := existing["replacementCheckpoint"]; found && checkpoint != nil && retainMemberCheckpoint(p, model.SlotName(slot)) {
+		status["replacementCheckpoint"] = cloneMemberStatusValue(checkpoint)
 	}
 
 	dbObserved := snapshot.dbObserved[slot]

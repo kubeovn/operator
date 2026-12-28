@@ -1,0 +1,49 @@
+apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  annotations:
+    alm-examples: '[]'
+    capabilities: Basic Install
+    categories: Networking
+    containerImage: registry.alauda.io/kubeovn/kube-ovn-operator:0.1.0
+    description: Manages the primary Kube-OVN network on Kubernetes.
+  name: kube-ovn-operator.v0.0.0
+spec:
+  apiservicedefinitions: {}
+  customresourcedefinitions:
+    owned:
+    - description: Singleton desired state, lifecycle controls, and observed status of the primary Kube-OVN network.
+      displayName: Kube-OVN Installation
+      kind: KubeOVNInstallation
+      name: kubeovninstallations.operator.kubeovn.io
+      version: v1alpha1
+    - description: Operator-managed placement slot for one OVN Central voter with a Northbound and Southbound database voter.
+      displayName: OVN Central Member
+      kind: OVNCentralMember
+      name: ovncentralmembers.operator.kubeovn.io
+      version: v1alpha1
+  description: The Kube-OVN Operator manages the primary Kube-OVN network directly through Kubernetes APIs, renders and reconciles its components from an immutable release bundle, supports existing Helm cluster adoption, and removes verified owned resources in dependency order.
+  displayName: Kube-OVN Operator
+  install:
+    spec:
+      deployments: []
+    strategy: deployment
+  installModes:
+  - supported: false
+    type: OwnNamespace
+  - supported: false
+    type: SingleNamespace
+  - supported: false
+    type: MultiNamespace
+  - supported: true
+    type: AllNamespaces
+  keywords:
+  - kube-ovn
+  - kubernetes
+  - networking
+  - ovn
+  maturity: alpha
+  minKubeVersion: 1.30.0
+  provider:
+    name: Kube-OVN
+  version: 0.0.0

@@ -1,0 +1,460 @@
+# Backs: [NET-0318 Central Member Lifecycle]
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ovncentralmembers.operator.kubeovn.io
+spec:
+  group: operator.kubeovn.io
+  names:
+    kind: OVNCentralMember
+    listKind: OVNCentralMemberList
+    plural: ovncentralmembers
+    singular: ovncentralmember
+    shortNames:
+      - ovncm
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Desired
+          type: string
+          jsonPath: .spec.nodeName
+        - name: Current
+          type: string
+          jsonPath: .status.currentNode
+        - name: NBRole
+          type: string
+          jsonPath: .status.northbound.role
+        - name: SBRole
+          type: string
+          jsonPath: .status.southbound.role
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: OVNCentralMember represents one Operator-managed workload position with one voter in each of the Northbound and Southbound databases.
+          required:
+            - spec
+          x-kubernetes-validations:
+            - rule: "self.metadata.name in ['central-0', 'central-1', 'central-2'] && (!has(self.status) || !has(self.status.workloadRef) || self.status.workloadRef.name == {'central-0':'ovn-central1', 'central-1':'ovn-central2', 'central-2':'ovn-central3'}[self.metadata.name])"
+              message: "OVNCentralMember must use a supported Central position and its matching Deployment name"
+              fieldPath: ".spec"
+          properties:
+            spec:
+              type: object
+              description: The Operator initializes a stable slot. A cluster administrator changes nodeName to move the slot in a three-voter cluster.
+              required:
+                - installationRef
+                - nodeName
+              properties:
+                installationRef:
+                  type: object
+                  description: Immutable reference to the owning singleton KubeOVNInstallation.
+                  required:
+                    - name
+                    - uid
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "installationRef is immutable"
+                      fieldPath: ".uid"
+                  properties:
+                    name:
+                      type: string
+                      enum: [cluster]
+                      description: Name of the owning KubeOVNInstallation singleton.
+                    uid:
+                      type: string
+                      minLength: 1
+                      maxLength: 128
+                      description: Kubernetes metadata.uid of the owning KubeOVNInstallation singleton.
+                nodeName:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                  pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                  description: Desired Kubernetes Node name. The Operator resolves and checks the Node UID, address and database storage before moving a member.
+            status:
+              type: object
+              description: Committed placement, observed workload and voter health, and progress toward the desired placement. replacementCheckpoint persists slot-specific replacement move details before Installation status.reconciliation.moveRef references their digest; cross-resource updates are not atomic.
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  description: OVNCentralMember metadata.generation that these observations reflect.
+                phase:
+                  type: string
+                  description: Current member lifecycle phase as observed by the Operator.
+                  enum:
+                    - Pending
+                    - Joining
+                    - Replacing
+                    - Ready
+                    - Unavailable
+                    - RecoveryRequired
+                currentNode:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                  description: Node name at the last verified topology commit. During a move, replacement records the actual progress on both Nodes.
+                currentNodeUid:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: Node UID pinned at the last topology commit. A same-name Node with a different UID requires a new identity check.
+                address:
+                  type: string
+                  anyOf:
+                    - format: ipv4
+                    - format: ipv6
+                  description: Committed host IPv4 or IPv6 address of this Raft voter. The slot Service has a separate ClusterIP.
+                storage:
+                  type: object
+                  description: Host storage at the committed placement. The startup check also verifies the underlying disk identity.
+                  required: [type, path]
+                  properties:
+                    type:
+                      type: string
+                      enum: [HostPath]
+                      description: Kubernetes storage mechanism for the member database files.
+                    path:
+                      type: string
+                      pattern: '^/'
+                      description: Absolute path on the bound Node for the persistent NB and SB database files.
+                topologyRevision:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  description: Last committed topology revision shared by the Installation and its members. Pending moves leave this value unchanged.
+                replacement:
+                  type: object
+                  description: Active change between the committed placement and the selected target. The status of each Raft group is independent.
+                  required: [sourceNode, targetNode, targetGeneration, stage, northbound, southbound]
+                  properties:
+                    sourceNode:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      description: Node at the start of this placement change.
+                    targetNode:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      description: Node being reconciled. A newer desired nodeName waits for outstanding writes to be resolved.
+                    targetNodeUid:
+                      type: string
+                      minLength: 1
+                      maxLength: 128
+                      description: Verified target Node UID pinned before the first disruptive action.
+                    targetGeneration:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                      description: Member generation used for this target, even while a newer edit awaits a safe transition.
+                    stage:
+                      type: string
+                      enum: &replacementStages [Preparing, StoppingSource, RemovingOldMember, JoiningNewMember, Verifying, UpdatingEndpoints, Committing]
+                      description: Current replacement step. UpdatingEndpoints verifies the existing Service backend and client connectivity. Conditions identify any blocking dependency.
+                    northbound:
+                      type: object
+                      description: Last observed or pending Northbound membership change for this target.
+                      required: [phase]
+                      properties:
+                        phase:
+                          type: string
+                          enum: &raftChangePhases [Pending, Removing, Removed, Joining, CatchingUp, Ready, Unknown]
+                          description: Last verified state or in-flight change. Unknown requires observing the live group before another write.
+                        oldServerID:
+                          type: string
+                          format: uuid
+                          description: UUID of the departing voter in the Northbound group.
+                        newServerID:
+                          type: string
+                          format: uuid
+                          description: UUID verified on the target in the same Northbound group.
+                    southbound:
+                      type: object
+                      description: Last observed or pending Southbound membership change for this target.
+                      required: [phase]
+                      properties:
+                        phase:
+                          type: string
+                          enum: *raftChangePhases
+                          description: Last verified state or in-flight change. Unknown requires observing the live group before another write.
+                        oldServerID:
+                          type: string
+                          format: uuid
+                          description: UUID of the departing voter in the Southbound group.
+                        newServerID:
+                          type: string
+                          format: uuid
+                          description: UUID verified on the target in the same Southbound group.
+                replacementCheckpoint:
+                  type: object
+                  description: Slot-specific replacement move checkpoint. Current is the persisted move checkpoint; Previous keeps the prior entry referenced across a failed cross-resource compare-and-swap. The Operator persists a new Member checkpoint before referencing its digest from Installation status.reconciliation.moveRef. Orphaned older checkpoints are ignored.
+                  required:
+                    - current
+                  properties:
+                    current:
+                      type: object
+                      description: Current slot-specific move checkpoint referenced by the Installation through status.reconciliation.moveRef.digest.
+                      required:
+                        - digest
+                        - move
+                      properties:
+                        digest:
+                          type: string
+                          pattern: ^[0-9a-f]{64}$
+                          description: SHA-256 digest of the JSON-encoded current move with no prefix, as 64 lowercase hex characters. Installation status.reconciliation.moveRef.digest references this entry.
+                        move: &replacementMove
+                          type: object
+                          description: Full serialized replacement move state for this slot, including replacement target, Raft progress, retarget state and recovery fields.
+                          properties:
+                            slot:
+                              type: string
+                              pattern: ^central-[0-2]$
+                              description: Name of the OVNCentralMember whose replacement is recorded, matching metadata.name.
+                            replacement:
+                              type: object
+                              description: Replacement target, stage and Raft membership progress for this move.
+                              properties:
+                                memberUid:
+                                  type: string
+                                  description: OVNCentralMember metadata.uid pinned for this move.
+                                sourceNode:
+                                  type: string
+                                  description: Node currently hosting the source voter.
+                                targetNode:
+                                  type: string
+                                  description: Desired Node target for the replacement voter.
+                                targetNodeUid:
+                                  type: string
+                                  description: Kubernetes metadata.uid of the desired target Node.
+                                targetGeneration:
+                                  type: integer
+                                  format: int64
+                                  minimum: 1
+                                  description: OVNCentralMember metadata.generation observed when the target was selected.
+                                stage:
+                                  type: string
+                                  enum: *replacementStages
+                                  description: Serialized replacement stage.
+                                northbound: &replacementRaftChange
+                                  type: object
+                                  description: Raft membership change progress for this database.
+                                  properties:
+                                    phase:
+                                      type: string
+                                      enum: *raftChangePhases
+                                      description: Last verified Raft change phase for this database.
+                                    oldServerID:
+                                      type: string
+                                      format: uuid
+                                      description: UUID of the departing voter in this database.
+                                    newServerID:
+                                      type: string
+                                      format: uuid
+                                      description: UUID of the joining voter in this database.
+                                southbound: *replacementRaftChange
+                            targetAddress:
+                              type: string
+                              description: 'Unbracketed host IPv4 or IPv6 address of the replacement voter, for example 192.0.2.10 or fd00:96::10.'
+                            targetStorageId:
+                              type: string
+                              description: Stable storage identity of the replacement target host.
+                            targetStoragePath:
+                              type: string
+                              description: Host path of the replacement target database files.
+                            joinNorthboundIndex:
+                              type: integer
+                              format: int64
+                              minimum: 0
+                              description: Last recorded Northbound Raft join index.
+                            joinSouthboundIndex:
+                              type: integer
+                              format: int64
+                              minimum: 0
+                              description: Last recorded Southbound Raft join index.
+                            retarget:
+                              type: object
+                              description: Pending retarget state preserving provisional voter removal progress.
+                              properties:
+                                targetNode:
+                                  type: string
+                                  description: Pending retarget Node name.
+                                targetNodeUid:
+                                  type: string
+                                  description: Kubernetes metadata.uid of the pending retarget Node.
+                                targetAddress:
+                                  type: string
+                                  description: 'Unbracketed host IPv4 or IPv6 address of the pending retarget voter, for example 192.0.2.10 or fd00:96::10.'
+                                targetStorageId:
+                                  type: string
+                                  description: Storage identity of the pending retarget host.
+                                targetStoragePath:
+                                  type: string
+                                  description: Host storage path of the pending retarget member.
+                                targetGeneration:
+                                  type: integer
+                                  format: int64
+                                  minimum: 1
+                                  description: OVNCentralMember generation observed for the pending retarget.
+                                nbPhase:
+                                  type: string
+                                  enum: &retargetPhases [Pending, Removing, Removed]
+                                  description: Pending Northbound Raft retarget phase.
+                                sbPhase:
+                                  type: string
+                                  enum: *retargetPhases
+                                  description: Pending Southbound Raft retarget phase.
+                                nbSid:
+                                  type: string
+                                  format: uuid
+                                  description: UUID of the provisional Northbound server being removed during retarget.
+                                sbSid:
+                                  type: string
+                                  format: uuid
+                                  description: UUID of the provisional Southbound server being removed during retarget.
+                            retiredNorthboundSids:
+                              type: array
+                              description: Retired Northbound server UUIDs retained for cleanup verification.
+                              items:
+                                type: string
+                                format: uuid
+                                description: UUID of a retired Northbound server.
+                            retiredSouthboundSids:
+                              type: array
+                              description: Retired Southbound server UUIDs retained for cleanup verification.
+                              items:
+                                type: string
+                                format: uuid
+                                description: UUID of a retired Southbound server.
+                            recoveryRequired:
+                              type: boolean
+                              description: Whether the move requires administrator recovery before continuing.
+                            recoveryMessage:
+                              type: string
+                              description: Recovery guidance recorded when the move cannot continue automatically.
+                    previous:
+                      type: object
+                      description: Prior move checkpoint retained only for a failed cross-resource compare-and-swap.
+                      required:
+                        - digest
+                        - move
+                      properties:
+                        digest:
+                          type: string
+                          pattern: ^[0-9a-f]{64}$
+                          description: SHA-256 digest of the JSON-encoded prior move with no prefix, as 64 lowercase hex characters. Retained across a failed compare-and-swap so Installation status.reconciliation.moveRef.digest can still match.
+                        move: *replacementMove
+                workloadRef:
+                  type: object
+                  description: Identity of the dedicated Deployment, including while stopped or awaiting transfer.
+                  required:
+                    - name
+                    - uid
+                  properties:
+                    name:
+                      type: string
+                      pattern: '^ovn-central[1-3]$'
+                      description: Kubernetes Deployment name in the operand namespace.
+                    uid:
+                      type: string
+                      minLength: 1
+                      maxLength: 128
+                      description: Kubernetes metadata.uid of the observed Deployment.
+                northbound:
+                  type: object
+                  description: Observed identity and participation of the local Northbound voter.
+                  required:
+                    - clusterID
+                    - serverID
+                    - role
+                    - connected
+                  properties:
+                    clusterID:
+                      type: string
+                      format: uuid
+                      description: Raft cluster identifier (CID) of the observed Northbound database.
+                    serverID:
+                      type: string
+                      format: uuid
+                      description: Raft server identifier (SID) of the local Northbound voter.
+                    role:
+                      type: string
+                      enum: [Leader, Follower, Candidate]
+                      description: Current Raft role of the Northbound voter.
+                    connected:
+                      type: boolean
+                      description: Whether the Northbound server reports a live connection to its Raft cluster.
+                southbound:
+                  type: object
+                  description: Observed identity and participation of the local Southbound voter.
+                  required:
+                    - clusterID
+                    - serverID
+                    - role
+                    - connected
+                  properties:
+                    clusterID:
+                      type: string
+                      format: uuid
+                      description: Raft cluster identifier (CID) of the observed Southbound database.
+                    serverID:
+                      type: string
+                      format: uuid
+                      description: Raft server identifier (SID) of the local Southbound voter.
+                    role:
+                      type: string
+                      enum: [Leader, Follower, Candidate]
+                      description: Current Raft role of the Southbound voter.
+                    connected:
+                      type: boolean
+                      description: Whether the Southbound server reports a live connection to its Raft cluster.
+                conditions:
+                  type: array
+                  description: Standard Kubernetes conditions for storage, Northbound, Southbound and aggregate member readiness.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                    - type
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                      - reason
+                      - message
+                      - lastTransitionTime
+                    properties:
+                      type:
+                        type: string
+                        description: Condition identifier in CamelCase (StorageReady, NorthboundReady, SouthboundReady, or Ready).
+                      status:
+                        type: string
+                        enum: ["True", "False", "Unknown"]
+                        description: Truth state of the condition.
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                        minimum: 1
+                        description: OVNCentralMember metadata.generation evaluated for this condition.
+                      reason:
+                        type: string
+                        description: Machine-readable CamelCase reason for the condition state.
+                      message:
+                        type: string
+                        description: Human-readable evidence or remediation guidance for the condition.
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                        description: RFC 3339 timestamp of the most recent change in condition status.

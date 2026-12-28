@@ -16,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -172,9 +173,20 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 		}
 		checkCondition(t, status, "Degraded", "True", "UnsupportedReleaseProfile")
 		checkCondition(t, status, "Upgradeable", "False", "UnsupportedReleaseProfile")
-		if str(status, "adoption", "lastCheckpoint") != "" || str(status, "adoption", "planRef", "name") != "" {
-			t.Fatalf("attempt %d: rejected source reached checkpoint %q or preview %q", attempt+1,
-				str(status, "adoption", "lastCheckpoint"), str(status, "adoption", "planRef", "name"))
+		publicAdoption, ok := status["adoption"].(map[string]any)
+		if !ok {
+			t.Fatalf("attempt %d: missing adoption status: %#v", attempt+1, status["adoption"])
+		}
+		if _, exists := publicAdoption["plan"]; exists {
+			t.Fatalf("attempt %d: public adoption status exposed internal plan: %#v", attempt+1, publicAdoption["plan"])
+		}
+		if _, exists := publicAdoption["planRef"]; exists {
+			t.Fatalf("attempt %d: public adoption status exposed planRef: %#v", attempt+1, publicAdoption["planRef"])
+		}
+		assertPublicAdoptionWhitelist(t, publicAdoption)
+		if str(status, "adoption", "lastCheckpoint") != "" || str(status, "adoption", "planHash") != "" {
+			t.Fatalf("attempt %d: rejected source reached checkpoint %q or published planHash %q", attempt+1,
+				str(status, "adoption", "lastCheckpoint"), str(status, "adoption", "planHash"))
 		}
 
 		passed := openPass(t, r, current)
@@ -187,13 +199,24 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 				t.Fatalf("attempt %d: rejected adoption set %s", attempt+1, key)
 			}
 		}
-		if plans := adoptionPlanCount(t, r); plans != 0 {
-			t.Fatalf("attempt %d: published %d preview ConfigMaps for an unsupported source", attempt+1, plans)
+		if _, exists := passed.State.Adoption["plan"]; exists {
+			t.Fatalf("attempt %d: unsupported source stored an adoption plan", attempt+1)
+		}
+		if _, exists := passed.State.Adoption["planHash"]; exists {
+			t.Fatalf("attempt %d: unsupported source stored planHash", attempt+1)
+		}
+		checkpointAdoption, _ := reconciliationFor(t, current)["adoption"].(map[string]any)
+		if _, exists := checkpointAdoption["plan"]; exists {
+			t.Fatalf("attempt %d: rejected source stored a plan in reconciliation", attempt+1)
+		}
+		if _, exists := checkpointAdoption["planHash"]; exists {
+			t.Fatalf("attempt %d: rejected source stored planHash in reconciliation", attempt+1)
 		}
 		after := snapshotAdoptionSources(t, r, "kube-system")
 		if !reflect.DeepEqual(before, after) {
 			t.Fatalf("attempt %d: rejected adoption changed source resources or Helm history", attempt+1)
 		}
+		assertNoJournalConfigMaps(t, r.client)
 	}
 
 	// Correcting the bundle profile admits the same recorded import on the next
@@ -208,10 +231,67 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 	if phase, reason := str(status, "adoption", "phase"), str(status, "adoption", "reason"); phase != "Paused" || reason != "UpgradePaused" {
 		t.Fatalf("corrected bundle adoption phase/reason = %q/%q, want Paused/UpgradePaused", phase, reason)
 	}
-	if str(status, "adoption", "planRef", "name") == "" {
-		t.Fatal("corrected bundle did not publish an adoption preview")
+	planHash := str(status, "adoption", "planHash")
+	if planHash == "" {
+		t.Fatal("corrected bundle did not publish status.adoption.planHash")
 	}
+	publicAdoption, ok := status["adoption"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing public adoption status: %#v", status["adoption"])
+	}
+	for _, key := range []string{"plan", "planRef"} {
+		if _, exists := publicAdoption[key]; exists {
+			t.Fatalf("public adoption status exposed %s: %#v", key, publicAdoption[key])
+		}
+	}
+	assertPublicAdoptionWhitelist(t, publicAdoption)
 	passed := openPass(t, r, corrected)
+	passedAdoption := passed.State.Adoption
+	plan, ok := passedAdoption["plan"].(map[string]any)
+	if !ok || len(plan) == 0 {
+		t.Fatalf("corrected pause did not persist structured adoption plan: %#v", passedAdoption["plan"])
+	}
+	if str(passedAdoption, "planHash") != planHash {
+		t.Fatalf("state planHash = %q, want public %q", str(passedAdoption, "planHash"), planHash)
+	}
+	for key, want := range map[string]any{
+		"schemaVersion":     int64(1),
+		"installationUID":   string(corrected.GetUID()),
+		"releaseName":       "network",
+		"releaseNamespace":  "store",
+		"helmRevision":      int64(7),
+		"sourceVersion":     sourceVersion,
+		"targetVersion":     r.bundle.Version,
+		"targetImageDigest": r.bundle.Digests["kubeovn"],
+	} {
+		if got := plan[key]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("adoption plan %s = %#v, want %#v", key, got, want)
+		}
+	}
+	for _, key := range []string{"sourceHash", "configHash"} {
+		if value, _ := plan[key].(string); value == "" {
+			t.Fatalf("adoption plan %s is empty: %#v", key, plan[key])
+		}
+	}
+	checkpoint := reconciliationFor(t, corrected)
+	checkpointAdoption, ok := checkpoint["adoption"].(map[string]any)
+	if !ok || !reflect.DeepEqual(checkpointAdoption["plan"], plan) {
+		t.Fatalf("reconciliation adoption plan = %#v, want %#v", checkpointAdoption["plan"], plan)
+	}
+	if checkpointAdoption["planHash"] != planHash {
+		t.Fatalf("reconciliation planHash = %#v, want %q", checkpointAdoption["planHash"], planHash)
+	}
+	if lastAdoption, ok := checkpoint["lastAdoption"].(map[string]any); ok {
+		if _, exists := lastAdoption["plan"]; exists {
+			t.Fatalf("active preview duplicated into lastAdoption: %#v", lastAdoption)
+		}
+	}
+	if got := countJSONKey(status, "plan"); got != 1 {
+		t.Fatalf("structured plan appears %d times in status, want 1", got)
+	}
+	if got := countJSONKey(status, "planRef"); got != 0 {
+		t.Fatalf("status contains %d planRef fields, want 0", got)
+	}
 	if passed.State.Release != nil || len(passed.State.Inventory) != 0 || passed.State.Adoption["transferStarted"] == true ||
 		passed.State.Adoption["networkWriteStarted"] == true {
 		t.Fatalf("paused corrected redrive crossed the transfer boundary: release=%v inventory=%v adoption=%v",
@@ -220,15 +300,208 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 	if after := snapshotAdoptionSources(t, r, "kube-system"); !reflect.DeepEqual(before, after) {
 		t.Fatal("corrected paused preview changed source resources or Helm history")
 	}
-	if plans := adoptionPlanCount(t, r); plans != 1 {
-		t.Fatalf("preview ConfigMaps after corrected redrive = %d, want 1", plans)
+	assertNoJournalConfigMaps(t, r.client)
+
+	// A preview frozen internally for an earlier supported target is withheld
+	// publicly if the target later becomes unsupported before transfer starts.
+	r.bundle.MinimumAdoptVersion = "v1.99.0"
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("unsupported redrive Reconcile() error = %v", err)
 	}
+	withheld := installationFor(t, r.client)
+	withheldStatus := withheld.Object["status"].(map[string]any)
+	if phase, reason := str(withheldStatus, "adoption", "phase"), str(withheldStatus, "adoption", "reason"); phase != "PreparingTarget" || reason != "UnsupportedReleaseProfile" {
+		t.Fatalf("withheld adoption phase/reason = %q/%q, want PreparingTarget/UnsupportedReleaseProfile", phase, reason)
+	}
+	if hash := str(withheldStatus, "adoption", "planHash"); hash != "" {
+		t.Fatalf("unsupported pre-transfer target published planHash %q", hash)
+	}
+	withheldPublicAdoption, _ := withheldStatus["adoption"].(map[string]any)
+	for _, key := range []string{"plan", "planRef"} {
+		if _, exists := withheldPublicAdoption[key]; exists {
+			t.Fatalf("withheld public adoption status exposed %s: %#v", key, withheldPublicAdoption[key])
+		}
+	}
+	assertPublicAdoptionWhitelist(t, withheldPublicAdoption)
+	withheldCheckpoint, ok := reconciliationFor(t, withheld)["adoption"].(map[string]any)
+	if !ok || withheldCheckpoint["planHash"] != planHash || !reflect.DeepEqual(withheldCheckpoint["plan"], plan) {
+		t.Fatalf("withheld checkpoint lost stored plan: %#v", withheldCheckpoint)
+	}
+	if got := countJSONKey(withheldStatus, "plan"); got != 1 {
+		t.Fatalf("withheld status contains %d structured plans, want 1 stored once", got)
+	}
+	assertNoJournalConfigMaps(t, r.client)
+
+	// Withdrawing the paused request removes the Installation without deleting
+	// the Helm source or creating Operator state ConfigMaps.
+	if err := r.client.Delete(ctx, withheld); err != nil {
+		t.Fatalf("delete paused Installation: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("withdraw paused Installation: %v", err)
+	}
+	if err := r.client.Get(ctx, client.ObjectKey{Name: model.Name}, model.Installation()); !apierrors.IsNotFound(err) {
+		t.Fatalf("paused Installation after withdrawal: %v", err)
+	}
+	if after := snapshotAdoptionSources(t, r, "kube-system"); !reflect.DeepEqual(before, after) {
+		t.Fatal("withdrawal changed source resources or Helm history")
+	}
+	assertNoJournalConfigMaps(t, r.client)
+}
+
+func TestInvalidEditedTargetKeepsVerifiedImportAndRecomputesPreview(t *testing.T) {
+	ctx := t.Context()
+	r := helmAdoptionFixture(t)
+	// The shared fixture source is v1.16.21 below the default minimum. Admit
+	// it for this regression only; unsupported-version tests keep the default.
+	r.bundle.MinimumAdoptVersion = "v1.16.21"
+	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
+	install := installationFor(t, r.client)
+	section(section(install.Object, "spec"), "upgrade")["paused"] = true
+	if err := r.client.Update(ctx, install); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial Reconcile() error = %v", err)
+	}
+	initial := installationFor(t, r.client)
+	initialStatus := initial.Object["status"].(map[string]any)
+	if phase, reason := str(initialStatus, "adoption", "phase"), str(initialStatus, "adoption", "reason"); phase != "Paused" || reason != "UpgradePaused" {
+		t.Fatalf("initial adoption phase/reason = %q/%q", phase, reason)
+	}
+	originalHash := str(initialStatus, "adoption", "planHash")
+	if originalHash == "" {
+		t.Fatal("initial paused preview did not publish planHash")
+	}
+	originalImport := copyJSONMap(t, initialStatus["adoption"].(map[string]any)["configImport"].(map[string]any))
+	initialAdoption := openPass(t, r, initial).State.Adoption
+	initialPlan := initialAdoption["plan"].(map[string]any)
+	originalSourceHash, originalPlanConfigHash := str(initialPlan, "sourceHash"), str(initialPlan, "configHash")
+	originalEvidence := map[string]any{
+		"configImport":   originalImport,
+		"importedConfig": copyJSONMap(t, initialAdoption["importedConfig"].(map[string]any)),
+		"sourceHash":     initialAdoption["sourceHash"],
+		"configHash":     initialAdoption["configHash"],
+		"helmRevision":   initialAdoption["helmRevision"],
+	}
+	evidence := func(adoption map[string]any) map[string]any {
+		return map[string]any{
+			"configImport":   adoption["configImport"],
+			"importedConfig": adoption["importedConfig"],
+			"sourceHash":     adoption["sourceHash"],
+			"configHash":     adoption["configHash"],
+			"helmRevision":   adoption["helmRevision"],
+		}
+	}
+	beforeSources := snapshotAdoptionSources(t, r, "kube-system")
+	editTarget := func(lease string) {
+		t.Helper()
+		live := installationFor(t, r.client)
+		leader := map[string]any{"leaseDuration": lease, "renewDeadline": "15s", "retryPeriod": "2s"}
+		if err := unstructured.SetNestedMap(live.Object, leader, "spec", "config", "controller", "leaderElection"); err != nil {
+			t.Fatal(err)
+		}
+		live.SetGeneration(live.GetGeneration() + 1)
+		if err := r.client.Update(ctx, live); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	editTarget("10s")
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("invalid target Reconcile() error = %v", err)
+	}
+	invalid := installationFor(t, r.client)
+	invalidStatus := invalid.Object["status"].(map[string]any)
+	if phase, reason := str(invalidStatus, "adoption", "phase"), str(invalidStatus, "adoption", "reason"); phase != "Paused" || reason != "InvalidConfiguration" {
+		t.Fatalf("invalid target adoption phase/reason = %q/%q", phase, reason)
+	}
+	if message := str(invalidStatus, "adoption", "message"); !strings.Contains(message, "leaseDuration must exceed renewDeadline") {
+		t.Fatalf("invalid target message = %q", message)
+	}
+	if hash := str(invalidStatus, "adoption", "planHash"); hash != "" {
+		t.Fatalf("invalid target exposed stale planHash %q", hash)
+	}
+	invalidPublic := invalidStatus["adoption"].(map[string]any)
+	if got := copyJSONMap(t, invalidPublic["configImport"].(map[string]any)); !reflect.DeepEqual(got, originalImport) {
+		t.Fatalf("invalid target changed configImport: %#v", got)
+	}
+	assertPublicAdoptionWhitelist(t, invalidPublic)
+	checkCondition(t, invalidStatus, "Degraded", "True", "InvalidConfiguration")
+	if got := countJSONKey(invalidStatus, "plan"); got != 0 {
+		t.Fatalf("invalid status contains %d stale plans", got)
+	}
+	invalidCheckpointAdoption, ok := reconciliationFor(t, invalid)["adoption"].(map[string]any)
+	if !ok {
+		t.Fatalf("invalid checkpoint missing adoption state: %#v", reconciliationFor(t, invalid))
+	}
+	for _, key := range []string{"plan", "planHash"} {
+		if _, exists := invalidCheckpointAdoption[key]; exists {
+			t.Fatalf("invalid checkpoint retained stale %s", key)
+		}
+	}
+	if got := evidence(openPass(t, r, invalid).State.Adoption); !reflect.DeepEqual(got, originalEvidence) {
+		t.Fatalf("invalid target changed verified import evidence: %#v", got)
+	}
+	if lease, _, _ := unstructured.NestedString(invalid.Object, "spec", "config", "controller", "leaderElection", "leaseDuration"); lease != "10s" {
+		t.Fatalf("invalid target config was rewritten to %q", lease)
+	}
+	if after := snapshotAdoptionSources(t, r, "kube-system"); !reflect.DeepEqual(beforeSources, after) {
+		t.Fatal("invalid target changed source resources or Helm history")
+	}
+
+	editTarget("55s")
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("corrected target Reconcile() error = %v", err)
+	}
+	corrected := installationFor(t, r.client)
+	correctedStatus := corrected.Object["status"].(map[string]any)
+	if phase, reason := str(correctedStatus, "adoption", "phase"), str(correctedStatus, "adoption", "reason"); phase != "Paused" || reason != "UpgradePaused" {
+		t.Fatalf("corrected adoption phase/reason = %q/%q", phase, reason)
+	}
+	newHash := str(correctedStatus, "adoption", "planHash")
+	if newHash == "" || newHash == originalHash {
+		t.Fatalf("corrected planHash = %q, want fresh hash (original %q)", newHash, originalHash)
+	}
+	correctedPublic := correctedStatus["adoption"].(map[string]any)
+	if got := copyJSONMap(t, correctedPublic["configImport"].(map[string]any)); !reflect.DeepEqual(got, originalImport) {
+		t.Fatalf("corrected target changed configImport: %#v", got)
+	}
+	assertPublicAdoptionWhitelist(t, correctedPublic)
+	checkCondition(t, correctedStatus, "Degraded", "False", "")
+	correctedAdoption, ok := reconciliationFor(t, corrected)["adoption"].(map[string]any)
+	if !ok {
+		t.Fatalf("corrected checkpoint missing adoption state: %#v", reconciliationFor(t, corrected))
+	}
+	plan, ok := correctedAdoption["plan"].(map[string]any)
+	if !ok || len(plan) == 0 || correctedAdoption["planHash"] != newHash {
+		t.Fatalf("corrected checkpoint plan/hash = %#v/%#v, want plan and %q", correctedAdoption["plan"], correctedAdoption["planHash"], newHash)
+	}
+	if str(plan, "installationUID") != string(corrected.GetUID()) || str(plan, "sourceHash") != originalSourceHash ||
+		str(plan, "configHash") == originalPlanConfigHash || str(plan, "releaseName") != "network" || str(plan, "releaseNamespace") != "store" {
+		t.Fatalf("corrected plan identity/evidence mismatch: %#v", plan)
+	}
+	if got := countJSONKey(correctedStatus, "plan"); got != 1 {
+		t.Fatalf("corrected status contains %d plans, want 1", got)
+	}
+	correctedState := openPass(t, r, corrected).State.Adoption
+	if str(correctedState, "planHash") != newHash || !reflect.DeepEqual(evidence(correctedState), originalEvidence) {
+		t.Fatalf("corrected state lost import evidence or planHash: %#v", correctedState)
+	}
+	if got := copyJSONMap(t, correctedState["plan"].(map[string]any)); !reflect.DeepEqual(got, plan) {
+		t.Fatalf("corrected state plan = %#v, want %#v", got, plan)
+	}
+	if after := snapshotAdoptionSources(t, r, "kube-system"); !reflect.DeepEqual(beforeSources, after) {
+		t.Fatal("corrected target changed source resources or Helm history")
+	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 type adoptionSourceState struct {
 	Deployments []appsv1.Deployment
 	Services    []corev1.Service
 	Pods        []corev1.Pod
+	ConfigMaps  []corev1.ConfigMap
 	Helm        corev1.Secret
 }
 
@@ -247,6 +520,10 @@ func snapshotAdoptionSources(t *testing.T, r *Reconciler, namespace string) adop
 	if err := r.client.List(ctx, &pods, client.InNamespace(namespace)); err != nil {
 		t.Fatal(err)
 	}
+	var configMaps corev1.ConfigMapList
+	if err := r.client.List(ctx, &configMaps, client.InNamespace(namespace)); err != nil {
+		t.Fatal(err)
+	}
 	var history corev1.Secret
 	if err := r.client.Get(ctx, client.ObjectKey{Namespace: "store", Name: "sh.helm.release.v1.network.v7"}, &history); err != nil {
 		t.Fatal(err)
@@ -255,17 +532,9 @@ func snapshotAdoptionSources(t *testing.T, r *Reconciler, namespace string) adop
 		Deployments: deployments.Items,
 		Services:    services.Items,
 		Pods:        pods.Items,
+		ConfigMaps:  configMaps.Items,
 		Helm:        history,
 	}
-}
-
-func adoptionPlanCount(t *testing.T, r *Reconciler) int {
-	t.Helper()
-	plans := &corev1.ConfigMapList{}
-	if err := r.client.List(t.Context(), plans, client.MatchingLabels{"operator.kubeovn.io/adoption-plan": "true"}); err != nil {
-		t.Fatal(err)
-	}
-	return len(plans.Items)
 }
 
 func seedHelmAdoptionSource(t *testing.T, r *Reconciler) {

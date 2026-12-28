@@ -235,9 +235,6 @@ func centralManagerSettings(pod *corev1.PodSpec, config map[string]any) error {
 				name = string(corev1.ResourceEphemeralStorage)
 			}
 			group.list[corev1.ResourceName(name)] = quantity
-			// The packaged Pod totals describe the original four-container
-			// split. Let Kubernetes sum the containers after an override.
-			pod.Resources = nil
 		}
 	}
 	return nil

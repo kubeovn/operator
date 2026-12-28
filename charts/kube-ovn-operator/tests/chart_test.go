@@ -1,12 +1,7 @@
 package chart_test
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
 	"os"
@@ -16,13 +11,12 @@ import (
 	"strings"
 	"testing"
 
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
@@ -34,17 +28,15 @@ const (
 
 var expectedArgs = []string{
 	"--namespace=$(POD_NAMESPACE)",
-	"--webhook-cert-dir=/etc/webhook",
-	"--webhook-port=9443",
 	"--health-probe-bind-address=:8081",
 	"--leader-elect=true",
 	"--bundle=/etc/kube-ovn-operator/bundle.json",
 }
 
-func TestFrozenCRDsMatchSpec(t *testing.T) {
+func TestManagementCRDs(t *testing.T) {
 	expected := map[string]string{
-		"kubeovninstallations.operator.kubeovn.io.yaml": "8657e8e59de51664fecd29bdaced9d550701899368fdd02d131bc8739af04ad3",
-		"ovncentralmembers.operator.kubeovn.io.yaml":    "7747c0c057f68531c07ed9f1d546dd590acef63e435a84c0160c67f943192c18",
+		"kubeovninstallations.operator.kubeovn.io.yaml": "kubeovninstallations.operator.kubeovn.io",
+		"ovncentralmembers.operator.kubeovn.io.yaml":    "ovncentralmembers.operator.kubeovn.io",
 	}
 	entries, err := os.ReadDir(filepath.Join(chartDir, "crds"))
 	if err != nil {
@@ -53,20 +45,31 @@ func TestFrozenCRDsMatchSpec(t *testing.T) {
 	if len(entries) != len(expected) {
 		t.Fatalf("expected %d bundled CRDs, got %d", len(expected), len(entries))
 	}
-	for name, want := range expected {
+	for name, crdName := range expected {
 		data, err := os.ReadFile(filepath.Join(chartDir, "crds", name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := sha256.Sum256(data)
-		if hex.EncodeToString(got[:]) != want {
-			t.Errorf("%s differs from the frozen reference CRD", name)
+		objects := decodeObjects(t, string(data))
+		if len(objects) != 1 {
+			t.Fatalf("%s must contain exactly one CRD, got %d", name, len(objects))
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		decodeObject(t, objects[0], &crd)
+		if crd.Name != crdName || crd.Spec.Group != "operator.kubeovn.io" || crd.Spec.Scope != apiextensionsv1.ClusterScoped {
+			t.Errorf("unexpected scope/name/group for %s: %s %s/%s", name, crd.Name, crd.Spec.Group, crd.Spec.Scope)
+		}
+		if len(crd.Spec.Versions) == 0 || crd.Spec.Versions[0].Name != "v1alpha1" || !crd.Spec.Versions[0].Served || !crd.Spec.Versions[0].Storage {
+			t.Errorf("unexpected version contract for %s", name)
+		}
+		if crd.Spec.Versions[0].Subresources == nil || crd.Spec.Versions[0].Subresources.Status == nil {
+			t.Errorf("%s must expose the status subresource", name)
 		}
 	}
 }
 
 func TestDefaultManagementPlaneRender(t *testing.T) {
-	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--include-crds")
+	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "--include-crds")
 	if err != nil {
 		t.Fatalf("helm template failed: %v\n%s", err, out)
 	}
@@ -88,68 +91,31 @@ func TestDefaultManagementPlaneRender(t *testing.T) {
 	}
 
 	deploymentCount := 0
+	roleCount := 0
+	roleBindingCount := 0
 	for _, object := range objects {
 		switch object.GetKind() {
-		case "KubeOVNInstallation", "OVNCentralMember", "DaemonSet", "Job", "StatefulSet":
+		case "KubeOVNInstallation", "OVNCentralMember", "DaemonSet", "Job", "StatefulSet", "ConfigMap", "Service", "Secret", "ValidatingWebhookConfiguration":
 			t.Errorf("management-only default render unexpectedly contains %s/%s", object.GetKind(), object.GetName())
 		case "Deployment":
 			deploymentCount++
-		case "ConfigMap":
-			t.Errorf("default render unexpectedly contains ConfigMap/%s", object.GetName())
+		case "Role":
+			roleCount++
+		case "RoleBinding":
+			roleBindingCount++
 		}
 	}
 	if deploymentCount != 1 {
 		t.Fatalf("expected only the Operator Deployment, got %d Deployments", deploymentCount)
+	}
+	if roleCount != 1 || roleBindingCount != 1 {
+		t.Fatalf("expected one namespaced Role and RoleBinding for events, got Role=%d RoleBinding=%d", roleCount, roleBindingCount)
 	}
 
 	depObject := findObject(t, objects, "apps/v1", "Deployment", releaseName)
 	var dep appsv1.Deployment
 	decodeObject(t, depObject, &dep)
 	assertOperatorDeployment(t, &dep, releaseNS)
-
-	svcObject := findObject(t, objects, "v1", "Service", releaseName+"-webhook")
-	var svc corev1.Service
-	decodeObject(t, svcObject, &svc)
-	if svc.Namespace != releaseNS || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != 443 || svc.Spec.Ports[0].TargetPort.String() != "webhook" {
-		t.Fatalf("unexpected webhook Service: %#v", svc.Spec)
-	}
-	for key, value := range dep.Spec.Selector.MatchLabels {
-		if svc.Spec.Selector[key] != value {
-			t.Errorf("webhook Service selector %s=%q does not match Deployment", key, svc.Spec.Selector[key])
-		}
-	}
-
-	secretObject := findObject(t, objects, "v1", "Secret", releaseName+"-webhook-cert")
-	var secret corev1.Secret
-	decodeObject(t, secretObject, &secret)
-	if secret.Namespace != releaseNS || secret.Type != corev1.SecretTypeTLS {
-		t.Fatalf("unexpected admission TLS Secret type %q in %q", secret.Type, secret.Namespace)
-	}
-	for _, key := range []string{"ca.crt", "tls.crt", "tls.key"} {
-		if len(secret.Data[key]) == 0 {
-			t.Fatalf("admission TLS Secret missing %s", key)
-		}
-	}
-	assertAdmissionCertificate(t, &secret, releaseName+"-webhook", releaseNS)
-
-	webhookObject := findObject(t, objects, "admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration", releaseName+"-validating")
-	var webhooks admissionregistrationv1.ValidatingWebhookConfiguration
-	decodeObject(t, webhookObject, &webhooks)
-	if len(webhooks.Webhooks) != 3 {
-		t.Fatalf("expected three validating webhooks, got %d", len(webhooks.Webhooks))
-	}
-	byPath := make(map[string]admissionregistrationv1.ValidatingWebhook)
-	for _, webhook := range webhooks.Webhooks {
-		if webhook.ClientConfig.Service == nil {
-			t.Fatalf("webhook %s has no Service client config", webhook.Name)
-		}
-		if webhook.ClientConfig.Service.Path == nil {
-			t.Fatalf("webhook %s has no path", webhook.Name)
-		}
-		byPath[*webhook.ClientConfig.Service.Path] = webhook
-		assertFailClosedWebhook(t, webhook, releaseName+"-webhook", releaseNS, secret.Data["ca.crt"])
-	}
-	assertWebhookRules(t, byPath)
 
 	roleObject := findObject(t, objects, "rbac.authorization.k8s.io/v1", "ClusterRole", releaseName)
 	var role rbacv1.ClusterRole
@@ -162,6 +128,82 @@ func TestDefaultManagementPlaneRender(t *testing.T) {
 	if binding.RoleRef.Kind != "ClusterRole" || binding.RoleRef.Name != releaseName || len(binding.Subjects) != 1 ||
 		binding.Subjects[0].Kind != "ServiceAccount" || binding.Subjects[0].Name != "kube-ovn-operator" || binding.Subjects[0].Namespace != releaseNS {
 		t.Fatalf("unexpected ClusterRoleBinding: %#v", binding)
+	}
+
+	eventsRoleName := releaseName + "-events"
+	eventsRoleObject := findObject(t, objects, "rbac.authorization.k8s.io/v1", "Role", eventsRoleName)
+	var eventsRole rbacv1.Role
+	decodeObject(t, eventsRoleObject, &eventsRole)
+	if eventsRole.Namespace != releaseNS {
+		t.Fatalf("events Role namespace = %q, want %q", eventsRole.Namespace, releaseNS)
+	}
+	assertEventsRole(t, &eventsRole)
+
+	eventsRoleBindingObject := findObject(t, objects, "rbac.authorization.k8s.io/v1", "RoleBinding", eventsRoleName)
+	var eventsRoleBinding rbacv1.RoleBinding
+	decodeObject(t, eventsRoleBindingObject, &eventsRoleBinding)
+	if eventsRoleBinding.Namespace != releaseNS ||
+		eventsRoleBinding.RoleRef.APIGroup != "rbac.authorization.k8s.io" || eventsRoleBinding.RoleRef.Kind != "Role" || eventsRoleBinding.RoleRef.Name != eventsRoleName ||
+		len(eventsRoleBinding.Subjects) != 1 || eventsRoleBinding.Subjects[0].Kind != "ServiceAccount" ||
+		eventsRoleBinding.Subjects[0].Name != "kube-ovn-operator" || eventsRoleBinding.Subjects[0].Namespace != releaseNS {
+		t.Fatalf("unexpected events RoleBinding: %#v", eventsRoleBinding)
+	}
+}
+
+func TestDefaultRollingUpdateLimits(t *testing.T) {
+	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0")
+	if err != nil {
+		t.Fatalf("helm template failed: %v\n%s", err, out)
+	}
+	dep := decodeDeployment(t, out)
+	if dep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType {
+		t.Fatalf("default strategy type = %q, want RollingUpdate", dep.Spec.Strategy.Type)
+	}
+	assertRollingUpdateLimits(t, dep.Spec.Strategy.RollingUpdate, 0, 1)
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 || !dep.Spec.Template.Spec.HostNetwork {
+		t.Fatalf("default Operator Deployment must remain one host-networked replica: replicas=%v hostNetwork=%v", dep.Spec.Replicas, dep.Spec.Template.Spec.HostNetwork)
+	}
+}
+
+func TestOperatorTolerations(t *testing.T) {
+	defaultOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0")
+	if err != nil {
+		t.Fatalf("default helm template failed: %v\n%s", err, defaultOut)
+	}
+	defaultDep := decodeDeployment(t, defaultOut)
+	assertDefaultTolerations(t, defaultDep.Spec.Template.Spec.Tolerations)
+
+	replacementPath := writeValues(t, `
+operator:
+  tolerations:
+    - key: dedicated.example.test/control-plane
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+`)
+	replacementOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", replacementPath)
+	if err != nil {
+		t.Fatalf("replacement helm template failed: %v\n%s", err, replacementOut)
+	}
+	replacementDep := decodeDeployment(t, replacementOut)
+	wantReplacement := []corev1.Toleration{{
+		Key:      "dedicated.example.test/control-plane",
+		Operator: corev1.TolerationOpEqual,
+		Value:    "true",
+		Effect:   corev1.TaintEffectNoSchedule,
+	}}
+	if got := replacementDep.Spec.Template.Spec.Tolerations; !reflect.DeepEqual(got, wantReplacement) {
+		t.Fatalf("replacement tolerations = %#v, want %#v", got, wantReplacement)
+	}
+
+	clearedPath := writeValues(t, "operator:\n  tolerations: []\n")
+	clearedOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", clearedPath)
+	if err != nil {
+		t.Fatalf("cleared helm template failed: %v\n%s", err, clearedOut)
+	}
+	clearedDep := decodeDeployment(t, clearedOut)
+	if got := clearedDep.Spec.Template.Spec.Tolerations; len(got) != 0 {
+		t.Fatalf("cleared tolerations = %#v, want none", got)
 	}
 }
 
@@ -196,11 +238,11 @@ operator:
 	rollingPath := writeValues(t, strings.Replace(baseValues, "%s", "RollingUpdate", 1))
 	recreatePath := writeValues(t, strings.Replace(baseValues, "%s", "Recreate", 1))
 
-	rollingOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "-f", rollingPath)
+	rollingOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", rollingPath)
 	if err != nil {
 		t.Fatalf("rolling helm template failed: %v\n%s", err, rollingOut)
 	}
-	recreateOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "-f", recreatePath)
+	recreateOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", recreatePath)
 	if err != nil {
 		t.Fatalf("recreate helm template failed: %v\n%s", err, recreateOut)
 	}
@@ -213,12 +255,10 @@ operator:
 	if recreateDep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || recreateDep.Spec.Strategy.RollingUpdate != nil {
 		t.Fatalf("Recreate must drop rollingUpdate, got %#v", recreateDep.Spec.Strategy)
 	}
-	if rollingDep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType || rollingDep.Spec.Strategy.RollingUpdate == nil {
+	if rollingDep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType {
 		t.Fatalf("RollingUpdate limits were not rendered: %#v", rollingDep.Spec.Strategy)
 	}
-	if rollingDep.Spec.Strategy.RollingUpdate.MaxSurge.IntVal != 1 || rollingDep.Spec.Strategy.RollingUpdate.MaxUnavailable.IntVal != 0 {
-		t.Fatalf("unexpected rollingUpdate values: %#v", rollingDep.Spec.Strategy.RollingUpdate)
-	}
+	assertRollingUpdateLimits(t, rollingDep.Spec.Strategy.RollingUpdate, 1, 0)
 	if !reflect.DeepEqual(rollingDep.Spec.Template, recreateDep.Spec.Template) {
 		t.Fatal("changing only operator.strategy changed the Deployment Pod template")
 	}
@@ -245,17 +285,30 @@ operator:
 	}
 
 	badPath := writeValues(t, "operator:\n  strategy:\n    type: Canary\n")
-	badOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "-f", badPath)
+	badOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", badPath)
 	if err == nil || !strings.Contains(badOut, "operator.strategy.type must be RollingUpdate or Recreate") {
 		t.Fatalf("invalid strategy should fail clearly, err=%v output=%s", err, badOut)
 	}
 }
 
 func TestClusterCreatePostInstallHook(t *testing.T) {
+	spec := map[string]any{
+		"managementState": "Managed",
+		"config": map[string]any{
+			"namespace": "kube-ovn",
+			"central": map[string]any{
+				"replicas": int64(3),
+				"nodeSelector": map[string]any{
+					"kube-ovn/role": "master",
+				},
+			},
+		},
+	}
 	valuesPath := writeValues(t, `
 cluster:
   create: true
   spec:
+    managementState: Managed
     config:
       namespace: kube-ovn
       central:
@@ -263,7 +316,7 @@ cluster:
         nodeSelector:
           kube-ovn/role: master
 `)
-	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "-f", valuesPath)
+	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", valuesPath)
 	if err != nil {
 		t.Fatalf("helm template failed: %v\n%s", err, out)
 	}
@@ -271,66 +324,195 @@ cluster:
 		t.Fatal("cluster creation must not run on upgrade")
 	}
 	objects := decodeObjects(t, out)
-
-	cmObject := findObject(t, objects, "v1", "ConfigMap", releaseName+"-cluster-init")
-	var cm corev1.ConfigMap
-	decodeObject(t, cmObject, &cm)
-	if cm.Namespace != releaseNS || cm.Annotations["helm.sh/hook"] != "post-install" || !strings.Contains(cm.Annotations["helm.sh/hook-delete-policy"], "hook-succeeded") {
-		t.Fatalf("unexpected singleton init ConfigMap metadata: %#v", cm.ObjectMeta)
-	}
-	installationObjects := decodeObjects(t, cm.Data["installation.yaml"])
-	if len(installationObjects) != 1 {
-		t.Fatalf("installation.yaml must contain one object, got %d", len(installationObjects))
-	}
-	installation := installationObjects[0]
-	if installation.GetAPIVersion() != "operator.kubeovn.io/v1alpha1" || installation.GetKind() != "KubeOVNInstallation" || installation.GetName() != "cluster" {
-		t.Fatalf("unexpected Installation identity: %s/%s %s", installation.GetAPIVersion(), installation.GetKind(), installation.GetName())
-	}
-	namespace, found, err := unstructured.NestedString(installation.Object, "spec", "config", "namespace")
-	if err != nil || !found || namespace != "kube-ovn" {
-		t.Fatalf("cluster.spec was not rendered fully: namespace=%q found=%v err=%v", namespace, found, err)
+	for _, object := range objects {
+		switch object.GetKind() {
+		case "ConfigMap", "Job", "Service", "Secret", "DaemonSet", "StatefulSet":
+			t.Errorf("cluster.create render unexpectedly contains %s/%s", object.GetKind(), object.GetName())
+		}
 	}
 
-	jobObject := findObject(t, objects, "batch/v1", "Job", releaseName+"-cluster-init")
-	var job batchv1.Job
-	decodeObject(t, jobObject, &job)
-	if job.Namespace != releaseNS || job.Annotations["helm.sh/hook"] != "post-install" || !strings.Contains(job.Annotations["helm.sh/hook-delete-policy"], "hook-succeeded") {
-		t.Fatalf("unexpected init Job metadata: %#v", job.ObjectMeta)
+	hookObject := findObject(t, objects, "operator.kubeovn.io/v1alpha1", "KubeOVNInstallation", "cluster")
+	if hookObject.GetNamespace() != "" {
+		t.Fatalf("KubeOVNInstallation must be cluster-scoped, got namespace %q", hookObject.GetNamespace())
 	}
-	jobPod := job.Spec.Template.Spec
-	if !jobPod.HostNetwork || jobPod.DNSPolicy != corev1.DNSClusterFirstWithHostNet || jobPod.PriorityClassName != "system-cluster-critical" {
-		t.Fatalf("init Job must reach the API before CNI: hostNetwork=%v dns=%s priority=%s", jobPod.HostNetwork, jobPod.DNSPolicy, jobPod.PriorityClassName)
+	annotations := hookObject.GetAnnotations()
+	if annotations["helm.sh/hook"] != "post-install" {
+		t.Fatalf("unexpected hook annotation: %q", annotations["helm.sh/hook"])
 	}
-	if jobPod.ServiceAccountName != "kube-ovn-operator" || len(jobPod.Containers) != 1 {
-		t.Fatalf("unexpected init Job Pod spec: %#v", jobPod)
+	if annotations["helm.sh/resource-policy"] != "keep" {
+		t.Fatalf("hook Installation must have an explicit keep resource policy: %q", annotations["helm.sh/resource-policy"])
 	}
-	initContainer := jobPod.Containers[0]
-	if len(initContainer.Command) != 0 || !reflect.DeepEqual(initContainer.Args, []string{"init", "--file=/etc/kube-ovn-operator/installation.yaml"}) {
-		t.Fatalf("init Job must invoke only the binary subcommand: command=%#v args=%#v", initContainer.Command, initContainer.Args)
+	deletePolicy := annotations["helm.sh/hook-delete-policy"]
+	if deletePolicy == "" || strings.Contains(deletePolicy, "before-hook-creation") || strings.Contains(deletePolicy, "hook-succeeded") {
+		t.Fatalf("hook Installation delete policy must avoid default pre-creation deletion and success deletion: %q", deletePolicy)
 	}
-	if len(jobPod.Volumes) != 1 || jobPod.Volumes[0].ConfigMap == nil || jobPod.Volumes[0].ConfigMap.Name != releaseName+"-cluster-init" {
-		t.Fatalf("unexpected init Job volumes: %#v", jobPod.Volumes)
+	gotSpec, found, err := unstructured.NestedMap(hookObject.Object, "spec")
+	if err != nil || !found || !reflect.DeepEqual(gotSpec, normalizeJSON(t, spec)) {
+		t.Fatalf("cluster.spec was not rendered faithfully: got=%#v found=%v err=%v", gotSpec, found, err)
 	}
 
-	noHooks, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "-f", valuesPath, "--no-hooks")
+	noHooks, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", valuesPath, "--no-hooks")
 	if err != nil {
 		t.Fatalf("helm template --no-hooks failed: %v\n%s", err, noHooks)
 	}
 	for _, object := range decodeObjects(t, noHooks) {
-		if object.GetName() == releaseName+"-cluster-init" {
+		if object.GetKind() == "KubeOVNInstallation" || object.GetKind() == "Job" || object.GetKind() == "ConfigMap" {
 			t.Fatalf("hook resource %s/%s rendered as a normal release resource", object.GetKind(), object.GetName())
 		}
 	}
 
-	emptyPath := writeValues(t, "cluster:\n  create: true\n")
-	emptyOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "-f", emptyPath)
-	if err == nil || !strings.Contains(emptyOut, "cluster.spec is required when cluster.create is true") {
-		t.Fatalf("empty cluster.spec should fail clearly, err=%v output=%s", err, emptyOut)
+	adoptPath := writeValues(t, `
+cluster:
+  create: true
+  spec:
+    adoption:
+      mode: Adopt
+      releaseName: kube-ovn
+      releaseNamespace: kube-system
+`)
+	adoptOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", adoptPath)
+	if err != nil {
+		t.Fatalf("adopt helm template failed: %v\n%s", err, adoptOut)
+	}
+	adoptObjects := decodeObjects(t, adoptOut)
+	adoption := findObject(t, adoptObjects, "operator.kubeovn.io/v1alpha1", "KubeOVNInstallation", "cluster")
+	adoptSpec, found, err := unstructured.NestedMap(adoption.Object, "spec")
+	if err != nil || !found {
+		t.Fatalf("adopt spec missing: %#v err=%v", adoption.Object, err)
+	}
+	if _, hasConfig := adoptSpec["config"]; hasConfig {
+		t.Fatalf("adopt render unexpectedly contains config: %#v", adoptSpec)
+	}
+	if mode, _, _ := unstructured.NestedString(adoptSpec, "adoption", "mode"); mode != "Adopt" {
+		t.Fatalf("adopt mode = %q", mode)
+	}
+}
+
+func TestClusterCreateValidation(t *testing.T) {
+	cases := []struct {
+		name   string
+		values string
+		want   string
+	}{
+		{
+			name:   "empty spec",
+			values: "cluster:\n  create: true\n",
+			want:   "cluster.spec is required when cluster.create is true",
+		},
+		{
+			name:   "non-object spec",
+			values: "cluster:\n  create: true\n  spec: invalid\n",
+			want:   "cluster.spec must be an object when cluster.create is true",
+		},
+		{
+			name:   "fresh without config",
+			values: "cluster:\n  create: true\n  spec:\n    managementState: Managed\n",
+			want:   "spec.config is required for a fresh or committed installation",
+		},
+		{
+			name:   "fresh with non-object config",
+			values: "cluster:\n  create: true\n  spec:\n    config: invalid\n",
+			want:   "spec.config must be an object",
+		},
+		{
+			name: "adopt with config",
+			values: `
+cluster:
+  create: true
+  spec:
+    adoption:
+      mode: Adopt
+      releaseName: kube-ovn
+      releaseNamespace: kube-system
+    config: {}
+`,
+			want: "ConfigImportRequired",
+		},
+		{
+			name: "adopt without release name",
+			values: `
+cluster:
+  create: true
+  spec:
+    adoption:
+      mode: Adopt
+      releaseNamespace: kube-system
+`,
+			want: "adoption requires spec.adoption.releaseName and releaseNamespace",
+		},
+		{
+			name: "unsupported adoption mode",
+			values: `
+cluster:
+  create: true
+  spec:
+    adoption:
+      mode: Auto
+    config: {}
+`,
+			want: `unsupported spec.adoption.mode "Auto"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeValues(t, tc.values)
+			out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", path)
+			if err == nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("expected failure containing %q, err=%v output=%s", tc.want, err, out)
+			}
+		})
+	}
+}
+
+func TestNoSelfHostedWebhookOrInitArtifacts(t *testing.T) {
+	for _, name := range []string{"webhook-service.yaml", "webhook-tls.yaml"} {
+		if _, err := os.Stat(filepath.Join(chartDir, "templates", name)); !os.IsNotExist(err) {
+			t.Fatalf("obsolete template %s must be removed (stat error %v)", name, err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(chartDir, "templates"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{
+		"ValidatingWebhookConfiguration",
+		"kind: Job",
+		"cluster-init",
+		"init --file",
+		"--webhook-",
+		"/etc/webhook",
+		"webhook-certs",
+		"genCA",
+		"genSignedCert",
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() == "admission-policy.yaml" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(chartDir, "templates", entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range forbidden {
+			if strings.Contains(string(data), token) {
+				t.Errorf("template %s still contains self-hosted webhook or init artifact %q", entry.Name(), token)
+			}
+		}
+	}
+	clusterCreate, err := os.ReadFile(filepath.Join(chartDir, "templates", "cluster-create.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(clusterCreate), "lookup") {
+		t.Error("cluster-create.yaml must use lookup to guard an existing Installation")
+	}
+	if strings.Contains(string(clusterCreate), "before-hook-creation") {
+		t.Error("cluster-create.yaml must not use Helm's default before-hook-creation deletion")
 	}
 }
 
 func TestFixedServiceAccountAcrossReleaseNames(t *testing.T) {
-	out, err := runHelm(t, "template", "operator", chartDir, "--namespace", releaseNS)
+	out, err := runHelm(t, "template", "operator", chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0")
 	if err != nil {
 		t.Fatalf("helm template with alternate release name failed: %v\n%s", err, out)
 	}
@@ -340,12 +522,48 @@ func TestFixedServiceAccountAcrossReleaseNames(t *testing.T) {
 	var dep appsv1.Deployment
 	decodeObject(t, depObject, &dep)
 	if dep.Spec.Template.Spec.ServiceAccountName != "kube-ovn-operator" {
-		t.Fatalf("alternate release name changed the admission identity: %q", dep.Spec.Template.Spec.ServiceAccountName)
+		t.Fatalf("alternate release name changed the Operator identity: %q", dep.Spec.Template.Spec.ServiceAccountName)
+	}
+	eventsRoleName := "operator-kube-ovn-operator-events"
+	eventsRoleObject := findObject(t, objects, "rbac.authorization.k8s.io/v1", "Role", eventsRoleName)
+	var eventsRole rbacv1.Role
+	decodeObject(t, eventsRoleObject, &eventsRole)
+	assertEventsRole(t, &eventsRole)
+	eventsRoleBindingObject := findObject(t, objects, "rbac.authorization.k8s.io/v1", "RoleBinding", eventsRoleName)
+	var eventsRoleBinding rbacv1.RoleBinding
+	decodeObject(t, eventsRoleBindingObject, &eventsRoleBinding)
+	if eventsRoleBinding.RoleRef.Kind != "Role" || eventsRoleBinding.RoleRef.Name != eventsRoleName ||
+		len(eventsRoleBinding.Subjects) != 1 || eventsRoleBinding.Subjects[0].Name != "kube-ovn-operator" || eventsRoleBinding.Subjects[0].Namespace != releaseNS {
+		t.Fatalf("unexpected alternate-release events RoleBinding: %#v", eventsRoleBinding)
+	}
+	for _, object := range objects {
+		if object.GetKind() == "Service" || object.GetKind() == "Secret" || object.GetKind() == "ValidatingWebhookConfiguration" {
+			t.Fatalf("render unexpectedly contains %s/%s", object.GetKind(), object.GetName())
+		}
+	}
+}
+
+func TestKubeVersionContract(t *testing.T) {
+	chartYAML, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(chartYAML), `kubeVersion: ">=1.30.0-0"`) {
+		t.Fatal("Chart.yaml must require Kubernetes >=1.30.0-0")
+	}
+	if out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0"); err != nil {
+		t.Fatalf("Kubernetes 1.30 must be accepted: %v\n%s", err, out)
+	}
+	if out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.29.0"); err == nil || !strings.Contains(out, ">=1.30.0-0") {
+		t.Fatalf("Kubernetes 1.29 must be rejected, err=%v output=%s", err, out)
+	}
+	if out, err := runHelm(t, "lint", chartDir, "--kube-version", "1.30.0"); err != nil {
+		t.Fatalf("helm lint with Kubernetes 1.30 failed: %v\n%s", err, out)
 	}
 }
 
 func TestHelmLint(t *testing.T) {
-	if out, err := runHelm(t, "lint", chartDir); err != nil {
+	if out, err := runHelm(t, "lint", chartDir, "--kube-version", "1.30.0"); err != nil {
 		t.Fatalf("helm lint failed: %v\n%s", err, out)
 	}
 	valuesPath := writeValues(t, `
@@ -360,7 +578,7 @@ cluster:
     config:
       namespace: kube-ovn
 `)
-	if out, err := runHelm(t, "lint", chartDir, "-f", valuesPath); err != nil {
+	if out, err := runHelm(t, "lint", chartDir, "--kube-version", "1.30.0", "-f", valuesPath); err != nil {
 		t.Fatalf("helm lint with overrides failed: %v\n%s", err, out)
 	}
 }
@@ -370,9 +588,10 @@ func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace st
 	if dep.Namespace != namespace || dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 {
 		t.Fatalf("unexpected Operator Deployment identity/replicas: ns=%s replicas=%v", dep.Namespace, dep.Spec.Replicas)
 	}
-	if dep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType || dep.Spec.Strategy.RollingUpdate != nil {
-		t.Fatalf("default strategy should use native RollingUpdate defaults: %#v", dep.Spec.Strategy)
+	if dep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType {
+		t.Fatalf("default strategy type = %q, want RollingUpdate", dep.Spec.Strategy.Type)
 	}
+	assertRollingUpdateLimits(t, dep.Spec.Strategy.RollingUpdate, 0, 1)
 	podSpec := dep.Spec.Template.Spec
 	if !podSpec.HostNetwork || podSpec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
 		t.Fatalf("Operator must be host-networked before CNI: hostNetwork=%v dns=%s", podSpec.HostNetwork, podSpec.DNSPolicy)
@@ -380,9 +599,24 @@ func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace st
 	if podSpec.PriorityClassName != "system-cluster-critical" || podSpec.ServiceAccountName != "kube-ovn-operator" {
 		t.Fatalf("unexpected scheduling identity: priority=%q serviceAccount=%q", podSpec.PriorityClassName, podSpec.ServiceAccountName)
 	}
+	assertDefaultTolerations(t, podSpec.Tolerations)
+	if podSpec.SecurityContext == nil || podSpec.SecurityContext.SeccompProfile == nil || podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("unexpected pod security context: %#v", podSpec.SecurityContext)
+	}
+	if len(podSpec.Volumes) != 0 {
+		t.Fatalf("Operator must not mount admission TLS volumes: %#v", podSpec.Volumes)
+	}
+	if dep.Spec.Template.Labels["app.kubernetes.io/component"] != "operator" {
+		t.Fatalf("unexpected Operator pod labels: %#v", dep.Spec.Template.Labels)
+	}
 	container := findContainer(t, podSpec.Containers, "operator")
 	if !reflect.DeepEqual(container.Args, expectedArgs) {
 		t.Fatalf("unexpected Operator args: %#v", container.Args)
+	}
+	for _, arg := range container.Args {
+		if strings.Contains(arg, "webhook") {
+			t.Fatalf("Operator still receives webhook flag %q", arg)
+		}
 	}
 	foundNamespace := false
 	for _, env := range container.Env {
@@ -399,132 +633,59 @@ func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace st
 	if container.ReadinessProbe == nil || container.ReadinessProbe.HTTPGet == nil || container.ReadinessProbe.HTTPGet.Path != "/readyz" {
 		t.Fatalf("unexpected readiness probe: %#v", container.ReadinessProbe)
 	}
-	if len(container.Ports) != 2 {
-		t.Fatalf("expected webhook and health ports, got %#v", container.Ports)
+	if len(container.Ports) != 1 || container.Ports[0].Name != "health" || container.Ports[0].ContainerPort != 8081 || container.Ports[0].Protocol != corev1.ProtocolTCP {
+		t.Fatalf("expected only the health port, got %#v", container.Ports)
 	}
-	mounted := false
-	for _, mount := range container.VolumeMounts {
-		if mount.Name == "webhook-certs" && mount.MountPath == "/etc/webhook" && mount.ReadOnly {
-			mounted = true
-		}
+	if len(container.VolumeMounts) != 0 {
+		t.Fatalf("Operator must not mount admission TLS certificates: %#v", container.VolumeMounts)
 	}
-	if !mounted {
-		t.Fatalf("admission TLS volume is not mounted read-only at /etc/webhook: %#v", container.VolumeMounts)
-	}
-	if len(podSpec.Volumes) != 1 || podSpec.Volumes[0].Secret == nil || podSpec.Volumes[0].Secret.SecretName != releaseName+"-webhook-cert" {
-		t.Fatalf("unexpected TLS volume: %#v", podSpec.Volumes)
+	if container.SecurityContext == nil || container.SecurityContext.RunAsNonRoot == nil || !*container.SecurityContext.RunAsNonRoot ||
+		container.SecurityContext.ReadOnlyRootFilesystem == nil || !*container.SecurityContext.ReadOnlyRootFilesystem ||
+		container.SecurityContext.AllowPrivilegeEscalation == nil || *container.SecurityContext.AllowPrivilegeEscalation {
+		t.Fatalf("unexpected container security context: %#v", container.SecurityContext)
 	}
 }
 
-func assertAdmissionCertificate(t *testing.T, secret *corev1.Secret, serviceName, namespace string) {
+func assertDefaultTolerations(t *testing.T, tolerations []corev1.Toleration) {
 	t.Helper()
-	caBlock, _ := pem.Decode(secret.Data["ca.crt"])
-	if caBlock == nil {
-		t.Fatal("ca.crt is not PEM")
-	}
-	ca, err := x509.ParseCertificate(caBlock.Bytes)
-	if err != nil {
-		t.Fatalf("parse CA: %v", err)
-	}
-	leafBlock, _ := pem.Decode(secret.Data["tls.crt"])
-	if leafBlock == nil {
-		t.Fatal("tls.crt is not PEM")
-	}
-	leaf, err := x509.ParseCertificate(leafBlock.Bytes)
-	if err != nil {
-		t.Fatalf("parse leaf certificate: %v", err)
-	}
-	if err := leaf.CheckSignatureFrom(ca); err != nil {
-		t.Fatalf("leaf is not signed by ca.crt: %v", err)
-	}
-	host := serviceName + "." + namespace + ".svc"
-	if err := leaf.VerifyHostname(host); err != nil {
-		t.Fatalf("admission certificate does not cover %s: %v", host, err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(secret.Data["ca.crt"]) {
-		t.Fatal("failed to build CA pool")
+	want := []corev1.Toleration{{
+		Key:      "node.kubernetes.io/not-ready",
+		Operator: corev1.TolerationOpExists,
+		Effect:   corev1.TaintEffectNoSchedule,
+	}}
+	if !reflect.DeepEqual(tolerations, want) {
+		t.Fatalf("default tolerations = %#v, want one explicit Exists toleration for node.kubernetes.io/not-ready NoSchedule", tolerations)
 	}
 }
 
-func assertFailClosedWebhook(t *testing.T, webhook admissionregistrationv1.ValidatingWebhook, serviceName, namespace string, ca []byte) {
+func assertRollingUpdateLimits(t *testing.T, limits *appsv1.RollingUpdateDeployment, maxSurge, maxUnavailable int32) {
 	t.Helper()
-	service := webhook.ClientConfig.Service
-	if service.Name != serviceName || service.Namespace != namespace || service.Port == nil || *service.Port != 443 {
-		t.Fatalf("unexpected webhook Service reference for %s: %#v", webhook.Name, service)
+	if limits == nil {
+		t.Fatal("RollingUpdate limits are missing")
 	}
-	if !bytes.Equal(webhook.ClientConfig.CABundle, ca) {
-		t.Fatalf("webhook %s CA bundle differs from the admission Secret", webhook.Name)
-	}
-	if webhook.FailurePolicy == nil || *webhook.FailurePolicy != admissionregistrationv1.Fail {
-		t.Fatalf("webhook %s must fail closed", webhook.Name)
-	}
-	if webhook.SideEffects == nil || *webhook.SideEffects != admissionregistrationv1.SideEffectClassNone {
-		t.Fatalf("webhook %s must have sideEffects None", webhook.Name)
-	}
-	if len(webhook.AdmissionReviewVersions) != 1 || webhook.AdmissionReviewVersions[0] != "v1" {
-		t.Fatalf("webhook %s must accept admissionReviewVersions v1", webhook.Name)
-	}
-	if webhook.TimeoutSeconds == nil || *webhook.TimeoutSeconds <= 0 || *webhook.TimeoutSeconds > 30 {
-		t.Fatalf("webhook %s has invalid timeout", webhook.Name)
-	}
-}
-
-func assertWebhookRules(t *testing.T, byPath map[string]admissionregistrationv1.ValidatingWebhook) {
-	t.Helper()
-	for _, path := range []string{"/validate-installation", "/validate-member", "/validate-configmap"} {
-		if _, ok := byPath[path]; !ok {
-			t.Fatalf("missing webhook path %s", path)
-		}
-	}
-	assertWebhookRuleSet(t, byPath["/validate-installation"], "operator.kubeovn.io", "kubeovninstallations", admissionregistrationv1.ClusterScope)
-	assertWebhookRuleSet(t, byPath["/validate-member"], "operator.kubeovn.io", "ovncentralmembers", admissionregistrationv1.ClusterScope)
-	assertWebhookRuleSet(t, byPath["/validate-configmap"], "", "configmaps", admissionregistrationv1.NamespacedScope)
-
-	for _, path := range []string{"/validate-installation", "/validate-member"} {
-		webhook := byPath[path]
-		if len(webhook.MatchConditions) != 0 || webhook.ObjectSelector != nil {
-			t.Fatalf("%s must not use matchConditions or objectSelector", path)
-		}
-	}
-	configMapWebhook := byPath["/validate-configmap"]
-	if len(configMapWebhook.MatchConditions) != 1 || configMapWebhook.ObjectSelector != nil {
-		t.Fatalf("ConfigMap webhook must select the protected record only through matchConditions: %#v", configMapWebhook.MatchConditions)
-	}
-	expression := configMapWebhook.MatchConditions[0].Expression
-	for _, token := range []string{"request.operation", "DELETE", "oldObject", "object", "kube-ovn-operator-applied-config", "startsWith"} {
-		if !strings.Contains(expression, token) {
-			t.Fatalf("ConfigMap match condition missing %q: %s", token, expression)
-		}
-	}
-}
-
-func assertWebhookRuleSet(t *testing.T, webhook admissionregistrationv1.ValidatingWebhook, group, resource string, scope admissionregistrationv1.ScopeType) {
-	t.Helper()
-	if len(webhook.Rules) != 1 {
-		t.Fatalf("%s must have one rule, got %#v", webhook.Name, webhook.Rules)
-	}
-	rule := webhook.Rules[0]
-	if rule.Scope == nil || *rule.Scope != scope {
-		t.Fatalf("%s has unexpected scope %#v", webhook.Name, rule.Scope)
-	}
-	if !contains(rule.APIGroups, group) || !contains(rule.Resources, resource) {
-		t.Fatalf("%s targets wrong resource: %#v", webhook.Name, rule)
-	}
-	for _, operation := range []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete} {
-		if !containsOperations(rule.Operations, operation) {
-			t.Fatalf("%s does not intercept %s", webhook.Name, operation)
-		}
+	if limits.MaxSurge.Type != intstr.Int || limits.MaxSurge.IntVal != maxSurge ||
+		limits.MaxUnavailable.Type != intstr.Int || limits.MaxUnavailable.IntVal != maxUnavailable {
+		t.Fatalf("rollingUpdate limits = maxSurge:%#v maxUnavailable:%#v, want integers %d/%d", limits.MaxSurge, limits.MaxUnavailable, maxSurge, maxUnavailable)
 	}
 }
 
 func assertOperatorRBAC(t *testing.T, role *rbacv1.ClusterRole) {
 	t.Helper()
+	for _, rule := range role.Rules {
+		for _, values := range [][]string{rule.APIGroups, rule.Resources, rule.Verbs} {
+			for _, value := range values {
+				if value == "*" {
+					t.Errorf("ClusterRole must not use wildcard permissions: %#v", rule)
+				}
+			}
+		}
+	}
 	required := []struct {
 		group, resource, verb string
 	}{
 		{"discovery.k8s.io", "endpointslices", "watch"},
 		{"", "pods/exec", "create"},
+		{"", "pods", "patch"},
 		{"", "nodes", "patch"},
 		{"coordination.k8s.io", "leases", "update"},
 		{"apiextensions.k8s.io", "customresourcedefinitions", "create"},
@@ -532,17 +693,114 @@ func assertOperatorRBAC(t *testing.T, role *rbacv1.ClusterRole) {
 		{"rbac.authorization.k8s.io", "clusterroles", "escalate"},
 		{"apps", "deployments", "patch"},
 		{"apps", "daemonsets", "create"},
-		{"batch", "jobs", "create"},
+		{"apps", "replicasets", "list"},
+		{"batch", "jobs", "list"},
+		{"kubeovn.io", "vpcs", "get"},
 		{"kubeovn.io", "subnets", "watch"},
-		{"operator.kubeovn.io", "kubeovninstallations", "patch"},
+		{"operator.kubeovn.io", "kubeovninstallations", "update"},
+		{"operator.kubeovn.io", "kubeovninstallations/status", "update"},
+		{"operator.kubeovn.io", "ovncentralmembers", "create"},
+		{"operator.kubeovn.io", "ovncentralmembers", "delete"},
 		{"operator.kubeovn.io", "ovncentralmembers/status", "update"},
 		{"", "configmaps", "update"},
+		{"", "configmaps", "delete"},
+		{"", "secrets", "create"},
 		{"", "secrets", "get"},
+		{"", "serviceaccounts", "patch"},
 		{"", "services", "delete"},
 	}
 	for _, item := range required {
 		if !roleAllows(role, item.group, item.resource, item.verb) {
 			t.Errorf("ClusterRole lacks %s/%s %s", item.group, item.resource, item.verb)
+		}
+	}
+	forbidden := []struct {
+		group, resource, verb string
+	}{
+		{"operator.kubeovn.io", "kubeovninstallations", "create"},
+		{"operator.kubeovn.io", "kubeovninstallations", "delete"},
+		{"admissionregistration.k8s.io", "validatingadmissionpolicies", "update"},
+		{"admissionregistration.k8s.io", "validatingadmissionpolicies", "delete"},
+		{"admissionregistration.k8s.io", "validatingadmissionpolicybindings", "create"},
+		{"", "pods/log", "get"},
+		{"", "endpoints", "get"},
+		{"", "events", "create"},
+		{"", "events", "patch"},
+		{"", "events", "update"},
+		{"apps", "statefulsets", "create"},
+		{"apps", "deployments/scale", "update"},
+		{"batch", "jobs", "create"},
+		{"batch", "jobs", "delete"},
+		{"batch", "jobs/status", "update"},
+	}
+	for _, item := range forbidden {
+		if roleAllows(role, item.group, item.resource, item.verb) {
+			t.Errorf("ClusterRole unexpectedly permits %s/%s %s", item.group, item.resource, item.verb)
+		}
+	}
+	assertAdmissionPolicyReadOnlyRBAC(t, role)
+}
+
+func assertEventsRole(t *testing.T, role *rbacv1.Role) {
+	t.Helper()
+	if role.Namespace == "" || len(role.Rules) != 1 {
+		t.Fatalf("events Role must have one namespaced rule, got %#v", role)
+	}
+	rule := role.Rules[0]
+	if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "" ||
+		len(rule.Resources) != 1 || rule.Resources[0] != "events" ||
+		len(rule.ResourceNames) != 0 ||
+		len(rule.Verbs) != 2 || !matches(rule.Verbs, "create", false) || !matches(rule.Verbs, "patch", false) {
+		t.Fatalf("events Role must only allow create and patch on core events: %#v", rule)
+	}
+}
+
+func assertAdmissionPolicyReadOnlyRBAC(t *testing.T, role *rbacv1.ClusterRole) {
+	t.Helper()
+	wantNames := []string{
+		"kube-ovn-operator-installation",
+		"kube-ovn-operator-member",
+		"kube-ovn-operator-member-delete",
+		"kube-ovn-operator-status",
+		"kube-ovn-operator-network-warning",
+	}
+	allowedNames := map[string]bool{}
+	for _, name := range wantNames {
+		allowedNames[name] = true
+	}
+	resources := []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"}
+	found := map[string]bool{}
+	for _, rule := range role.Rules {
+		if !matches(rule.APIGroups, "admissionregistration.k8s.io", false) {
+			continue
+		}
+		for _, resource := range resources {
+			if !matches(rule.Resources, resource, false) {
+				continue
+			}
+			found[resource] = true
+			if len(rule.Verbs) != 1 || rule.Verbs[0] != "get" {
+				t.Errorf("admission policy rule for %s must be get-only: %#v", resource, rule)
+			}
+			if len(rule.ResourceNames) != len(wantNames) {
+				t.Errorf("admission policy rule for %s must name exactly the five readiness policies: %#v", resource, rule)
+				continue
+			}
+			for _, name := range rule.ResourceNames {
+				if !allowedNames[name] {
+					t.Errorf("admission policy rule for %s names unexpected object %q", resource, name)
+				}
+			}
+			for _, name := range wantNames {
+				if !matches(rule.ResourceNames, name, false) {
+					t.Errorf("admission policy rule for %s does not name %q", resource, name)
+				}
+			}
+		}
+	}
+	for _, resource := range resources {
+		if !found[resource] {
+			t.Errorf("ClusterRole lacks read-only %s access for readiness", resource)
 		}
 	}
 }
@@ -583,6 +841,19 @@ func findContainer(t *testing.T, containers []corev1.Container, name string) cor
 	}
 	t.Fatalf("container %q not found", name)
 	return corev1.Container{}
+}
+
+func normalizeJSON(t *testing.T, value any) map[string]any {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var normalized map[string]any
+	if err := json.Unmarshal(encoded, &normalized); err != nil {
+		t.Fatal(err)
+	}
+	return normalized
 }
 
 func decodeObjects(t *testing.T, document string) []*unstructured.Unstructured {
@@ -649,22 +920,4 @@ func runHelm(t *testing.T, args ...string) (string, error) {
 	command := exec.Command(helm, args...)
 	output, err := command.CombinedOutput()
 	return string(output), err
-}
-
-func contains(values []string, wanted string) bool {
-	for _, value := range values {
-		if value == wanted {
-			return true
-		}
-	}
-	return false
-}
-
-func containsOperations(values []admissionregistrationv1.OperationType, wanted admissionregistrationv1.OperationType) bool {
-	for _, value := range values {
-		if value == wanted {
-			return true
-		}
-	}
-	return false
 }

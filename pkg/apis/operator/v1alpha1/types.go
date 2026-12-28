@@ -53,24 +53,26 @@ func (in KubeOVNInstallationSpec) MarshalJSON() ([]byte, error) {
 }
 
 // KubeOVNInstallationStatus reports observed lifecycle, rollout and topology state.
+// Reconciliation holds the authoritative structured reconciliation state.
 type KubeOVNInstallationStatus struct {
-	ObservedGeneration      *int64             `json:"observedGeneration,omitempty"`
-	OperatorVersion         *string            `json:"operatorVersion,omitempty"`
-	DesiredVersion          *string            `json:"desiredVersion,omitempty"`
-	DesiredTemplateRevision *string            `json:"desiredTemplateRevision,omitempty"`
-	CurrentVersion          *string            `json:"currentVersion,omitempty"`
-	AppliedRevision         *int64             `json:"appliedRevision,omitempty"`
-	TemplateRevision        *string            `json:"templateRevision,omitempty"`
-	ImageDigest             *string            `json:"imageDigest,omitempty"`
-	Bootstrap               *BootstrapStatus   `json:"bootstrap,omitempty"`
-	AppliedConfigHash       *string            `json:"appliedConfigHash,omitempty"`
-	Adoption                *AdoptionStatus    `json:"adoption,omitempty"`
-	Central                 *CentralStatus     `json:"central,omitempty"`
-	TLS                     *TLSStatus         `json:"tls,omitempty"`
-	Upgrade                 *UpgradeStatus     `json:"upgrade,omitempty"`
-	Components              []ComponentStatus  `json:"components"`
-	Conditions              []metav1.Condition `json:"conditions"`
-	Uninstall               *UninstallStatus   `json:"uninstall,omitempty"`
+	ObservedGeneration      *int64                `json:"observedGeneration,omitempty"`
+	Reconciliation          *ReconciliationStatus `json:"reconciliation,omitempty"`
+	OperatorVersion         *string               `json:"operatorVersion,omitempty"`
+	DesiredVersion          *string               `json:"desiredVersion,omitempty"`
+	DesiredTemplateRevision *string               `json:"desiredTemplateRevision,omitempty"`
+	CurrentVersion          *string               `json:"currentVersion,omitempty"`
+	AppliedRevision         *int64                `json:"appliedRevision,omitempty"`
+	TemplateRevision        *string               `json:"templateRevision,omitempty"`
+	ImageDigest             *string               `json:"imageDigest,omitempty"`
+	Bootstrap               *BootstrapStatus      `json:"bootstrap,omitempty"`
+	AppliedConfigHash       *string               `json:"appliedConfigHash,omitempty"`
+	Adoption                *AdoptionStatus       `json:"adoption,omitempty"`
+	Central                 *CentralStatus        `json:"central,omitempty"`
+	TLS                     *TLSStatus            `json:"tls,omitempty"`
+	Upgrade                 *UpgradeStatus        `json:"upgrade,omitempty"`
+	Components              []ComponentStatus     `json:"components"`
+	Conditions              []metav1.Condition    `json:"conditions"`
+	Uninstall               *UninstallStatus      `json:"uninstall,omitempty"`
 }
 
 func (in KubeOVNInstallationStatus) MarshalJSON() ([]byte, error) {
@@ -150,16 +152,14 @@ const (
 	AdoptionCheckpointCommitted                AdoptionCheckpoint = "Committed"
 )
 
-type AdoptionPlanReference struct {
-	Namespace string    `json:"namespace"`
-	Name      string    `json:"name"`
-	UID       types.UID `json:"uid"`
-}
-
+// AdoptionStatus reports Helm import and transition progress. PlanHash
+// identifies the redacted structured plan at status.reconciliation.adoption.plan;
+// unsupported pre-transfer targets withhold it, and commit moves the plan to
+// status.reconciliation.lastAdoption.plan.
 type AdoptionStatus struct {
 	ConfigImport         *AdoptionConfigImportStatus `json:"configImport,omitempty"`
 	Phase                *AdoptionPhase              `json:"phase,omitempty"`
-	PlanRef              *AdoptionPlanReference      `json:"planRef,omitempty"`
+	PlanHash             *string                     `json:"planHash,omitempty"`
 	TargetVersion        *string                     `json:"targetVersion,omitempty"`
 	SourceImageDigest    *string                     `json:"sourceImageDigest,omitempty"`
 	TargetImageDigest    *string                     `json:"targetImageDigest,omitempty"`
@@ -453,19 +453,22 @@ type DatabaseStatus struct {
 	Connected bool         `json:"connected"`
 }
 
+// OVNCentralMemberStatus reports committed placement, observed health and slot state.
+// ReplacementCheckpoint stores slot-specific replacement move details.
 type OVNCentralMemberStatus struct {
-	ObservedGeneration *int64               `json:"observedGeneration,omitempty"`
-	Phase              *MemberPhase         `json:"phase,omitempty"`
-	CurrentNode        *string              `json:"currentNode,omitempty"`
-	CurrentNodeUID     *types.UID           `json:"currentNodeUid,omitempty"`
-	Address            *string              `json:"address,omitempty"`
-	Storage            *MemberStorageStatus `json:"storage,omitempty"`
-	TopologyRevision   *int64               `json:"topologyRevision,omitempty"`
-	Replacement        *ReplacementStatus   `json:"replacement,omitempty"`
-	WorkloadRef        *WorkloadReference   `json:"workloadRef,omitempty"`
-	Northbound         *DatabaseStatus      `json:"northbound,omitempty"`
-	Southbound         *DatabaseStatus      `json:"southbound,omitempty"`
-	Conditions         []metav1.Condition   `json:"conditions"`
+	ObservedGeneration    *int64                 `json:"observedGeneration,omitempty"`
+	Phase                 *MemberPhase           `json:"phase,omitempty"`
+	CurrentNode           *string                `json:"currentNode,omitempty"`
+	CurrentNodeUID        *types.UID             `json:"currentNodeUid,omitempty"`
+	Address               *string                `json:"address,omitempty"`
+	Storage               *MemberStorageStatus   `json:"storage,omitempty"`
+	TopologyRevision      *int64                 `json:"topologyRevision,omitempty"`
+	Replacement           *ReplacementStatus     `json:"replacement,omitempty"`
+	ReplacementCheckpoint *ReplacementCheckpoint `json:"replacementCheckpoint,omitempty"`
+	WorkloadRef           *WorkloadReference     `json:"workloadRef,omitempty"`
+	Northbound            *DatabaseStatus        `json:"northbound,omitempty"`
+	Southbound            *DatabaseStatus        `json:"southbound,omitempty"`
+	Conditions            []metav1.Condition     `json:"conditions"`
 }
 
 func (in OVNCentralMemberStatus) MarshalJSON() ([]byte, error) {

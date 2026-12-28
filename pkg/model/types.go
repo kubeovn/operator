@@ -18,7 +18,6 @@ const (
 	Group      = "operator.kubeovn.io"
 	APIVersion = Group + "/v1alpha1"
 	Name       = "cluster"
-	RecordName = "kube-ovn-operator-applied-config"
 	Finalizer  = Group + "/primary-cni-owner"
 	SlotLabel  = Group + "/central-member"
 )
@@ -56,62 +55,99 @@ type Binding struct {
 	Mode                            string // seed, join or restart
 }
 type Entry struct {
-	APIVersion, Kind, Namespace, Name string
-	UID                               types.UID
-	Managed                           []byte // last rendered managed fields (gzip JSON), never Secret material
-	Retain                            bool
+	APIVersion string    `json:"apiVersion,omitempty"`
+	Kind       string    `json:"kind,omitempty"`
+	Namespace  string    `json:"namespace,omitempty"`
+	Name       string    `json:"name,omitempty"`
+	UID        types.UID `json:"uid,omitempty"`
+	Managed    []byte    `json:"managed,omitempty"` // last rendered managed fields (gzip JSON), never Secret material
+	Retain     bool      `json:"retain,omitempty"`
 }
 type WorkloadOwner struct {
-	Namespace string
-	ParentUID types.UID
-	UID       types.UID
+	Namespace string    `json:"namespace,omitempty"`
+	ParentUID types.UID `json:"parentUID,omitempty"`
+	UID       types.UID `json:"uid,omitempty"`
 }
 type CleanupPlan struct {
-	Entries        []Entry         // verified resource identities captured before the first uninstall mutation
-	WorkloadOwners []WorkloadOwner // ReplicaSet and Job owners retained before their parents are deleted
-	NextStage      int             // first uninstall dependency stage not yet verified
+	Entries        []Entry         `json:"entries,omitempty"`        // verified resource identities captured before the first uninstall mutation
+	WorkloadOwners []WorkloadOwner `json:"workloadOwners,omitempty"` // ReplicaSet and Job owners retained before their parents are deleted
+	NextStage      int             `json:"nextStage,omitempty"`      // first uninstall dependency stage not yet verified
 }
 
 func Key(kind, namespace, name string) string { return kind + "/" + namespace + "/" + name }
 
 type Snapshot struct {
-	Revision, TopologyRevision int64
-	Config                     map[string]any
-	ConfigHash                 string
-	Bundle                     Bundle
-	Bindings                   []Binding
-	CompletedAt                time.Time
-	Generation                 int64
+	Revision         int64          `json:"revision,omitempty"`
+	TopologyRevision int64          `json:"topologyRevision,omitempty"`
+	Config           map[string]any `json:"config,omitempty"`
+	ConfigHash       string         `json:"configHash,omitempty"`
+	Bundle           Bundle         `json:"bundle,omitzero"`
+	Bindings         []Binding      `json:"bindings,omitempty"`
+	CompletedAt      time.Time      `json:"completedAt,omitzero"`
+	Generation       int64          `json:"generation,omitempty"`
 }
 type Intent struct {
-	Entry Entry
-
-	Key, Action, Hash string
-	UID, RequestUID   types.UID
-	ResourceVersion   string
-	Generation        int64
+	Entry           Entry     `json:"entry,omitzero"`
+	Key             string    `json:"key,omitempty"`
+	Action          string    `json:"action,omitempty"`
+	Hash            string    `json:"hash,omitempty"`
+	UID             types.UID `json:"uid,omitempty"`
+	RequestUID      types.UID `json:"requestUID,omitempty"`
+	ResourceVersion string    `json:"resourceVersion,omitempty"`
+	Generation      int64     `json:"generation,omitempty"`
 }
 type State struct {
-	Inputs       map[string]any
-	Release      *Bundle
-	LastAdoption map[string]any
+	Inputs       map[string]any `json:"inputs,omitempty"`
+	Release      *Bundle        `json:"release,omitempty"`
+	LastAdoption map[string]any `json:"lastAdoption,omitempty"`
 
-	InstallationUID                                         types.UID
-	Applied                                                 *Snapshot
-	Bindings                                                []Binding        // active working topology in slot order
-	Inventory                                               map[string]Entry // Key(kind,namespace,name)
-	Cleanup                                                 *CleanupPlan     // ordered uninstall evidence and checkpoint across retries and restarts
-	Pending                                                 *Intent
-	ActiveSlot                                              string
-	Bootstrap, Adoption, Upgrade, Move, Progress, Overrides map[string]any
-	Source                                                  map[string]types.UID // verified Helm resources by Key
-	SharedTemplate                                          []byte
-	Adopted                                                 bool
-	TLSInitialized                                          bool
+	InstallationUID types.UID            `json:"installationUID"`
+	Applied         *Snapshot            `json:"applied,omitempty"`
+	Bindings        []Binding            `json:"bindings,omitempty"`  // active working topology in slot order
+	Inventory       map[string]Entry     `json:"inventory,omitempty"` // Key(kind,namespace,name)
+	Cleanup         *CleanupPlan         `json:"cleanup,omitempty"`   // ordered uninstall evidence and checkpoint across retries and restarts
+	Pending         *Intent              `json:"pending,omitempty"`
+	ActiveSlot      string               `json:"activeSlot,omitempty"`
+	Bootstrap       map[string]any       `json:"bootstrap,omitempty"`
+	Adoption        map[string]any       `json:"adoption,omitempty"`
+	Upgrade         map[string]any       `json:"upgrade,omitempty"`
+	Move            map[string]any       `json:"move,omitempty"`
+	Progress        map[string]any       `json:"progress,omitempty"`
+	Overrides       map[string]any       `json:"overrides,omitempty"`
+	Source          map[string]types.UID `json:"source,omitempty"` // verified Helm resources by Key
+	SharedTemplate  []byte               `json:"sharedTemplate,omitempty"`
+	Adopted         bool                 `json:"adopted,omitempty"`
+	TLSInitialized  bool                 `json:"tlsInitialized,omitempty"`
 }
 
 func NewState(uid types.UID) *State {
 	return &State{InstallationUID: uid, Inventory: map[string]Entry{}, Source: map[string]types.UID{}, Bootstrap: map[string]any{}, Adoption: map[string]any{}, Upgrade: map[string]any{}, Move: map[string]any{}, Progress: map[string]any{}, Overrides: map[string]any{}}
+}
+
+// AdoptionRoundInFlight reports whether an issued adoption round has not
+// reached a verified safe checkpoint.
+func AdoptionRoundInFlight(a map[string]any) bool {
+	checkpoint, _ := a["lastCheckpoint"].(string)
+	switch checkpoint {
+	case "ScalePending":
+		started, _ := a["scaleWriteStarted"].(bool)
+		return started
+	case "DeparturePending", "StartPending", "VerifyingMember":
+		return true
+	default:
+		return false
+	}
+}
+
+// AdoptionUnsettled reports whether adoption has an issued write or pending
+// metadata or Pod mutation that must settle before uninstall can start.
+func AdoptionUnsettled(a map[string]any) bool {
+	if AdoptionRoundInFlight(a) {
+		return true
+	}
+	metadata, _ := a["pendingMetadataObject"].(string)
+	patch, _ := a["pendingPodPatch"].(string)
+	return metadata != "" || patch != ""
 }
 
 type Database struct {

@@ -130,6 +130,7 @@ func TestReleaseValidationFailureReportsLiveInstalledNetwork(t *testing.T) {
 	if central["northboundHealthyMembers"] != int64(1) || central["southboundHealthyMembers"] != int64(1) {
 		t.Fatalf("live Central health was not refreshed: %v", central)
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestReportUsesUnknownWithoutIdentityEvidence(t *testing.T) {

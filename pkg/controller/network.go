@@ -45,7 +45,7 @@ func (r *Reconciler) network(ctx context.Context, p *model.Pass) (model.Result, 
 	if err := health.Observe(ctx, p); err != nil {
 		return blocked("ObservationFailed", err), err
 	}
-	if adopting(p) && !roundInFlight(p.State.Adoption) {
+	if adopting(p) && !model.AdoptionRoundInFlight(p.State.Adoption) {
 		if res, err := adoption.BindSourcePods(ctx, p); err != nil || !res.Done {
 			return res, err
 		}
@@ -247,9 +247,7 @@ func recoverAdoptionStart(ctx context.Context, p *model.Pass) error {
 // Established can stay true across version changes. Verify the storage
 // switch and discovery of the served APIs before starting consumers.
 func crdReady(mapper meta.RESTMapper, desired, current *apiextv1.CustomResourceDefinition) (bool, error) {
-	if !slices.ContainsFunc(current.Status.Conditions, func(c apiextv1.CustomResourceDefinitionCondition) bool {
-		return c.Type == apiextv1.Established && c.Status == apiextv1.ConditionTrue
-	}) {
+	if !crdEstablished(current) {
 		return false, nil
 	}
 	gk := schema.GroupKind{Group: desired.Spec.Group, Kind: desired.Spec.Names.Kind}
@@ -279,6 +277,9 @@ func dependencies(ctx context.Context, p *model.Pass) (model.Result, error) {
 	}
 	if _, err := ensureAll(ctx, p, base); err != nil {
 		return model.Result{}, err
+	}
+	if res, err := reconcilePolicyAPIs(ctx, p); err != nil || !res.Done {
+		return res, err
 	}
 	for _, o := range base {
 		crd, ok := o.(*apiextv1.CustomResourceDefinition)
@@ -335,8 +336,8 @@ func loadMembers(ctx context.Context, p *model.Pass) error {
 			}
 			return err
 		}
-		if str(m.Object, "spec", "installationRef", "uid") != string(p.UID) {
-			return fmt.Errorf("member %s belongs to another Installation", name)
+		if err := validateMemberReference(m, name, p.UID); err != nil {
+			return err
 		}
 		p.Members[name] = m
 	}
@@ -348,6 +349,9 @@ func ensureMembers(ctx context.Context, p *model.Pass) error {
 		name := model.SlotName(i)
 		node := b.Node
 		if m := p.Members[name]; m != nil {
+			if err := validateMemberReference(m, name, p.UID); err != nil {
+				return err
+			}
 			node = str(m.Object, "spec", "nodeName")
 			if node == "" {
 				return fmt.Errorf("member %s missing nodeName", name)

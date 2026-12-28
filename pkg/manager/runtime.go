@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -15,9 +16,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrlmanager "sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	"github.com/kubeovn/kube-ovn-operator/pkg/admission"
+	operatorv1alpha1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 	"github.com/kubeovn/kube-ovn-operator/pkg/controller"
 	"github.com/kubeovn/kube-ovn-operator/pkg/raft"
 	"github.com/kubeovn/kube-ovn-operator/pkg/release"
@@ -31,6 +31,12 @@ func newScheme() (*runtime.Scheme, error) {
 	if err := apiextensionsv1.AddToScheme(scheme); err != nil {
 		return nil, fmt.Errorf("add apiextensions types to scheme: %w", err)
 	}
+	if err := admissionregistrationv1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("add admissionregistration types to scheme: %w", err)
+	}
+	if err := operatorv1alpha1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("add operator types to scheme: %w", err)
+	}
 	return scheme, nil
 }
 
@@ -40,17 +46,13 @@ func managerOptions(opts Options, scheme *runtime.Scheme) ctrlmanager.Options {
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
 		},
-		HealthProbeBindAddress: opts.HealthProbeBindAddress,
-		LivenessEndpointName:   "/healthz",
-		ReadinessEndpointName:  "/readyz",
-		WebhookServer: webhook.NewServer(webhook.Options{
-			CertDir: opts.WebhookCertDir,
-			Port:    opts.WebhookPort,
-		}),
+		HealthProbeBindAddress:        opts.HealthProbeBindAddress,
+		LivenessEndpointName:          "/healthz",
+		ReadinessEndpointName:         "/readyz",
 		LeaderElection:                opts.LeaderElection,
 		LeaderElectionID:              LeaderElectionID,
-		LeaderElectionNamespace:       opts.Namespace,
 		LeaderElectionResourceLock:    "leases",
+		LeaderElectionNamespace:       opts.Namespace,
 		LeaderElectionReleaseOnCancel: true,
 		Cache: cache.Options{
 			ReaderFailOnMissingInformer: true,
@@ -60,9 +62,10 @@ func managerOptions(opts Options, scheme *runtime.Scheme) ctrlmanager.Options {
 	}
 }
 
-// Run starts the Operator manager. The direct client is used by the Network
-// Controller, admission, and database adapter; the manager cache exists only
-// for event delivery through metadata-only informers.
+// Run starts the Operator manager. The direct client is used for live reads
+// and writes by the Network Controller, readiness checks and database adapter;
+// the manager cache exists only for event delivery through metadata-only
+// informers.
 func Run(ctx context.Context, opts Options) error {
 	if err := opts.validate(); err != nil {
 		return err
@@ -88,22 +91,24 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("initialize OVN database adapter: %w", err)
 	}
 	reconciler := controller.New(direct, bundle, database)
+	ready := readinessCheck{
+		reader:  direct,
+		timeout: 2 * time.Second,
+	}
+	if err := ready.Verify(ctx); err != nil {
+		return fmt.Errorf("verify startup prerequisites: %w", err)
+	}
 
 	mgr, err := ctrlmanager.New(restConfig, managerOptions(opts, scheme))
 	if err != nil {
 		return fmt.Errorf("create controller manager: %w", err)
 	}
-	admission.Register(mgr.GetWebhookServer(), direct, serviceAccountUsername(opts.Namespace))
-	if err := registerNetworkController(mgr, reconciler); err != nil {
+	network := &networkController{reconciler: reconciler}
+	if err := network.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("register Network Controller: %w", err)
 	}
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return fmt.Errorf("register liveness check: %w", err)
-	}
-	ready := readinessCheck{
-		webhook: mgr.GetWebhookServer().StartedChecker(),
-		reader:  direct,
-		timeout: 2 * time.Second,
 	}
 	if err := mgr.AddReadyzCheck("admission-and-crds", ready.Check); err != nil {
 		return fmt.Errorf("register readiness check: %w", err)

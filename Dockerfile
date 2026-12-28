@@ -15,8 +15,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -mod=readonly -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
-    -o /out/kube-ovn-operator ./cmd/kube-ovn-operator
+    go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/kube-ovn-operator ./cmd
 
 FROM --platform=${TARGETPLATFORM:-linux/amd64} ${RUNTIME_IMAGE}
 WORKDIR /

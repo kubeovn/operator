@@ -22,7 +22,7 @@ func TestPausedPreviewRequiresCompatibleBundle(t *testing.T) {
 		return f.helmSource(), nil
 	}
 	f.pass.Paused = true
-	prepare := func(reason string, count int) string {
+	prepare := func(reason string) string {
 		t.Helper()
 		result, err := Prepare(t.Context(), f.pass)
 		if err != nil || result.Reason != reason {
@@ -31,48 +31,61 @@ func TestPausedPreviewRequiresCompatibleBundle(t *testing.T) {
 		if transferStarted(f.pass) || mapBool(f.pass.State.Adoption, adoptionNetworkWriteStarted) {
 			t.Fatal("paused preview started network handover")
 		}
-		plans := &corev1.ConfigMapList{}
-		if err := f.client.List(t.Context(), plans, client.MatchingLabels{"operator.kubeovn.io/adoption-plan": "true"}); err != nil {
+		configMaps := &corev1.ConfigMapList{}
+		if err := f.client.List(t.Context(), configMaps); err != nil {
 			t.Fatal(err)
 		}
-		if len(plans.Items) != count {
-			t.Fatalf("published %d previews, want %d", len(plans.Items), count)
+		if len(configMaps.Items) != 1 || configMaps.Items[0].Name != f.configMap.Name {
+			t.Fatalf("preview created unexpected ConfigMaps: %#v", configMaps.Items)
 		}
 		status := mapOf(f.pass.Status["adoption"])
-		name := mapString(nestedMap(status, "planRef"), "name")
+		hash := mapString(status, adoptionPlanHash)
 		if reason == "UnsupportedReleaseProfile" {
-			if name != "" {
-				t.Fatalf("unsupported source advertised preview %q", name)
+			if hash != "" {
+				t.Fatalf("unsupported source advertised preview %q", hash)
+			}
+			if _, exists := status[adoptionPlan]; exists {
+				t.Fatal("status.adoption duplicated the preview plan")
 			}
 			return ""
 		}
-		cm := &corev1.ConfigMap{}
-		if err := f.client.Get(t.Context(), client.ObjectKey{Namespace: testNamespace, Name: name}, cm); err != nil {
+		if hash == "" {
+			t.Fatal("supported preview did not advertise planHash")
+		}
+		plan := nestedMap(f.pass.State.Adoption, adoptionPlan)
+		if len(plan) == 0 {
+			t.Fatal("supported preview did not persist the structured plan")
+		}
+		recomputed, err := canonicalHash(plan)
+		if err != nil {
 			t.Fatal(err)
 		}
-		var plan previewPlan
-		if err := json.Unmarshal([]byte(cm.Data["plan.json"]), &plan); err != nil {
-			t.Fatal(err)
+		if recomputed != hash {
+			t.Fatalf("planHash = %q, want canonical digest %q", hash, recomputed)
 		}
-		if got, want := plan.TargetImages["natGw"], "registry.example/vpc-nat-gateway@"+f.pass.Bundle.Digests["natGw"]; got != want {
+		if _, exists := status[adoptionPlan]; exists {
+			t.Fatal("status.adoption duplicated the preview plan")
+		}
+		targetImages := nestedMap(plan, "targetImages")
+		if got, want := mapString(targetImages, "natGw"), "registry.example/vpc-nat-gateway@"+f.pass.Bundle.Digests["natGw"]; got != want {
 			t.Fatalf("preview NAT image = %q, want %q", got, want)
 		}
-		return name
+		return hash
 	}
 
 	f.pass.Bundle.MinimumAdoptVersion = testTargetVersion
-	prepare("UnsupportedReleaseProfile", 0)
+	prepare("UnsupportedReleaseProfile")
 	f.pass.Bundle.MinimumAdoptVersion = testSourceVersion
-	first := prepare("UpgradePaused", 1)
+	first := prepare("UpgradePaused")
 	f.pass.Bundle.Digests["natGw"] = "sha256:" + strings.Repeat("b", 64)
-	second := prepare("UpgradePaused", 2)
+	second := prepare("UpgradePaused")
 	if first == second {
 		t.Fatal("changing just the NAT image digest reused the stale plan")
 	}
 	f.pass.Bundle.MinimumAdoptVersion = testTargetVersion
-	prepare("UnsupportedReleaseProfile", 2)
+	prepare("UnsupportedReleaseProfile")
 	f.pass.Bundle.MinimumAdoptVersion = testSourceVersion
-	if restored := prepare("UpgradePaused", 2); restored != second {
+	if restored := prepare("UpgradePaused"); restored != second {
 		t.Fatalf("restored preview = %q, want %q", restored, second)
 	}
 }

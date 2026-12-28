@@ -370,10 +370,21 @@ func contractRequireCondition(t *testing.T, installation *unstructured.Unstructu
 
 func contractRequireNoJournal(t *testing.T, c client.Client) {
 	t.Helper()
-	record := &corev1.ConfigMap{}
-	key := client.ObjectKey{Namespace: contractNamespace, Name: model.RecordName}
-	if err := c.Get(t.Context(), key, record); !apierrors.IsNotFound(err) {
-		t.Fatalf("journal %s lookup error = %v, want NotFound", key, err)
+	configMaps := &corev1.ConfigMapList{}
+	if err := c.List(t.Context(), configMaps); err != nil {
+		t.Fatalf("list ConfigMaps: %v", err)
+	}
+	for _, configMap := range configMaps.Items {
+		if strings.HasPrefix(configMap.Name, "kube-ovn-operator-applied-config") ||
+			strings.HasPrefix(configMap.Name, "kube-ovn-operator-plan-") ||
+			configMap.Labels["operator.kubeovn.io/adoption-plan"] == "true" ||
+			configMap.Data["plan.json"] != "" {
+			t.Fatalf("operator state ConfigMap %s/%s exists", configMap.Namespace, configMap.Name)
+		}
+	}
+	installation := contractGetInstallation(t, c, client.ObjectKey{Name: model.Name})
+	if _, found, err := unstructured.NestedFieldNoCopy(installation.Object, "status", "reconciliation"); err != nil || found {
+		t.Fatalf("unexpected status.reconciliation: found=%v err=%v status=%#v", found, err, installation.Object["status"])
 	}
 }
 

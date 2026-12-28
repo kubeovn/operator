@@ -1,4 +1,5 @@
 # Backs: [NET-0301 Singleton Installation Admission and Central Placement], [NET-0302 Network Bootstrap and Critical Scheduling], [NET-0305 Configuration Validation and Immutable Fields], [NET-0306 Default Subnet Configuration Preservation], [NET-0307 Declarative Configuration and Write Serialization], [NET-0308 Management State Pause and Resume], [NET-0309 OVN TLS Compatibility and Certificate Ownership], [NET-0310 Managed Configuration and Version Updates], [NET-0311 Layered Status Reporting and Rollout Hung Detection], [NET-0318 Central Member Lifecycle], [NET-0320 Existing Helm Cluster Adoption], [NET-0321 Incremental Central Deployment Migration], [NET-0325 Protected Network Uninstall]
+---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -51,7 +52,7 @@ spec:
               properties:
                 name:
                   type: string
-                  description: The only admitted name is cluster.
+                  description: Singleton name checked by root CEL so an invalid name reports NonSingletonInstallation.
             spec:
               type: object
               description: Configuration and lifecycle controls for a fresh or adopted Kube-OVN installation.
@@ -86,7 +87,7 @@ spec:
                   properties:
                     mode:
                       type: string
-                      description: Disabled uses the committed installation or bootstraps an empty cluster. Adopt requests import and takeover of the specified source. The Installation validating webhook rejects config on Adopt CREATE, including an empty object. The Operator fills config on UPDATE.
+                      description: Disabled uses the committed installation or bootstraps an empty cluster. Adopt requests import and takeover of the specified source. The native ValidatingAdmissionPolicy rejects config on Adopt CREATE, including an empty object. The Operator fills config on UPDATE and reports domain validation failures as status conditions.
                       enum:
                         - Disabled
                         - Adopt
@@ -103,7 +104,7 @@ spec:
                   type: object
                   description: Typed component and network settings for Operator templates. Omit when creating an Adopt request. The Operator writes the imported configuration into that same request. An empty object requests version defaults on a fresh installation.
                   x-kubernetes-validations:
-                    - rule: "!has(oldSelf.namespace) || has(self.namespace)"
+                    - rule: "!has(oldSelf.__namespace__) || has(self.__namespace__)"
                       message: config.namespace is immutable once set
                       fieldPath: .namespace
                     - rule: "!has(oldSelf.ovsOvn) || !has(oldSelf.ovsOvn.hostPaths) || !has(oldSelf.ovsOvn.hostPaths.ovn) || (has(self.ovsOvn) && has(self.ovsOvn.hostPaths) && has(self.ovsOvn.hostPaths.ovn) && self.ovsOvn.hostPaths.ovn == oldSelf.ovsOvn.hostPaths.ovn)"
@@ -221,7 +222,7 @@ spec:
                               description: Comma-separated IP addresses or start..end ranges excluded from the default subnet.
                             nicType:
                               type: string
-                              description: Pod interface implementation.
+                              description: Lowercase Pod interface type passed to --pod-nic-type. The Operator defaults to veth-pair and also supports offload-port and dpdk-port.
                             subnetName:
                               type: string
                               description: Default Pod subnet name.
@@ -292,10 +293,10 @@ spec:
                           description: Default logical router name.
                         networkType:
                           type: string
-                          description: Default network mode.
+                          description: Default network mode. The Operator resolves an omitted value to geneve and checks the release profile during reconciliation.
                         tunnelType:
                           type: string
-                          description: Tunnel encapsulation protocol.
+                          description: Tunnel encapsulation protocol. The Operator resolves an omitted value to geneve and checks the release profile during reconciliation.
                         tls:
                           type: object
                           description: TLS settings for the OVN databases and Kube-OVN component HTTPS endpoints.
@@ -372,7 +373,7 @@ spec:
                           description: Expose component metrics.
                         nodeLocalDnsIp:
                           type: string
-                          description: Address used by node-local DNS.
+                          description: 'Comma-separated IPv4 or IPv6 addresses for node-local DNS, for example 169.254.20.10,fd00::53. Empty leaves the setting unset.'
                         skipConntrackDstCidrs:
                           type: string
                           description: Destination CIDRs excluded from connection tracking.
@@ -397,7 +398,7 @@ spec:
                             type: string
                         mode:
                           type: string
-                          description: Local clustered NB and SB databases for one or three voting members.
+                          description: Local clustered NB and SB databases for one or three voting members. spec.config.central.mode uses the Helm-compatible lower-case cluster while public status.central.mode reports Cluster.
                           enum:
                             - cluster
                         resources:
@@ -496,13 +497,13 @@ spec:
                               description: Kubernetes resource type.
                             loadBalancerIP:
                               type: string
-                              description: Requested Service load balancer IP.
+                              description: 'Requested IPv4 or IPv6 address for a LoadBalancer Service, for example 192.0.2.10.'
                             externalTrafficPolicy:
                               type: string
                               description: Service external traffic policy.
                         affinity:
                           type: object
-                          description: Kubernetes core/v1 Affinity. Validated by admission before rendering. Cannot change a member binding.
+                          description: Kubernetes core/v1 Affinity. Validated before rendering. Cannot change a member binding.
                           x-kubernetes-preserve-unknown-fields: true
                         priorityClassName:
                           type: string
@@ -552,8 +553,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         livenessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -576,8 +578,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         readinessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -600,7 +603,7 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successful checks required before the container is ready.
                               minimum: 1
                         extraArgs:
                           type: array
@@ -812,7 +815,7 @@ spec:
                                 description: Duration of a NoExecute toleration in seconds.
                         affinity:
                           type: object
-                          description: Kubernetes core/v1 Affinity. Validated by admission before rendering. Cannot change a member binding.
+                          description: Kubernetes core/v1 Affinity. Validated before rendering. Cannot change a member binding.
                           x-kubernetes-preserve-unknown-fields: true
                         priorityClassName:
                           type: string
@@ -862,8 +865,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         livenessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -886,8 +890,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         readinessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -910,7 +915,7 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successful checks required before the container is ready.
                               minimum: 1
                         extraArgs:
                           type: array
@@ -1006,19 +1011,23 @@ spec:
                               description: RollingUpdate disruption limits. Validate limits and surge safety against the component.
                               properties:
                                 maxUnavailable:
-                                  description: Maximum number or percentage of desired nodes that can be unavailable during the rollout. Use an integer count or a percentage string.
+                                  description: Maximum unavailable nodes during rollout as a nonnegative integer count or percentage string up to 100%.
                                   anyOf:
                                     - type: integer
                                     - type: string
                                   x-kubernetes-int-or-string: true
-                                  pattern: ^[0-9]+%$
+                                  minimum: 0
+                                  maximum: 2147483647
+                                  pattern: ^0*([0-9]{1,2}|100)%$
                                 maxSurge:
-                                  description: Maximum number or percentage of desired nodes that can run an additional Pod during the rollout. Use an integer count or a percentage string.
+                                  description: Maximum additional Pods during rollout as a nonnegative integer count or percentage string up to 100%.
                                   anyOf:
                                     - type: integer
                                     - type: string
                                   x-kubernetes-int-or-string: true
-                                  pattern: ^[0-9]+%$
+                                  minimum: 0
+                                  maximum: 2147483647
+                                  pattern: ^0*([0-9]{1,2}|100)%$
                           x-kubernetes-validations:
                             - rule: "!has(self.rollingUpdate) || !has(self.type) || self.type == 'RollingUpdate'"
                               message: OnDelete cannot set rollingUpdate limits.
@@ -1055,7 +1064,7 @@ spec:
                               description: Enable hybrid DPDK.
                             hugepageSizeType:
                               type: string
-                              description: Kubernetes huge page resource name.
+                              description: 'Kubernetes huge page resource name, for example hugepages-2Mi.'
                             hugepages:
                               type: string
                               description: Amount of huge page memory.
@@ -1102,7 +1111,7 @@ spec:
                                 description: Duration of a NoExecute toleration in seconds.
                         affinity:
                           type: object
-                          description: Kubernetes core/v1 Affinity. Validated by admission before rendering. Cannot change a member binding.
+                          description: Kubernetes core/v1 Affinity. Validated before rendering. Cannot change a member binding.
                           x-kubernetes-preserve-unknown-fields: true
                         priorityClassName:
                           type: string
@@ -1152,8 +1161,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         livenessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -1176,8 +1186,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         readinessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -1200,7 +1211,7 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successful checks required before the container is ready.
                               minimum: 1
                         extraArgs:
                           type: array
@@ -1352,7 +1363,7 @@ spec:
                                 description: Duration of a NoExecute toleration in seconds.
                         affinity:
                           type: object
-                          description: Kubernetes core/v1 Affinity. Validated by admission before rendering. Cannot change a member binding.
+                          description: Kubernetes core/v1 Affinity. Validated before rendering. Cannot change a member binding.
                           x-kubernetes-preserve-unknown-fields: true
                         priorityClassName:
                           type: string
@@ -1402,8 +1413,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         livenessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -1426,8 +1438,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         readinessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -1450,7 +1463,7 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successful checks required before the container is ready.
                               minimum: 1
                         extraArgs:
                           type: array
@@ -1494,19 +1507,23 @@ spec:
                               description: RollingUpdate disruption limits. Validate limits and surge safety against the component.
                               properties:
                                 maxUnavailable:
-                                  description: Maximum number or percentage of desired nodes that can be unavailable during the rollout. Use an integer count or a percentage string.
+                                  description: Maximum unavailable nodes during rollout as a nonnegative integer count or percentage string up to 100%.
                                   anyOf:
                                     - type: integer
                                     - type: string
                                   x-kubernetes-int-or-string: true
-                                  pattern: ^[0-9]+%$
+                                  minimum: 0
+                                  maximum: 2147483647
+                                  pattern: ^0*([0-9]{1,2}|100)%$
                                 maxSurge:
-                                  description: Maximum number or percentage of desired nodes that can run an additional Pod during the rollout. Use an integer count or a percentage string.
+                                  description: Maximum additional Pods during rollout as a nonnegative integer count or percentage string up to 100%.
                                   anyOf:
                                     - type: integer
                                     - type: string
                                   x-kubernetes-int-or-string: true
-                                  pattern: ^[0-9]+%$
+                                  minimum: 0
+                                  maximum: 2147483647
+                                  pattern: ^0*([0-9]{1,2}|100)%$
                           x-kubernetes-validations:
                             - rule: "!has(self.rollingUpdate) || !has(self.type) || self.type == 'RollingUpdate'"
                               message: OnDelete cannot set rollingUpdate limits.
@@ -1551,7 +1568,7 @@ spec:
                           description: Select secondary CNI mode. Phase one supports only the primary CNI. Omit this field or set it to false. The release profile rejects true before applying network resources.
                     features:
                       type: object
-                      description: Typed network features. Admission rejects switches unsupported by the selected version or topology.
+                      description: Typed network features. Unsupported profile or topology options become status conditions. Admission performs no live version check.
                       properties:
                         enableExternalVpcs:
                           type: boolean
@@ -1612,7 +1629,7 @@ spec:
                           description: Enable Kubernetes network policies.
                         enforcement:
                           type: string
-                          description: Network policy enforcement mode.
+                          description: Lowercase mode passed to --np-enforcement. The Operator defaults to standard and also supports lax.
                     natGw:
                       type: object
                       description: VPC NAT gateway activation.
@@ -1743,7 +1760,7 @@ spec:
                                 description: Duration of a NoExecute toleration in seconds.
                         affinity:
                           type: object
-                          description: Kubernetes core/v1 Affinity. Validated by admission before rendering. Cannot change a member binding.
+                          description: Kubernetes core/v1 Affinity. Validated before rendering. Cannot change a member binding.
                           x-kubernetes-preserve-unknown-fields: true
                         priorityClassName:
                           type: string
@@ -1793,8 +1810,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         livenessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -1817,8 +1835,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         readinessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -1841,7 +1860,7 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successful checks required before the container is ready.
                               minimum: 1
                         extraArgs:
                           type: array
@@ -1885,19 +1904,23 @@ spec:
                               description: RollingUpdate disruption limits. Validate limits and surge safety against the component.
                               properties:
                                 maxUnavailable:
-                                  description: Maximum number or percentage of desired nodes that can be unavailable during the rollout. Use an integer count or a percentage string.
+                                  description: Maximum unavailable nodes during rollout as a nonnegative integer count or percentage string up to 100%.
                                   anyOf:
                                     - type: integer
                                     - type: string
                                   x-kubernetes-int-or-string: true
-                                  pattern: ^[0-9]+%$
+                                  minimum: 0
+                                  maximum: 2147483647
+                                  pattern: ^0*([0-9]{1,2}|100)%$
                                 maxSurge:
-                                  description: Maximum number or percentage of desired nodes that can run an additional Pod during the rollout. Use an integer count or a percentage string.
+                                  description: Maximum additional Pods during rollout as a nonnegative integer count or percentage string up to 100%.
                                   anyOf:
                                     - type: integer
                                     - type: string
                                   x-kubernetes-int-or-string: true
-                                  pattern: ^[0-9]+%$
+                                  minimum: 0
+                                  maximum: 2147483647
+                                  pattern: ^0*([0-9]{1,2}|100)%$
                           x-kubernetes-validations:
                             - rule: "!has(self.rollingUpdate) || !has(self.type) || self.type == 'RollingUpdate'"
                               message: OnDelete cannot set rollingUpdate limits.
@@ -2036,7 +2059,7 @@ spec:
                                 description: Duration of a NoExecute toleration in seconds.
                         affinity:
                           type: object
-                          description: Kubernetes core/v1 Affinity. Validated by admission before rendering. Cannot change a member binding.
+                          description: Kubernetes core/v1 Affinity. Validated before rendering. Cannot change a member binding.
                           x-kubernetes-preserve-unknown-fields: true
                         priorityClassName:
                           type: string
@@ -2086,8 +2109,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         livenessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -2110,8 +2134,9 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successes required. Must be 1 for this probe.
                               minimum: 1
+                              maximum: 1
                         readinessProbe:
                           type: object
                           description: Workload-specific health check timing. The template supplies the check handler.
@@ -2134,7 +2159,7 @@ spec:
                               minimum: 1
                             successThreshold:
                               type: integer
-                              description: Consecutive successes required. Only readiness permits values above one.
+                              description: Number of consecutive successful checks required before the container is ready.
                               minimum: 1
                         extraArgs:
                           type: array
@@ -2219,7 +2244,7 @@ spec:
                       default: false
             status:
               type: object
-              description: Observed lifecycle state, component readiness and database membership. A failed rollout check updates status and preserves the requested target.
+              description: Observed lifecycle state, component readiness and database membership. A failed rollout check updates status and preserves the requested target. Authoritative reconciliation state is stored in status.reconciliation; cross-resource writes such as Member replacement checkpoints and the Installation status commit are not atomic.
               x-kubernetes-validations:
                 - rule: "!has(self.adoption) || !has(self.adoption.phase) || self.adoption.phase != 'Adopted' || (has(self.adoption.lastCheckpoint) && self.adoption.lastCheckpoint == 'Committed' && has(self.adoption.detectedVersion) && has(self.adoption.targetVersion) && has(self.adoption.sourceImageDigest) && has(self.adoption.targetImageDigest) && has(self.adoption.sharedReplicasTarget) && self.adoption.sharedReplicasTarget == 0 && has(self.adoption.configImport) && has(self.adoption.configImport.helmRevision) && has(self.appliedRevision) && has(self.templateRevision) && has(self.imageDigest) && has(self.central) && has(self.central.replicas) && has(self.adoption.completedMembers) && size(self.adoption.completedMembers) == self.central.replicas && (self.central.replicas == 3 || 'central-0' in self.adoption.completedMembers) && has(self.central.layout) && self.central.layout == 'PerMember' && has(self.central.topologyRevision) && has(self.currentVersion) && has(self.appliedConfigHash))"
                   message: Adopted requires successful import, committed conversion of every original member, a retired shared workload and a verified native configuration.
@@ -2228,7 +2253,710 @@ spec:
                 observedGeneration:
                   type: integer
                   format: int64
+                  minimum: 1
                   description: Latest Installation generation evaluated by the Operator. Only verified applied fields report convergence.
+                reconciliation:
+                  type: object
+                  description: Authoritative structured reconciliation state bound to the Installation UID. The Operator commits it through the status subresource with UID and resourceVersion preconditions; Member replacement checkpoint writes and this status commit are not atomic across resources.
+                  required:
+                    - installationUID
+                    - namespace
+                  properties:
+                    installationUID:
+                      type: string
+                      description: Kubernetes metadata.uid of the Installation that owns this reconciliation state.
+                    namespace:
+                      type: string
+                      description: Operand namespace holding managed resources for this reconciliation state.
+                    applied:
+                      type: object
+                      description: Last verified applied configuration and topology snapshot.
+                      properties:
+                        revision:
+                          type: integer
+                          format: int64
+                          description: Monotonic revision of the verified applied configuration.
+                        topologyRevision:
+                          type: integer
+                          format: int64
+                          description: Revision of the committed Central topology and bindings.
+                        config:
+                          type: object
+                          description: Last verified resolved configuration. Dynamic lower-camel values are preserved.
+                          x-kubernetes-preserve-unknown-fields: true
+                        configHash:
+                          type: string
+                          description: SHA-256 hex digest of the verified applied configuration.
+                        bundle:
+                          type: object
+                          description: Component release bundle captured in the applied snapshot.
+                          properties: &releaseBundleProperties
+                            operatorVersion:
+                              type: string
+                              description: Operator release version that produced the bundle.
+                            version:
+                              type: string
+                              description: Kube-OVN component version of the bundle.
+                            templateRevision:
+                              type: string
+                              description: Revision of the bundled resource templates.
+                            profileID:
+                              type: string
+                              description: Release profile identifier of the bundle.
+                            digests:
+                              type: object
+                              description: Component image digests keyed by kubeovn, natGw and dpdk.
+                              additionalProperties:
+                                type: string
+                            architectures:
+                              type: array
+                              description: Node architectures supported by the bundle.
+                              items:
+                                type: string
+                            upgradeFrom:
+                              type: array
+                              description: Exact Operator-managed releases admitted for an upgrade to this bundle.
+                              items:
+                                type: string
+                            minimumAdoptVersion:
+                              type: string
+                              description: Oldest stable Helm source version admitted for adoption.
+                        bindings:
+                          type: array
+                          description: Applied Central voter bindings in slot order.
+                          items: &memberBindingItem
+                            type: object
+                            properties:
+                              node:
+                                type: string
+                                description: Kubernetes Node name bound to the Central voter slot.
+                              nodeUID:
+                                type: string
+                                description: Kubernetes metadata.uid of the bound Node.
+                              address:
+                                type: string
+                                description: Committed host IPv4 or IPv6 address of the Raft voter.
+                              storageID:
+                                type: string
+                                description: Stable host storage identity verified for the member.
+                              storagePath:
+                                type: string
+                                description: Absolute host path of the member database files.
+                              nbCID:
+                                type: string
+                                description: Raft cluster identifier of the Northbound database.
+                              nbSID:
+                                type: string
+                                description: Raft server identifier of the Northbound voter.
+                              sbCID:
+                                type: string
+                                description: Raft cluster identifier of the Southbound database.
+                              sbSID:
+                                type: string
+                                description: Raft server identifier of the Southbound voter.
+                              startupIPs:
+                                type: array
+                                description: Startup peer addresses used when seeding or joining the slot.
+                                items:
+                                  type: string
+                              mode:
+                                type: string
+                                description: Slot startup mode such as seed, join or restart.
+                        completedAt:
+                          type: string
+                          format: date-time
+                          description: RFC 3339 time when the snapshot completed.
+                        generation:
+                          type: integer
+                          format: int64
+                          description: Installation metadata.generation captured when the snapshot completed.
+                    bindings:
+                      type: array
+                      description: Active Central voter bindings in slot order.
+                      items: *memberBindingItem
+                    inventory:
+                      type: object
+                      description: Verified owned resource inventory keyed by Kind/namespace/name.
+                      additionalProperties:
+                        type: object
+                        properties: &inventoryEntryProperties
+                          apiVersion:
+                            type: string
+                            description: API version of the tracked resource.
+                          kind:
+                            type: string
+                            description: Kind of the tracked resource.
+                          namespace:
+                            type: string
+                            description: Namespace of the tracked resource when namespaced.
+                          name:
+                            type: string
+                            description: Name of the tracked resource.
+                          uid:
+                            type: string
+                            description: Kubernetes metadata.uid verified for the tracked resource.
+                          managed:
+                            type: string
+                            description: Base64-encoded gzip JSON of the last rendered managed fields. Secret material is never stored.
+                          retain:
+                            type: boolean
+                            description: Whether the tracked resource is retained rather than owned for deletion.
+                    pending:
+                      type: object
+                      description: Present only while an unresolved issued intent must be verified or settled. CEL policies and reconciliation check oldObject.status.reconciliation.pending.
+                      properties:
+                        entry:
+                          type: object
+                          description: Verified identity and managed fields of the intended resource.
+                          properties: *inventoryEntryProperties
+                        key:
+                          type: string
+                          description: Kind/namespace/name key of the intended resource.
+                        action:
+                          type: string
+                          enum:
+                            - create
+                            - update
+                            - delete
+                          description: Lowercase Kubernetes resource verb persisted for recovery of one unresolved write.
+                        hash:
+                          type: string
+                          description: Digest of the issued managed fields.
+                        uid:
+                          type: string
+                          description: Observed Kubernetes metadata.uid of the intended resource.
+                        requestUID:
+                          type: string
+                          description: Installation UID that issued the intent.
+                        resourceVersion:
+                          type: string
+                          description: Observed resourceVersion before issuing the action.
+                        generation:
+                          type: integer
+                          format: int64
+                          description: Installation generation that issued the intent.
+                    adoptionPending:
+                      type: boolean
+                      description: Derived read-only flag from the adoption workflow checkpoint in the same status commit, emitted only when true. It reports an unsettled adoption round or pending metadata or Pod patch, not a generic writer intent. Admission DELETE guards read either status.reconciliation.pending or status.reconciliation.adoptionPending.
+                    cleanup:
+                      type: object
+                      description: Verified cleanup evidence and progress retained during authorized uninstall.
+                      properties:
+                        entries:
+                          type: array
+                          description: Verified disposable resource identities captured before the first uninstall mutation.
+                          items:
+                            type: object
+                            properties: *inventoryEntryProperties
+                        workloadOwners:
+                          type: array
+                          description: ReplicaSet and Job owners retained before their parents are deleted.
+                          items:
+                            type: object
+                            properties:
+                              namespace:
+                                type: string
+                                description: Namespace of the retained owner workload.
+                              parentUID:
+                                type: string
+                                description: Kubernetes metadata.uid of the retained owner parent.
+                              uid:
+                                type: string
+                                description: Kubernetes metadata.uid of the retained owner.
+                        nextStage:
+                          type: integer
+                          description: First uninstall dependency stage not yet verified.
+                    activeSlot:
+                      type: string
+                      pattern: '^(central-[0-2])?$'
+                      description: OVNCentralMember name of the active transition. Omitted when idle. An empty value also means idle.
+                    moveRef:
+                      type: object
+                      description: Reference to the active replacement move checkpoint persisted on the owning OVNCentralMember.
+                      required:
+                        - name
+                        - uid
+                        - digest
+                      properties:
+                        name:
+                          type: string
+                          pattern: ^central-[0-2]$
+                          description: Name of the OVNCentralMember holding the active replacement checkpoint.
+                        uid:
+                          type: string
+                          description: Kubernetes metadata.uid of the OVNCentralMember holding the active replacement checkpoint.
+                        digest:
+                          type: string
+                          pattern: ^[0-9a-f]{64}$
+                          description: SHA-256 digest of the JSON-encoded move with no prefix, as 64 lowercase hex characters, for example 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef. A move reference can match replacementCheckpoint.current or retained previous after a failed compare-and-swap.
+                    inputs:
+                      type: object
+                      description: Normalized inputs retained across adoption and reconciliation. Dynamic lower-camel values are preserved.
+                      x-kubernetes-preserve-unknown-fields: true
+                    release:
+                      type: object
+                      description: Component release target being transitioned, absent when no release transition is active.
+                      properties: *releaseBundleProperties
+                    lastAdoption:
+                      type: object
+                      description: Authoritative historical adoption state retained after commit. The active adoption map is cleared on commit and this map carries history including the redacted structured plan moved from adoption.plan. status.adoption reports the user-facing progress view from this map after commit. Dynamic sibling keys are preserved.
+                      x-kubernetes-preserve-unknown-fields: true
+                      properties:
+                        configImport: &reconciliationAdoptionConfigImport
+                          type: object
+                          description: Import evidence with optional phase, helmRevision, sourceHash and configHash. Phase can exist alone. It contains no installationUID and binds to status.reconciliation.installationUID through sourceHash.
+                          properties:
+                            phase:
+                              type: string
+                              enum: &adoptionConfigImportPhases
+                                - Pending
+                                - Succeeded
+                                - Failed
+                              description: Import phase of the Helm configuration import.
+                            helmRevision:
+                              type: integer
+                              format: int64
+                              description: Deployed Helm release revision used to resolve the source values.
+                            sourceHash:
+                              type: string
+                              description: SHA-256 of the source evidence bound to the Installation UID, encoded as 64 lowercase hex digits with no prefix.
+                            configHash:
+                              type: string
+                              description: SHA-256 of the first imported spec.config verified by API read-back, encoded as 64 lowercase hex digits with no prefix.
+                        lastCheckpoint: &reconciliationAdoptionLastCheckpoint
+                          type: string
+                          enum: &adoptionCheckpoints
+                            - VersionPinning
+                            - ApplyPending
+                            - ComponentsReady
+                            - ScalePending
+                            - DeparturePending
+                            - StartPending
+                            - VerifyingMember
+                            - VerifyingLayout
+                            - RetiringSharedDeployment
+                            - FinalVerification
+                            - Committed
+                          description: Last durable adoption workflow checkpoint.
+                        sharedReplicasTarget: &reconciliationAdoptionSharedReplicasTarget
+                          type: integer
+                          minimum: 0
+                          maximum: 2
+                          description: Absolute shared replica target during migration. Zero records the final scale before removal.
+                        plan: &adoptionPlan
+                          type: object
+                          description: Sanitized structured adoption preview plan. Variable sibling keys of lastAdoption remain preserved.
+                          properties:
+                            schemaVersion:
+                              type: integer
+                              description: Adoption preview plan schema version.
+                            installationUID:
+                              type: string
+                              description: Installation metadata.uid that owns the preview.
+                            releaseName:
+                              type: string
+                              description: Helm release name of the imported source.
+                            releaseNamespace:
+                              type: string
+                              description: Namespace holding the imported Helm release record.
+                            helmRevision:
+                              type: integer
+                              format: int64
+                              description: Deployed Helm release revision evaluated for the preview.
+                            sourceHash:
+                              type: string
+                              description: SHA-256 digest of the evaluated source evidence.
+                            configHash:
+                              type: string
+                              description: SHA-256 digest of the first imported configuration verified by API read-back.
+                            sourceVersion:
+                              type: string
+                              description: Component version observed on the Helm source.
+                            targetVersion:
+                              type: string
+                              description: Component version of the evaluated target bundle.
+                            versionChanged:
+                              type: boolean
+                              description: Whether the evaluated target version differs from the source version.
+                            sourceImageDigest:
+                              type: string
+                              description: Image digest observed for the source component image.
+                            targetImageDigest:
+                              type: string
+                              description: Image digest supplied by the evaluated target bundle.
+                            sourceImages:
+                              type: object
+                              description: Source image references keyed by component name.
+                              additionalProperties:
+                                type: string
+                            targetImages:
+                              type: object
+                              description: Target image references keyed by component name.
+                              additionalProperties:
+                                type: string
+                            imageChanges:
+                              type: array
+                              description: Component image reference or digest differences.
+                              items:
+                                type: object
+                                properties:
+                                  component:
+                                    type: string
+                                    description: Component name such as kubeovn, natGw or dpdk.
+                                  source:
+                                    type: string
+                                    description: Source image reference when present.
+                                  target:
+                                    type: string
+                                    description: Target image reference when present.
+                            bindings:
+                              type: array
+                              description: Ordered Central voter bindings evaluated for the preview.
+                              items:
+                                type: object
+                                properties:
+                                  member:
+                                    type: string
+                                    description: OVNCentralMember slot name.
+                                  node:
+                                    type: string
+                                    description: Kubernetes Node name bound to the slot.
+                                  address:
+                                    type: string
+                                    description: Committed host address of the Raft voter.
+                                  storagePath:
+                                    type: string
+                                    description: Host path of the member database files.
+                                  northboundCID:
+                                    type: string
+                                    description: Raft cluster identifier of the Northbound database.
+                                  northboundSID:
+                                    type: string
+                                    description: Raft server identifier of the Northbound voter.
+                                  southboundCID:
+                                    type: string
+                                    description: Raft cluster identifier of the Southbound database.
+                                  southboundSID:
+                                    type: string
+                                    description: Raft server identifier of the Southbound voter.
+                            resources:
+                              type: array
+                              description: Resources inspected or updated by the conversion plan.
+                              items: &adoptionPlanResource
+                                type: object
+                                properties:
+                                  action:
+                                    type: string
+                                    description: Planned action such as create, update, delete or adopt.
+                                  apiVersion:
+                                    type: string
+                                    description: API version of the evaluated resource.
+                                  kind:
+                                    type: string
+                                    description: Kind of the evaluated resource.
+                                  namespace:
+                                    type: string
+                                    description: Namespace of the evaluated resource when namespaced.
+                                  name:
+                                    type: string
+                                    description: Name of the evaluated resource.
+                                  uid:
+                                    type: string
+                                    description: Observed Kubernetes metadata.uid of the resource.
+                                  sourceRelease:
+                                    type: object
+                                    description: Helm release metadata retained on a source resource.
+                                    properties:
+                                      name:
+                                        type: string
+                                        description: Source Helm release name.
+                                      namespace:
+                                        type: string
+                                        description: Source Helm release namespace.
+                                  controllerOwner:
+                                    type: object
+                                    description: Controller owner reference of the evaluated resource.
+                                    properties:
+                                      apiVersion:
+                                        type: string
+                                        description: API version of the controller owner.
+                                      kind:
+                                        type: string
+                                        description: Kind of the controller owner.
+                                      name:
+                                        type: string
+                                        description: Name of the controller owner.
+                                  managedWorkload:
+                                    type: boolean
+                                    description: Whether the resource is a managed workload.
+                                  selector:
+                                    type: object
+                                    description: Label selector evaluated for the workload.
+                                    additionalProperties:
+                                      type: string
+                                  podLabels:
+                                    type: object
+                                    description: Pod labels evaluated for the workload template.
+                                    additionalProperties:
+                                      type: string
+                                  changes:
+                                    type: array
+                                    description: Field changes compared between source and target.
+                                    items:
+                                      type: object
+                                      properties:
+                                        path:
+                                          type: string
+                                          description: Field path compared by the plan.
+                                        source:
+                                          description: Optional source value for the compared field. Variable JSON content is preserved.
+                                          x-kubernetes-preserve-unknown-fields: true
+                                        target:
+                                          description: Optional target value for the compared field. Variable JSON content is preserved.
+                                          x-kubernetes-preserve-unknown-fields: true
+                                  desired:
+                                    type: object
+                                    description: Rendered desired resource content. Dynamic lower-camel values are preserved.
+                                    x-kubernetes-preserve-unknown-fields: true
+                            memberServices:
+                              type: array
+                              description: Dedicated Central member Services evaluated for the preview.
+                              items:
+                                type: object
+                                properties:
+                                  member:
+                                    type: string
+                                    description: OVNCentralMember slot name.
+                                  namespace:
+                                    type: string
+                                    description: Namespace of the member Service.
+                                  name:
+                                    type: string
+                                    description: Name of the member Service.
+                                  clusterIP:
+                                    type: string
+                                    description: ClusterIP evaluated for the member Service.
+                                  uid:
+                                    type: string
+                                    description: Observed Kubernetes metadata.uid of the Service.
+                                  type:
+                                    type: string
+                                    description: Service type evaluated for the member Service.
+                                  selector:
+                                    type: object
+                                    description: Service selector evaluated for the member Service.
+                                    additionalProperties:
+                                      type: string
+                                  ports:
+                                    type: string
+                                    description: Service port summary evaluated for the member Service.
+                            create:
+                              type: array
+                              description: Resources that the conversion plan creates.
+                              items: *adoptionPlanResource
+                            config:
+                              type: object
+                              description: Evaluated target configuration snapshot. Dynamic lower-camel values are preserved.
+                              x-kubernetes-preserve-unknown-fields: true
+                            driftSummary:
+                              type: string
+                              description: Summary of differences between source, target and history.
+                            restartPolicy:
+                              type: object
+                              description: Replica and restart sequence applied during conversion.
+                              properties:
+                                sharedReplicas:
+                                  type: integer
+                                  format: int64
+                                  description: Planned shared Central replica count during conversion.
+                                dedicatedReplicas:
+                                  type: integer
+                                  format: int64
+                                  description: Planned dedicated Central replica count during conversion.
+                                restartMode:
+                                  type: string
+                                  description: Restart mode selected for the conversion plan.
+                                sequence:
+                                  type: string
+                                  description: Ordered conversion step sequence selected for the plan.
+                                retainSharedRelease:
+                                  type: boolean
+                                  description: Whether the shared Helm workload is retained during conversion.
+                    bootstrap:
+                      type: object
+                      description: Fresh-installation Central bootstrap state.
+                      properties:
+                        phase:
+                          type: string
+                          enum: &bootstrapPhases
+                            - Applying
+                            - Blocked
+                            - RecoveryRequired
+                            - Completed
+                          description: Latest Central bootstrap phase.
+                        startedCentral0:
+                          type: boolean
+                          description: Whether startup intent for Central slot central-0 was persisted before its first Pod start.
+                        startedCentral1:
+                          type: boolean
+                          description: Whether startup intent for Central slot central-1 was persisted before its first Pod start.
+                        startedCentral2:
+                          type: boolean
+                          description: Whether startup intent for Central slot central-2 was persisted before its first Pod start.
+                    adoption:
+                      type: object
+                      description: Authoritative active adoption recovery checkpoint, including the redacted structured plan at plan while preview is available. status.adoption reports the user-facing progress view from this map while active and from lastAdoption after commit. The active map is cleared on commit. Dynamic sibling keys are preserved.
+                      x-kubernetes-preserve-unknown-fields: true
+                      properties:
+                        configImport: *reconciliationAdoptionConfigImport
+                        lastCheckpoint: *reconciliationAdoptionLastCheckpoint
+                        sharedReplicasTarget: *reconciliationAdoptionSharedReplicasTarget
+                        currentMember:
+                          type: string
+                          pattern: ^central-[0-2]$
+                          description: OVNCentralMember name of the vacant slot during active adoption.
+                        scaleWriteStarted:
+                          type: boolean
+                          description: Internal marker indicating the shared replica scale write has started. It is not published in status.adoption.
+                        pendingMetadataObject:
+                          type: string
+                          description: Internal key of a pending metadata object write.
+                        pendingPodPatch:
+                          type: string
+                          description: Internal Central slot of a pending Pod patch.
+                        plan: *adoptionPlan
+                    upgrade:
+                      type: object
+                      description: Scoped managed update reconciliation state.
+                      properties:
+                        releaseConfig:
+                          type: object
+                          description: Configuration snapshot captured when the release transition started. Dynamic lower-camel values are preserved.
+                          x-kubernetes-preserve-unknown-fields: true
+                        versionPin:
+                          type: object
+                          description: Recorded OVS version pin values keyed by Node name.
+                          additionalProperties:
+                            type: string
+                        completed:
+                          type: object
+                          description: Last completed upgrade status snapshot.
+                          properties:
+                            attemptId:
+                              type: string
+                              description: Stable identity of the completed upgrade attempt.
+                            releaseProfileId:
+                              type: string
+                              description: Release profile identifier of the completed upgrade.
+                            fromVersion:
+                              type: string
+                              description: Component version before the completed upgrade.
+                            toVersion:
+                              type: string
+                              description: Component version after the completed upgrade.
+                            sourceImageDigest:
+                              type: string
+                              description: Component image digest before the completed upgrade.
+                            targetImageDigest:
+                              type: string
+                              description: Component image digest after the completed upgrade.
+                            phase:
+                              type: string
+                              description: Final phase recorded for the upgrade.
+                            checkpoint:
+                              type: object
+                              description: Final upgrade checkpoint recorded at completion.
+                              properties:
+                                stage:
+                                  type: string
+                                  description: Upgrade stage at the checkpoint.
+                                step:
+                                  type: string
+                                  description: Upgrade step at the checkpoint.
+                                state:
+                                  type: string
+                                  description: Checkpoint state, such as Pending or Applied.
+                                target:
+                                  type: string
+                                  description: Target component or slot observed at the checkpoint.
+                                observation:
+                                  type: string
+                                  description: Observed checkpoint evidence.
+                            observedGeneration:
+                              type: integer
+                              format: int64
+                              minimum: 1
+                              description: Installation metadata.generation observed for the upgrade.
+                            startedTime:
+                              type: string
+                              format: date-time
+                              description: RFC 3339 time when the upgrade started.
+                            completedTime:
+                              type: string
+                              format: date-time
+                              description: RFC 3339 time when the upgrade completed.
+                            reason:
+                              type: string
+                              description: Machine-readable completion reason.
+                            message:
+                              type: string
+                              description: Human-readable completion summary.
+                    progress:
+                      type: object
+                      description: Rollout and Central migration progress clocks keyed by record name such as central-migration or rollout:<Kind>:<name>.
+                      additionalProperties:
+                        type: object
+                        description: Progress clock state for one rollout or migration record.
+                        properties:
+                          signature:
+                            type: string
+                            description: Observed progress signature for the record.
+                          elapsedNanos:
+                            type: integer
+                            format: int64
+                            description: Accumulated active duration in nanoseconds.
+                          active:
+                            type: boolean
+                            description: Whether the progress interval is currently active.
+                          lastActiveTime:
+                            type: string
+                            description: RFC 3339 start of the current or last active interval.
+                          lastProgressTime:
+                            type: string
+                            description: RFC 3339 time of the last observed progress.
+                    overrides:
+                      type: object
+                      description: Node tunnel interface override reconciliation records keyed by Node name.
+                      additionalProperties:
+                        type: object
+                        description: Applied and pending tunnel interface override state for one Node.
+                        properties:
+                          uid:
+                            type: string
+                            description: Kubernetes metadata.uid of the Node owning the verified override.
+                          value:
+                            type: string
+                            description: Verified tunnel interface annotation value.
+                          pendingUID:
+                            type: string
+                            description: Kubernetes metadata.uid of the Node for an issued override write awaiting verification.
+                          pendingValue:
+                            type: string
+                            description: Tunnel interface value of an issued override write awaiting verification.
+                    source:
+                      type: object
+                      description: Verified Helm source resource UIDs keyed by Kind/namespace/name.
+                      additionalProperties:
+                        type: string
+                    sharedTemplate:
+                      type: string
+                      description: Base64-encoded JSON template retained for adoption source Pod verification.
+                    adopted:
+                      type: boolean
+                      description: Whether the installation has completed Helm adoption.
+                    tlsInitialized:
+                      type: boolean
+                      description: Whether initial OVN TLS material has been created or verified.
                 operatorVersion:
                   type: string
                   minLength: 1
@@ -2263,7 +2991,7 @@ spec:
                   properties:
                     attemptId:
                       type: string
-                      description: Stable installation attempt identity used to fence writes and recover the journal.
+                      description: Stable installation attempt identity used to fence writes and recover durable reconciliation state from status.reconciliation.
                     releaseProfileId:
                       type: string
                       description: Profile for the currently evaluated installation target.
@@ -2274,11 +3002,7 @@ spec:
                     phase:
                       type: string
                       description: Current installation state.
-                      enum:
-                        - Applying
-                        - Blocked
-                        - RecoveryRequired
-                        - Completed
+                      enum: *bootstrapPhases
                     operandWriteStarted:
                       type: boolean
                       description: Records intent before the first operand resource write. An unknown write outcome is treated as started.
@@ -2297,7 +3021,7 @@ spec:
                   pattern: ^[a-f0-9]{64}$
                 adoption:
                   type: object
-                  description: Progress and historical outcome of the requested Helm-to-Operator transition. Later upgrades leave this record intact.
+                  description: Reported user-facing progress and historical outcome of the requested Helm-to-Operator transition. The authoritative active recovery checkpoint is status.reconciliation.adoption and the historical state is status.reconciliation.lastAdoption. Later upgrades leave this record intact. planHash identifies the redacted structured preview plan at status.reconciliation.adoption.plan. After commit the plan moves to status.reconciliation.lastAdoption.plan. An unsupported target or invalid pre-transfer edit withholds planHash.
                   x-kubernetes-validations:
                     - rule: "!has(self.phase) || !(self.phase in ['Previewed', 'PreparingTarget', 'ApplyingComponents', 'MigratingCentral', 'Verifying', 'Paused', 'Adopted']) || (has(self.configImport) && self.configImport.phase == 'Succeeded')"
                       message: Preview and execution require a successful Helm configuration import
@@ -2315,10 +3039,7 @@ spec:
                       properties:
                         phase:
                           type: string
-                          enum:
-                            - Pending
-                            - Succeeded
-                            - Failed
+                          enum: *adoptionConfigImportPhases
                           description: Pending covers reading and persisting the configuration. Succeeded requires matching API read-back and current source evidence. Failed blocks preview.
                         helmRevision:
                           type: integer
@@ -2349,26 +3070,9 @@ spec:
                         - Adopted
                         - RecoveryRequired
                         - Failed
-                    planRef:
-                      type: object
-                      description: Protected read-only ConfigMap containing the redacted preview of the evaluated source and target. It is published for inspection during reconciliation.
-                      required:
-                        - namespace
-                        - name
-                        - uid
-                      properties:
-                        namespace:
-                          type: string
-                          minLength: 1
-                          description: Namespace of the preview ConfigMap.
-                        name:
-                          type: string
-                          minLength: 1
-                          description: Name of the preview ConfigMap.
-                        uid:
-                          type: string
-                          minLength: 1
-                          description: Kubernetes UID of this immutable preview.
+                    planHash:
+                      type: string
+                      description: Digest identifying the single redacted structured adoption preview plan at status.reconciliation.adoption.plan; after commit the plan moves to status.reconciliation.lastAdoption.plan. Absent when an unsupported target or invalid pre-transfer edit withholds the preview.
                     targetVersion:
                       type: string
                       minLength: 1
@@ -2384,6 +3088,7 @@ spec:
                     observedGeneration:
                       type: integer
                       format: int64
+                      minimum: 1
                       description: KubeOVNInstallation generation evaluated for this phase and handover result.
                     reason:
                       type: string
@@ -2391,18 +3096,7 @@ spec:
                     lastCheckpoint:
                       type: string
                       description: Last durable adoption checkpoint, including pending writes. The Operator rechecks it on resource changes and restart.
-                      enum:
-                        - VersionPinning
-                        - ApplyPending
-                        - ComponentsReady
-                        - ScalePending
-                        - DeparturePending
-                        - StartPending
-                        - VerifyingMember
-                        - VerifyingLayout
-                        - RetiringSharedDeployment
-                        - FinalVerification
-                        - Committed
+                      enum: *adoptionCheckpoints
                     sharedReplicasTarget:
                       type: integer
                       minimum: 0
@@ -2444,7 +3138,7 @@ spec:
                       description: Committed member count in each Raft group. Readiness changes do not change the replica count.
                     mode:
                       type: string
-                      description: Active OVN Central hostPath Raft deployment mode.
+                      description: Active OVN Central hostPath Raft deployment mode. status.central.mode reports Cluster while the compatible v1alpha1 input spec.config.central.mode uses lower-case cluster.
                       enum:
                         - Cluster
                     layout:
@@ -2579,7 +3273,7 @@ spec:
                       description: RFC 3339 timestamp when the upgrade reached Completed.
                     reason:
                       type: string
-                      description: Reason for an admission block, pause, failure or recovery hold. UpgradePausePending means the next safe checkpoint is pending. UpgradePaused confirms the checkpoint with phase Paused.
+                      description: Reason for a validation block, pause, failure or recovery hold. UpgradePausePending means the next safe checkpoint is pending. UpgradePaused confirms the checkpoint with phase Paused.
                     message:
                       type: string
                       description: Stage summary including any mixed versions and their risks. On failure identifies the component, affected object, failed check, observed cause and condition for continuing.
@@ -2658,6 +3352,7 @@ spec:
                       observedGeneration:
                         type: integer
                         format: int64
+                        minimum: 1
                         description: Metadata generation that this condition reflects.
                       reason:
                         type: string

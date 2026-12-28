@@ -1,0 +1,16 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kube-ovn-operator-events
+  namespace: kube-ovn-operator-system
+  labels:
+    app.kubernetes.io/name: kube-ovn-operator
+    app.kubernetes.io/instance: kube-ovn-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kube-ovn-operator-events
+subjects:
+  - kind: ServiceAccount
+    name: kube-ovn-operator
+    namespace: kube-ovn-operator-system

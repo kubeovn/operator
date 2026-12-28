@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -13,16 +14,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -49,6 +53,18 @@ const (
 	defaultE2ETimeout        = 10 * time.Minute
 	defaultPollInterval      = 2 * time.Second
 	e2eUserAgent             = "kube-ovn-operator-e2e"
+
+	e2ePolicyInstallation    = "kube-ovn-operator-installation"
+	e2ePolicyMember          = "kube-ovn-operator-member"
+	e2ePolicyMemberDelete    = "kube-ovn-operator-member-delete"
+	e2ePolicyStatus          = "kube-ovn-operator-status"
+	e2ePolicyNetworkWarning  = "kube-ovn-operator-network-warning"
+	e2eNetworkWarningDelete  = "Deleting KubeOVNInstallation/cluster"
+	e2eNetworkWarningImpact  = "interrupt Pod networking"
+	e2eOperatorStateCMName   = "kube-ovn-operator-applied-config"
+	e2eOperatorStateCMPrefix = e2eOperatorStateCMName + "-"
+	e2eOperatorPlanCMPrefix  = "kube-ovn-operator-plan-"
+	e2eAdoptionPlanLabel     = "operator.kubeovn.io/adoption-plan"
 )
 
 var (
@@ -237,8 +253,18 @@ func waitReady(ctx context.Context) *operatorv1.KubeOVNInstallation {
 		ready, issue := frameworkInstallationReady(current)
 		if !ready {
 			lastIssue = issue
+			return false, nil
 		}
-		return ready, nil
+		_, reconciliation, err := frameworkFetchReconciliation(pollCtx)
+		if err != nil {
+			lastIssue = err.Error()
+			return false, nil
+		}
+		if issue := frameworkReconciliationReadyIssue(current, reconciliation); issue != "" {
+			lastIssue = issue
+			return false, nil
+		}
+		return true, nil
 	})
 	if err != nil {
 		ginkgo.Fail(fmt.Sprintf("wait for KubeOVNInstallation/cluster readiness: %v; last observed state: %s", err, frameworkInstallationState(latest, lastIssue)))
@@ -427,12 +453,442 @@ func restartOperator(ctx context.Context) {
 			}
 		}
 		g.Expect(readyReplacements).To(gomega.BeNumerically(">=", desired), "waiting for replacement Operator Pods to become Ready")
-		// Pod readiness can precede webhook Service routing. Probe admission
-		// through the API server before issuing any real writes after a restart.
-		probe := &operatorv1.KubeOVNInstallation{ObjectMeta: metav1.ObjectMeta{Name: operatorv1.InstallationName}}
-		g.Expect(dryRunInstallationPatch(ctx, probe, `{"metadata":{"annotations":{"e2e.operator.kubeovn.io/dry-run":"true"}}}`)).
-			To(gomega.Succeed(), "waiting for the Installation webhook after Operator restart")
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+}
+
+// scaleOperator changes the Operator Deployment replica count and waits until
+// the matching Pods exist, are Ready, or have fully exited for zero replicas.
+func scaleOperator(ctx context.Context, deployment *appsv1.Deployment, replicas int32) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
+		current := &appsv1.Deployment{}
+		g.Expect(f.Client.Get(ctx, client.ObjectKeyFromObject(deployment), current)).To(gomega.Succeed())
+		g.Expect(current.UID).To(gomega.Equal(deployment.UID), "Operator Deployment changed during the test")
+		if current.Spec.Replicas == nil || *current.Spec.Replicas != replicas {
+			original := current.DeepCopy()
+			current.Spec.Replicas = &replicas
+			g.Expect(f.Client.Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(gomega.Succeed())
+		}
+		g.Expect(current.Status.ObservedGeneration).To(gomega.Equal(current.Generation))
+		pods, err := deploymentPods(ctx, f.Client, current)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(pods).To(gomega.HaveLen(int(replicas)))
+		for i := range pods {
+			g.Expect(frameworkPodReady(&pods[i])).To(gomega.BeTrue(), "Operator Pod %s/%s is not Ready", pods[i].Namespace, pods[i].Name)
+		}
+	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+}
+
+type frameworkReconciliation struct {
+	InstallationUID string                     `json:"installationUID"`
+	Namespace       string                     `json:"namespace"`
+	Applied         *frameworkAppliedState     `json:"applied"`
+	Bindings        []frameworkBindingStatus   `json:"bindings"`
+	Inventory       map[string]json.RawMessage `json:"inventory"`
+	Pending         json.RawMessage            `json:"pending"`
+	Cleanup         json.RawMessage            `json:"cleanup"`
+	ActiveSlot      string                     `json:"activeSlot"`
+	MoveRef         *frameworkMoveReference    `json:"moveRef"`
+}
+
+type frameworkAppliedState struct {
+	Revision         int64                    `json:"revision"`
+	TopologyRevision int64                    `json:"topologyRevision"`
+	Config           map[string]any           `json:"config"`
+	ConfigHash       string                   `json:"configHash"`
+	Bundle           frameworkBundleSnapshot  `json:"bundle"`
+	Bindings         []frameworkBindingStatus `json:"bindings"`
+}
+
+type frameworkBundleSnapshot struct {
+	OperatorVersion     string            `json:"operatorVersion"`
+	Version             string            `json:"version"`
+	TemplateRevision    string            `json:"templateRevision"`
+	ProfileID           string            `json:"profileID"`
+	Digests             map[string]string `json:"digests"`
+	MinimumAdoptVersion string            `json:"minimumAdoptVersion"`
+}
+
+type frameworkBindingStatus struct {
+	Node        string   `json:"node"`
+	NodeUID     string   `json:"nodeUID"`
+	Address     string   `json:"address"`
+	StorageID   string   `json:"storageID"`
+	StoragePath string   `json:"storagePath"`
+	NBCID       string   `json:"nbCID"`
+	NBSID       string   `json:"nbSID"`
+	SBCID       string   `json:"sbCID"`
+	SBSID       string   `json:"sbSID"`
+	StartupIPs  []string `json:"startupIPs"`
+	Mode        string   `json:"mode"`
+}
+
+type frameworkMoveReference struct {
+	Name   string `json:"name"`
+	UID    string `json:"uid"`
+	Digest string `json:"digest"`
+}
+
+type frameworkReplacementCheckpoint struct {
+	Current  *frameworkCheckpointEntry `json:"current"`
+	Previous *frameworkCheckpointEntry `json:"previous"`
+}
+
+type frameworkCheckpointEntry struct {
+	Digest string         `json:"digest"`
+	Move   map[string]any `json:"move"`
+}
+
+func frameworkFetchReconciliation(ctx context.Context) (*unstructured.Unstructured, *frameworkReconciliation, error) {
+	raw := &unstructured.Unstructured{}
+	raw.SetAPIVersion(operatorv1.GroupVersion.String())
+	raw.SetKind("KubeOVNInstallation")
+	if err := f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, raw); err != nil {
+		return nil, nil, fmt.Errorf("read KubeOVNInstallation/%s: %w", operatorv1.InstallationName, err)
+	}
+	status, found, err := unstructured.NestedMap(raw.Object, "status")
+	if err != nil {
+		return raw, nil, fmt.Errorf("decode KubeOVNInstallation status: %w", err)
+	}
+	if !found || status == nil {
+		return raw, nil, errors.New("KubeOVNInstallation status is missing")
+	}
+	value, found := status["reconciliation"]
+	if !found || value == nil {
+		return raw, nil, errors.New("KubeOVNInstallation status.reconciliation is missing")
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return raw, nil, fmt.Errorf("encode KubeOVNInstallation status.reconciliation: %w", err)
+	}
+	var reconciliation frameworkReconciliation
+	if err := json.Unmarshal(encoded, &reconciliation); err != nil {
+		return raw, nil, fmt.Errorf("decode KubeOVNInstallation status.reconciliation: %w", err)
+	}
+	return raw, &reconciliation, nil
+}
+
+func frameworkAssertReconciliationReady(ctx context.Context, in *operatorv1.KubeOVNInstallation) (*frameworkReconciliation, *unstructured.Unstructured) {
+	ginkgo.GinkgoHelper()
+	raw, reconciliation, err := frameworkFetchReconciliation(ctx)
+	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	gomega.ExpectWithOffset(1, raw.GetUID()).To(gomega.Equal(in.UID))
+	gomega.ExpectWithOffset(1, frameworkReconciliationReadyIssue(in, reconciliation)).To(gomega.BeEmpty())
+	return reconciliation, raw
+}
+
+func frameworkReconciliationReadyIssue(in *operatorv1.KubeOVNInstallation, reconciliation *frameworkReconciliation) string {
+	if in == nil {
+		return "installation is nil"
+	}
+	if reconciliation == nil {
+		return "status.reconciliation is missing"
+	}
+	if reconciliation.InstallationUID != string(in.UID) {
+		return fmt.Sprintf("status.reconciliation.installationUID is %q, want %q", reconciliation.InstallationUID, in.UID)
+	}
+	if strings.TrimSpace(reconciliation.Namespace) == "" {
+		return "status.reconciliation.namespace is empty"
+	}
+	if in.Spec.Config != nil && in.Spec.Config.Namespace != nil {
+		if want := strings.TrimSpace(*in.Spec.Config.Namespace); want != "" && reconciliation.Namespace != want {
+			return fmt.Sprintf("status.reconciliation.namespace is %q, want %q", reconciliation.Namespace, want)
+		}
+	}
+	if reconciliation.Applied == nil {
+		return "status.reconciliation.applied is missing"
+	}
+	applied := reconciliation.Applied
+	if applied.Revision <= 0 {
+		return fmt.Sprintf("status.reconciliation.applied.revision is %d", applied.Revision)
+	}
+	if applied.TopologyRevision <= 0 {
+		return fmt.Sprintf("status.reconciliation.applied.topologyRevision is %d", applied.TopologyRevision)
+	}
+	if strings.TrimSpace(applied.ConfigHash) == "" {
+		return "status.reconciliation.applied.configHash is empty"
+	}
+	if len(applied.Config) == 0 {
+		return "status.reconciliation.applied.config is empty"
+	}
+	if strings.TrimSpace(applied.Bundle.Version) == "" {
+		return "status.reconciliation.applied.bundle.version is empty"
+	}
+	if strings.TrimSpace(applied.Bundle.TemplateRevision) == "" {
+		return "status.reconciliation.applied.bundle.templateRevision is empty"
+	}
+	if len(applied.Bindings) == 0 {
+		return "status.reconciliation.applied.bindings is empty"
+	}
+	if len(reconciliation.Bindings) != len(applied.Bindings) {
+		return fmt.Sprintf("status.reconciliation.bindings has %d entries, want %d", len(reconciliation.Bindings), len(applied.Bindings))
+	}
+	for i := range applied.Bindings {
+		if !frameworkBindingsEqual(applied.Bindings[i], reconciliation.Bindings[i]) {
+			return fmt.Sprintf("status.reconciliation.bindings[%d] differs from applied.bindings[%d]", i, i)
+		}
+	}
+	if len(reconciliation.Inventory) == 0 {
+		return "status.reconciliation.inventory is empty"
+	}
+	if !frameworkJSONFieldAbsent(reconciliation.Pending) {
+		return "status.reconciliation.pending is present on a settled installation"
+	}
+	if !frameworkJSONFieldAbsent(reconciliation.Cleanup) {
+		return "status.reconciliation.cleanup is present on a ready installation"
+	}
+	if reconciliation.ActiveSlot != "" {
+		return fmt.Sprintf("status.reconciliation.activeSlot is %q on a settled installation", reconciliation.ActiveSlot)
+	}
+	if reconciliation.MoveRef != nil {
+		return "status.reconciliation.moveRef is present on a settled installation"
+	}
+	if in.Status.AppliedRevision != nil && *in.Status.AppliedRevision != applied.Revision {
+		return fmt.Sprintf("status.appliedRevision is %d, but status.reconciliation.applied.revision is %d", *in.Status.AppliedRevision, applied.Revision)
+	}
+	if in.Status.AppliedConfigHash != nil && *in.Status.AppliedConfigHash != applied.ConfigHash {
+		return "status.appliedConfigHash differs from status.reconciliation.applied.configHash"
+	}
+	if in.Status.Central != nil && in.Status.Central.TopologyRevision != nil && *in.Status.Central.TopologyRevision != applied.TopologyRevision {
+		return fmt.Sprintf("status.central.topologyRevision is %d, but status.reconciliation.applied.topologyRevision is %d", *in.Status.Central.TopologyRevision, applied.TopologyRevision)
+	}
+	if in.Status.CurrentVersion != nil && *in.Status.CurrentVersion != applied.Bundle.Version {
+		return fmt.Sprintf("status.currentVersion is %q, but status.reconciliation.applied.bundle.version is %q", *in.Status.CurrentVersion, applied.Bundle.Version)
+	}
+	return ""
+}
+
+func frameworkBindingsEqual(a, b frameworkBindingStatus) bool {
+	return a.Node == b.Node && a.NodeUID == b.NodeUID && a.Address == b.Address &&
+		a.StorageID == b.StorageID && a.StoragePath == b.StoragePath &&
+		a.NBCID == b.NBCID && a.NBSID == b.NBSID && a.SBCID == b.SBCID && a.SBSID == b.SBSID
+}
+
+func frameworkJSONFieldAbsent(raw json.RawMessage) bool {
+	value := strings.TrimSpace(string(raw))
+	return value == "" || value == "null"
+}
+
+func frameworkAssertNoOperatorStateConfigMap(ctx context.Context, namespace string) {
+	ginkgo.GinkgoHelper()
+	old := &corev1.ConfigMap{}
+	err := f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: e2eOperatorStateCMName}, old)
+	gomega.ExpectWithOffset(1, apierrors.IsNotFound(err)).To(gomega.BeTrue(), "Operator state ConfigMap %s/%s must be absent, got %v", namespace, e2eOperatorStateCMName, err)
+	frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
+}
+
+func frameworkAssertNoOperatorStateConfigMapsCluster(ctx context.Context) {
+	ginkgo.GinkgoHelper()
+	list := &corev1.ConfigMapList{}
+	gomega.ExpectWithOffset(1, f.Client.List(ctx, list)).To(gomega.Succeed())
+	for i := range list.Items {
+		frameworkRejectOperatorStateConfigMap(list.Items[i])
+	}
+}
+
+func frameworkRejectOperatorStateConfigMap(configMap corev1.ConfigMap) {
+	gomega.ExpectWithOffset(2, configMap.Name).NotTo(gomega.Equal(e2eOperatorStateCMName))
+	gomega.ExpectWithOffset(2, strings.HasPrefix(configMap.Name, e2eOperatorStateCMPrefix)).To(gomega.BeFalse(),
+		"unexpected archived Operator state ConfigMap %s/%s", configMap.Namespace, configMap.Name)
+	gomega.ExpectWithOffset(2, strings.HasPrefix(configMap.Name, e2eOperatorPlanCMPrefix)).To(gomega.BeFalse(),
+		"unexpected Operator preview ConfigMap %s/%s", configMap.Namespace, configMap.Name)
+	gomega.ExpectWithOffset(2, configMap.Labels[e2eAdoptionPlanLabel]).NotTo(gomega.Equal("true"),
+		"unexpected Operator preview ConfigMap %s/%s", configMap.Namespace, configMap.Name)
+}
+
+type frameworkAdoptionStatus struct {
+	PlanHash string
+	Plan     map[string]any
+	LastPlan map[string]any
+}
+
+func frameworkFetchAdoptionStatus(ctx context.Context) (*frameworkAdoptionStatus, error) {
+	raw := &unstructured.Unstructured{}
+	raw.SetAPIVersion(operatorv1.GroupVersion.String())
+	raw.SetKind("KubeOVNInstallation")
+	if err := f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, raw); err != nil {
+		return nil, fmt.Errorf("read KubeOVNInstallation/%s: %w", operatorv1.InstallationName, err)
+	}
+	result := &frameworkAdoptionStatus{}
+	planHash, found, err := unstructured.NestedString(raw.Object, "status", "adoption", "planHash")
+	if err != nil {
+		return nil, fmt.Errorf("decode status.adoption.planHash: %w", err)
+	}
+	if found {
+		result.PlanHash = planHash
+	}
+	plan, found, err := unstructured.NestedMap(raw.Object, "status", "reconciliation", "adoption", "plan")
+	if err != nil {
+		return nil, fmt.Errorf("decode status.reconciliation.adoption.plan: %w", err)
+	}
+	if found {
+		result.Plan = plan
+	}
+	lastPlan, found, err := unstructured.NestedMap(raw.Object, "status", "reconciliation", "lastAdoption", "plan")
+	if err != nil {
+		return nil, fmt.Errorf("decode status.reconciliation.lastAdoption.plan: %w", err)
+	}
+	if found {
+		result.LastPlan = lastPlan
+	}
+	return result, nil
+}
+
+func frameworkFetchMemberCheckpoint(ctx context.Context, name string) (*unstructured.Unstructured, *frameworkReplacementCheckpoint, error) {
+	raw := &unstructured.Unstructured{}
+	raw.SetAPIVersion(operatorv1.GroupVersion.String())
+	raw.SetKind("OVNCentralMember")
+	if err := f.Client.Get(ctx, client.ObjectKey{Name: name}, raw); err != nil {
+		return nil, nil, fmt.Errorf("read OVNCentralMember/%s: %w", name, err)
+	}
+	status, found, err := unstructured.NestedMap(raw.Object, "status")
+	if err != nil {
+		return raw, nil, fmt.Errorf("decode OVNCentralMember/%s status: %w", name, err)
+	}
+	if !found || status == nil {
+		return raw, nil, nil
+	}
+	value, found := status["replacementCheckpoint"]
+	if !found || value == nil {
+		return raw, nil, nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return raw, nil, fmt.Errorf("encode OVNCentralMember/%s replacementCheckpoint: %w", name, err)
+	}
+	var checkpoint frameworkReplacementCheckpoint
+	if err := json.Unmarshal(encoded, &checkpoint); err != nil {
+		return raw, nil, fmt.Errorf("decode OVNCentralMember/%s replacementCheckpoint: %w", name, err)
+	}
+	return raw, &checkpoint, nil
+}
+
+type frameworkWarningRecorder struct {
+	mu       sync.Mutex
+	messages []string
+}
+
+func (r *frameworkWarningRecorder) HandleWarningHeader(_ int, _, text string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.messages = append(r.messages, text)
+}
+
+func (r *frameworkWarningRecorder) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.messages = nil
+}
+
+func (r *frameworkWarningRecorder) contains(substrings ...string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, message := range r.messages {
+		matched := true
+		for _, substring := range substrings {
+			if !strings.Contains(message, substring) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func frameworkWarningClient() (client.Client, *frameworkWarningRecorder) {
+	ginkgo.GinkgoHelper()
+	config := rest.CopyConfig(f.Config)
+	recorder := &frameworkWarningRecorder{}
+	config.WarningHandler = recorder
+	warningClient, err := client.New(config, client.Options{Scheme: f.Client.Scheme()})
+	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	return warningClient, recorder
+}
+
+func e2eExpectVAPDenied(err error, policyName string, substrings ...string) {
+	ginkgo.GinkgoHelper()
+	gomega.ExpectWithOffset(1, err).To(gomega.HaveOccurred())
+	gomega.ExpectWithOffset(1, apierrors.IsForbidden(err)).To(gomega.BeTrue(), "expected Forbidden from ValidatingAdmissionPolicy %s, got %v", policyName, err)
+	text := err.Error()
+	gomega.ExpectWithOffset(1, text).To(gomega.ContainSubstring("ValidatingAdmissionPolicy '" + policyName + "'"))
+	gomega.ExpectWithOffset(1, text).To(gomega.ContainSubstring("denied request"))
+	gomega.ExpectWithOffset(1, text).NotTo(gomega.ContainSubstring("admission webhook"))
+	for _, substring := range substrings {
+		gomega.ExpectWithOffset(1, text).To(gomega.ContainSubstring(substring))
+	}
+}
+
+func e2eExpectVAPDeniedPrefix(err error, policyPrefix string, substrings ...string) {
+	ginkgo.GinkgoHelper()
+	gomega.ExpectWithOffset(1, err).To(gomega.HaveOccurred())
+	gomega.ExpectWithOffset(1, apierrors.IsForbidden(err)).To(gomega.BeTrue(), "expected Forbidden from ValidatingAdmissionPolicy %s*, got %v", policyPrefix, err)
+	text := err.Error()
+	gomega.ExpectWithOffset(1, text).To(gomega.ContainSubstring("ValidatingAdmissionPolicy '" + policyPrefix))
+	gomega.ExpectWithOffset(1, text).To(gomega.ContainSubstring("denied request"))
+	gomega.ExpectWithOffset(1, text).NotTo(gomega.ContainSubstring("admission webhook"))
+	for _, substring := range substrings {
+		gomega.ExpectWithOffset(1, text).To(gomega.ContainSubstring(substring))
+	}
+}
+
+// frameworkAssertNativePolicies checks the rendered native admission policies
+// without assuming any self-hosted webhook or certificate resources.
+func frameworkAssertNativePolicies(ctx context.Context, namespace string) {
+	ginkgo.GinkgoHelper()
+	names := []string{
+		e2ePolicyInstallation,
+		e2ePolicyMember,
+		e2ePolicyMemberDelete,
+		e2ePolicyStatus,
+		e2ePolicyNetworkWarning,
+	}
+	serviceAccount := fmt.Sprintf("system:serviceaccount:%s:kube-ovn-operator", namespace)
+	for _, name := range names {
+		policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		gomega.ExpectWithOffset(1, f.Client.Get(ctx, client.ObjectKey{Name: name}, policy)).To(gomega.Succeed(), "read ValidatingAdmissionPolicy %s", name)
+		gomega.ExpectWithOffset(1, policy.Annotations).To(gomega.HaveKeyWithValue("helm.sh/resource-policy", "keep"), "ValidatingAdmissionPolicy %s must survive Helm uninstall", name)
+		binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+		gomega.ExpectWithOffset(1, f.Client.Get(ctx, client.ObjectKey{Name: name}, binding)).To(gomega.Succeed(), "read ValidatingAdmissionPolicyBinding %s", name)
+		gomega.ExpectWithOffset(1, binding.Annotations).To(gomega.HaveKeyWithValue("helm.sh/resource-policy", "keep"), "ValidatingAdmissionPolicyBinding %s must survive Helm uninstall", name)
+		gomega.ExpectWithOffset(1, binding.Spec.PolicyName).To(gomega.Equal(name))
+		frameworkAssertPolicyMatchConstraints(policy.Spec.MatchConstraints, name)
+		if binding.Spec.MatchResources != nil {
+			frameworkAssertPolicyMatchConstraints(binding.Spec.MatchResources, name+" binding")
+		}
+		encoded, err := json.Marshal(policy)
+		gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+		if name != e2ePolicyNetworkWarning {
+			gomega.ExpectWithOffset(1, string(encoded)).To(gomega.ContainSubstring(serviceAccount),
+				"ValidatingAdmissionPolicy %s must use the actual service account %s", name, serviceAccount)
+		}
+	}
+	webhookConfigs := &admissionregistrationv1.ValidatingWebhookConfigurationList{}
+	gomega.ExpectWithOffset(1, f.Client.List(ctx, webhookConfigs)).To(gomega.Succeed())
+	for i := range webhookConfigs.Items {
+		gomega.ExpectWithOffset(1, webhookConfigs.Items[i].Name).NotTo(gomega.HavePrefix("kube-ovn-operator"),
+			"the management plane must not render a self-hosted ValidatingWebhookConfiguration")
+	}
+}
+
+func frameworkAssertPolicyMatchConstraints(match *admissionregistrationv1.MatchResources, owner string) {
+	ginkgo.GinkgoHelper()
+	if match == nil {
+		gomega.ExpectWithOffset(2, false).To(gomega.BeTrue(), "%s has no matchConstraints", owner)
+		return
+	}
+	rules := append(append([]admissionregistrationv1.NamedRuleWithOperations{}, match.ResourceRules...), match.ExcludeResourceRules...)
+	gomega.ExpectWithOffset(2, rules).NotTo(gomega.BeEmpty(), "%s has no resource rules", owner)
+	for _, rule := range rules {
+		gomega.ExpectWithOffset(2, rule.Resources).NotTo(gomega.BeEmpty(), "%s has a rule without resources", owner)
+		for _, resource := range rule.Resources {
+			gomega.ExpectWithOffset(2, resource).NotTo(gomega.Equal("*"), "%s must not match a wildcard resource", owner)
+			gomega.ExpectWithOffset(2, resource).NotTo(gomega.Equal("configmaps"), "%s must not match configmaps", owner)
+			gomega.ExpectWithOffset(2, strings.HasPrefix(resource, "configmaps/")).To(gomega.BeFalse(), "%s must not match configmap subresources", owner)
+		}
+	}
 }
 
 func frameworkPodIPs(pod *corev1.Pod) []string {

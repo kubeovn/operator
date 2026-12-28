@@ -1,350 +1,585 @@
 // Package journal persists the active UID-bound state record for a
-// KubeOVNInstallation and immutable archives retained for earlier UIDs.
-// Secret material must never be placed in model.State.
+// KubeOVNInstallation in its status.reconciliation field. Secret material must
+// never be placed in model.State.
 package journal
 
 import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"sort"
-	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	sigsjson "sigs.k8s.io/json"
 
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-const (
-	// StateKey is the ConfigMap data key holding the compressed journal state.
-	StateKey = "state"
-	// InstallationUIDLabel binds a journal record to its Installation UID and
-	// lets a restarted operator locate the operand namespace.
-	InstallationUIDLabel = model.Group + "/installation-uid"
-	// ArchiveNamePrefix identifies immutable records retained after their
-	// Installation UID has released the active journal name.
-	ArchiveNamePrefix = model.RecordName + "-"
-
-	maxUnpackedStateBytes = 64 << 20
-)
+const maxUnpackedStateBytes = 64 << 20
 
 var (
-	// ErrInvalidRecord indicates a missing, malformed or ambiguous journal record.
+	// ErrInvalidRecord indicates a malformed Installation status checkpoint.
 	ErrInvalidRecord = errors.New("invalid journal record")
-	// ErrMultipleRecords indicates more than one journal is bound to the same UID.
-	ErrMultipleRecords = errors.New("multiple journal records")
-	// ErrUIDMismatch indicates a journal belongs to a different Installation.
+	// ErrUIDMismatch indicates a checkpoint belongs to another Installation.
 	ErrUIDMismatch = errors.New("journal installation UID mismatch")
-	// ErrArchiveConflict indicates an archive with the same UID exists with
-	// different evidence than the active record.
-	ErrArchiveConflict = errors.New("journal archive conflict")
 )
 
-// Store is an opened journal record. Callers may update State and then call Save.
+// Store is an opened journal checkpoint. Callers may update State and then
+// call Save, which commits through Installation status.
 type Store struct {
-	client    client.Client
-	namespace string
-	uid       types.UID
-	record    *corev1.ConfigMap
-	baseline  []byte
+	pass            *model.Pass
+	uid             types.UID
+	baseline        []byte
+	previousMoveRef *moveRefWire
+
 	State     *model.State
 	Exists    bool
+	Namespace string
 }
 
-// ArchiveName returns the immutable record name retaining uid's final active
-// journal after the fixed active name is released for a new Installation.
-func ArchiveName(uid types.UID) string {
-	return ArchiveNamePrefix + string(uid)
+// checkpoint projects model.State into status.reconciliation. Binding and
+// release use projection types so model.Binding keeps its structural JSON for
+// existing hashes and model.Bundle keeps its packaged JSON form. Move is
+// shadowed as raw JSON so installation checkpoints reject it while model.State
+// keeps its model JSON contract for existing callers.
+type checkpoint struct {
+	*model.State
+	Namespace string          `json:"namespace,omitempty"`
+	MoveRef   *moveRefWire    `json:"moveRef,omitempty"`
+	Release   *releaseWire    `json:"release,omitempty"`
+	Bindings  []bindingWire   `json:"bindings,omitempty"`
+	Applied   *snapshotWire   `json:"applied,omitempty"`
+	Move      json.RawMessage `json:"move,omitempty"`
+	// AdoptionPending is derived from workflow state, never from persisted JSON.
+	AdoptionPending bool `json:"adoptionPending,omitempty"`
 }
 
-// IsArchiveName reports whether name is in the reserved archive namespace.
-func IsArchiveName(name string) bool {
-	return strings.HasPrefix(name, ArchiveNamePrefix)
+type releaseWire struct {
+	OperatorVersion     string            `json:"operatorVersion,omitempty"`
+	Version             string            `json:"version,omitempty"`
+	TemplateRevision    string            `json:"templateRevision,omitempty"`
+	ProfileID           string            `json:"profileID,omitempty"`
+	Digests             map[string]string `json:"digests,omitempty"`
+	Architectures       []string          `json:"architectures,omitempty"`
+	UpgradeFrom         []string          `json:"upgradeFrom,omitempty"`
+	MinimumAdoptVersion string            `json:"minimumAdoptVersion,omitempty"`
 }
 
-// Open reads the journal in namespace for uid. A missing record initializes an
-// empty in-memory State; Save creates it later.
-func Open(ctx context.Context, c client.Client, namespace string, uid types.UID) (*Store, error) {
-	if c == nil {
+type snapshotWire struct {
+	Revision         int64          `json:"revision,omitempty"`
+	TopologyRevision int64          `json:"topologyRevision,omitempty"`
+	Config           map[string]any `json:"config,omitempty"`
+	ConfigHash       string         `json:"configHash,omitempty"`
+	Bundle           *releaseWire   `json:"bundle,omitempty"`
+	Bindings         []bindingWire  `json:"bindings,omitempty"`
+	CompletedAt      time.Time      `json:"completedAt,omitzero"`
+	Generation       int64          `json:"generation,omitempty"`
+}
+
+type bindingWire struct {
+	Node        string    `json:"node,omitempty"`
+	NodeUID     types.UID `json:"nodeUID,omitempty"`
+	Address     string    `json:"address,omitempty"`
+	StorageID   string    `json:"storageID,omitempty"`
+	StoragePath string    `json:"storagePath,omitempty"`
+	NBCID       string    `json:"nbCID,omitempty"`
+	NBSID       string    `json:"nbSID,omitempty"`
+	SBCID       string    `json:"sbCID,omitempty"`
+	SBSID       string    `json:"sbSID,omitempty"`
+	StartupIPs  []string  `json:"startupIPs,omitempty"`
+	Mode        string    `json:"mode,omitempty"`
+}
+
+type moveRefWire struct {
+	Name   string `json:"name"`
+	UID    string `json:"uid"`
+	Digest string `json:"digest"`
+}
+
+// Open reads the Installation status checkpoint through the provided pass. It
+// never reloads the Installation or accesses ConfigMaps. A missing checkpoint
+// initializes a fresh State; Save persists it later.
+func Open(ctx context.Context, p *model.Pass) (*Store, error) {
+	if p == nil {
+		return nil, errors.New("journal pass is nil")
+	}
+	if p.Client == nil {
 		return nil, errors.New("journal client is nil")
+	}
+	if p.Installation == nil {
+		return nil, errors.New("journal installation is nil")
+	}
+	uid := p.Installation.GetUID()
+	if uid == "" {
+		return nil, errors.New("journal installation UID is empty")
+	}
+	if p.UID != "" && p.UID != uid {
+		return nil, fmt.Errorf("%w: pass UID %q does not match installation UID %q", ErrUIDMismatch, p.UID, uid)
+	}
+
+	raw, exists, err := installationReconciliation(p.Installation.Object)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		if p.Namespace == "" {
+			return nil, errors.New("journal namespace is empty")
+		}
+		state := model.NewState(uid)
+		return activate(ctx, p, &Store{pass: p, uid: uid, Namespace: p.Namespace, State: state})
+	}
+
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encode installation %s checkpoint: %w", ErrInvalidRecord, model.Name, err)
+	}
+	var wire checkpoint
+	strict, err := sigsjson.UnmarshalStrict(encoded, &wire, sigsjson.DisallowDuplicateFields, sigsjson.DisallowUnknownFields)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode installation %s checkpoint: %w", ErrInvalidRecord, model.Name, err)
+	}
+	if len(strict) != 0 {
+		return nil, fmt.Errorf("%w: decode installation %s checkpoint: %w", ErrInvalidRecord, model.Name, errors.Join(strict...))
+	}
+	if wire.State == nil {
+		return nil, fmt.Errorf("%w: installation %s checkpoint has no installationUID", ErrInvalidRecord, model.Name)
+	}
+	if wire.InstallationUID == "" {
+		return nil, fmt.Errorf("%w: installation %s checkpoint has no installationUID", ErrInvalidRecord, model.Name)
+	}
+	if wire.InstallationUID != uid {
+		return nil, fmt.Errorf("%w: checkpoint belongs to %q, expected %q", ErrUIDMismatch, wire.InstallationUID, uid)
+	}
+	if err := wire.MoveRef.validate(); err != nil {
+		return nil, err
+	}
+
+	state, err := stateFromWire(&wire)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateState(state, uid); err != nil {
+		return nil, err
+	}
+	namespace := wire.Namespace
+	if namespace == "" {
+		namespace = p.Namespace
 	}
 	if namespace == "" {
 		return nil, errors.New("journal namespace is empty")
 	}
-	if uid == "" {
-		return nil, errors.New("journal installation UID is empty")
-	}
-
-	record := &corev1.ConfigMap{}
-	key := client.ObjectKey{Namespace: namespace, Name: model.RecordName}
-	if err := c.Get(ctx, key, record); err != nil {
-		if apierrors.IsNotFound(err) {
-			return &Store{client: c, namespace: namespace, uid: uid, State: model.NewState(uid)}, nil
-		}
-		return nil, fmt.Errorf("read journal %s/%s: %w", namespace, model.RecordName, err)
-	}
-
-	state, err := decodeRecord(record, uid)
+	baselineWire := checkpointFromState(state, namespace, wire.MoveRef)
+	// Baseline records what was read so a stale derived flag is repaired on the next save.
+	baselineWire.AdoptionPending = wire.AdoptionPending
+	baseline, err := json.Marshal(&baselineWire)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: encode installation %s checkpoint: %w", ErrInvalidRecord, model.Name, err)
 	}
-	baseline, err := Pack(state)
-	if err != nil {
-		return nil, fmt.Errorf("%w: normalize %s/%s: %w", ErrInvalidRecord, namespace, model.RecordName, err)
-	}
-	return &Store{
-		client:    c,
-		namespace: namespace,
-		uid:       uid,
-		record:    record,
-		baseline:  baseline,
-		State:     state,
-		Exists:    true,
-	}, nil
+	return activate(ctx, p, &Store{
+		pass:            p,
+		uid:             uid,
+		Namespace:       namespace,
+		State:           state,
+		Exists:          true,
+		baseline:        baseline,
+		previousMoveRef: wire.MoveRef,
+	})
 }
 
-// ArchiveStale preserves a valid active journal bound to an earlier Installation
-// UID, then releases the fixed active name. A missing active record or one that
-// already belongs to currentUID is a no-op. Records that are owned, terminating
-// or hold a pending write are retained because they may still belong to a live
-// reconciliation. Malformed records and conflicting archives are never overwritten.
-func ArchiveStale(ctx context.Context, c client.Client, namespace string, currentUID types.UID) (bool, error) {
-	if c == nil {
-		return false, errors.New("journal client is nil")
-	}
-	if namespace == "" {
-		return false, errors.New("journal namespace is empty")
-	}
-	if currentUID == "" {
-		return false, errors.New("journal installation UID is empty")
-	}
-
-	record := &corev1.ConfigMap{}
-	key := client.ObjectKey{Namespace: namespace, Name: model.RecordName}
-	if err := c.Get(ctx, key, record); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
+// activate attaches state to the pass and loads any Member replacement
+// checkpoint. A failure leaves the pass untouched.
+func activate(ctx context.Context, p *model.Pass, store *Store) (*Store, error) {
+	oldState, oldNamespace := p.State, p.Namespace
+	p.State = store.State
+	p.Namespace = store.Namespace
+	// Deletion cleanup must not depend on Members that may already be removed.
+	if p.Installation.GetDeletionTimestamp() == nil {
+		loaded, err := loadMoveCheckpoint(ctx, p, store.previousMoveRef.mapValue())
+		if err != nil {
+			p.State, p.Namespace = oldState, oldNamespace
+			return nil, err
 		}
-		return false, fmt.Errorf("read active journal %s/%s: %w", namespace, model.RecordName, err)
-	}
-
-	bound := types.UID(record.Labels[InstallationUIDLabel])
-	if bound == "" {
-		return false, fmt.Errorf("%w: %s/%s has no installation UID label",
-			ErrInvalidRecord, namespace, model.RecordName)
-	}
-	if bound == currentUID {
-		return false, nil
-	}
-	if len(record.OwnerReferences) != 0 {
-		return false, fmt.Errorf("refuse to archive active journal %s/%s with owner references", namespace, model.RecordName)
-	}
-	if record.DeletionTimestamp != nil {
-		return false, fmt.Errorf("refuse to archive terminating active journal %s/%s", namespace, model.RecordName)
-	}
-	state, err := decodeRecord(record, bound)
-	if err != nil {
-		return false, fmt.Errorf("validate active journal %s/%s: %w", namespace, model.RecordName, err)
-	}
-	if state.Pending != nil {
-		return false, fmt.Errorf("refuse to archive active journal %s/%s with a pending write", namespace, model.RecordName)
-	}
-
-	archive := archivedRecord(record, bound)
-	if err := c.Create(ctx, archive); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return false, fmt.Errorf("create archived journal %s/%s: %w", namespace, archive.Name, err)
+		if loaded != nil {
+			store.State.Move = loaded
 		}
-		existing := &corev1.ConfigMap{}
-		if err := c.Get(ctx, client.ObjectKeyFromObject(archive), existing); err != nil {
-			return false, fmt.Errorf("read existing archived journal %s/%s: %w", namespace, archive.Name, err)
+		if store.State.Move == nil {
+			store.State.Move = map[string]any{}
 		}
-		if err := verifyArchive(existing, record, bound); err != nil {
-			return false, err
-		}
-	} else if err := verifyArchive(archive, record, bound); err != nil {
-		return false, fmt.Errorf("verify created archived journal %s/%s: %w", archive.Namespace, archive.Name, err)
 	}
-
-	// The archive is durable before the active name is released. Both
-	// preconditions prevent a concurrent update or replacement from losing
-	// evidence if the record changed after it was captured.
-	preconditions := client.Preconditions{UID: &record.UID, ResourceVersion: &record.ResourceVersion}
-	if err := c.Delete(ctx, record, preconditions); err != nil && !apierrors.IsNotFound(err) {
-		return false, fmt.Errorf("release active journal %s/%s: %w", namespace, model.RecordName, err)
+	if p.Status == nil {
+		p.Status = map[string]any{}
 	}
-	return true, nil
+	return store, nil
 }
 
-func archivedRecord(source *corev1.ConfigMap, uid types.UID) *corev1.ConfigMap {
-	labels := maps.Clone(source.Labels)
-	if labels == nil {
-		labels = map[string]string{}
+func installationReconciliation(object map[string]any) (map[string]any, bool, error) {
+	rawStatus, found := object["status"]
+	if !found || rawStatus == nil {
+		return nil, false, nil
 	}
-	labels[InstallationUIDLabel] = string(uid)
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:   source.Namespace,
-			Name:        ArchiveName(uid),
-			Labels:      labels,
-			Annotations: maps.Clone(source.Annotations),
-		},
-		Immutable:  ptr.To(true),
-		Data:       maps.Clone(source.Data),
-		BinaryData: cloneBinaryData(source.BinaryData),
+	status, ok := rawStatus.(map[string]any)
+	if !ok {
+		return nil, false, fmt.Errorf("%w: installation %s status is not an object", ErrInvalidRecord, model.Name)
 	}
+	raw, found := status["reconciliation"]
+	if !found || raw == nil {
+		return nil, false, nil
+	}
+	checkpoint, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false, fmt.Errorf("%w: installation %s status.reconciliation is not an object", ErrInvalidRecord, model.Name)
+	}
+	return checkpoint, true, nil
 }
 
-func verifyArchive(existing, active *corev1.ConfigMap, uid types.UID) error {
-	location := existing.Namespace + "/" + existing.Name
-	if existing.Name != ArchiveName(uid) {
-		return fmt.Errorf("%w: %s does not match installation UID %q", ErrArchiveConflict, location, uid)
-	}
-	if existing.Immutable == nil || !*existing.Immutable {
-		return fmt.Errorf("%w: archived journal %s is not immutable", ErrInvalidRecord, location)
-	}
-	if len(existing.OwnerReferences) != 0 {
-		return fmt.Errorf("%w: archived journal %s must not have owner references", ErrInvalidRecord, location)
-	}
-	if _, err := decodeRecord(existing, uid); err != nil {
-		return fmt.Errorf("validate archived journal %s: %w", location, err)
-	}
-	if !maps.Equal(existing.Data, active.Data) ||
-		!maps.EqualFunc(existing.BinaryData, active.BinaryData, bytes.Equal) {
-		return fmt.Errorf("%w: archived journal %s differs from active record bound to %q",
-			ErrArchiveConflict, location, uid)
-	}
-	return nil
-}
-
-func cloneBinaryData(source map[string][]byte) map[string][]byte {
-	if source == nil {
-		return nil
-	}
-	out := make(map[string][]byte, len(source))
-	for key, value := range source {
-		out[key] = bytes.Clone(value)
-	}
-	return out
-}
-
-// Find locates the operand namespace holding a journal bound to uid. It rejects
-// duplicate records because choosing between them could overwrite committed state.
-func Find(ctx context.Context, c client.Client, uid types.UID) (string, error) {
-	if c == nil {
-		return "", errors.New("journal client is nil")
-	}
-	if uid == "" {
-		return "", errors.New("journal installation UID is empty")
-	}
-
-	records := &corev1.ConfigMapList{}
-	if err := c.List(ctx, records, client.MatchingLabels{InstallationUIDLabel: string(uid)}); err != nil {
-		return "", fmt.Errorf("list journal records for installation %q: %w", uid, err)
-	}
-
-	locations := make([]string, 0, len(records.Items))
-	namespaces := make([]string, 0, len(records.Items))
-	for i := range records.Items {
-		record := &records.Items[i]
-		if record.Name != model.RecordName || record.Labels[InstallationUIDLabel] != string(uid) {
-			continue
-		}
-		locations = append(locations, record.Namespace+"/"+record.Name)
-		namespaces = append(namespaces, record.Namespace)
-	}
-	switch len(locations) {
-	case 0:
-		return "", nil
-	case 1:
-		return namespaces[0], nil
-	default:
-		sort.Strings(locations)
-		return "", fmt.Errorf("%w for installation %q: %s", ErrMultipleRecords, uid, strings.Join(locations, ", "))
-	}
-}
-
-// Save creates the journal or updates it with the resourceVersion observed by
-// Open. A matching encoded state performs no write. Unrelated ConfigMap fields
-// and data entries are preserved during updates.
+// Save writes the current checkpoint through Installation status. It checks
+// the live Installation UID and resourceVersion before writing, updates only a
+// deep copy's status.reconciliation, and returns API conflicts and errors
+// unchanged so callers never force a stale resourceVersion.
 func (s *Store) Save(ctx context.Context) error {
-	if s == nil || s.client == nil {
+	if s == nil || s.pass == nil {
 		return errors.New("journal store is not open")
+	}
+	p := s.pass
+	if p.Client == nil {
+		return errors.New("journal client is nil")
+	}
+	if p.Installation == nil {
+		return errors.New("journal installation is nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.namespace == "" || s.uid == "" {
-		return errors.New("journal store is not bound to a namespace and installation UID")
+	if s.uid == "" {
+		return errors.New("journal installation UID is empty")
 	}
-	if s.State == nil {
+	state := s.State
+	if state == nil {
+		state = p.State
+	}
+	if state == nil {
 		return errors.New("journal state is nil")
 	}
-	if s.State.InstallationUID != s.uid {
-		return fmt.Errorf("%w: state belongs to %q, expected %q", ErrUIDMismatch, s.State.InstallationUID, s.uid)
+	if err := validateState(state, s.uid); err != nil {
+		return err
+	}
+	uid := p.Installation.GetUID()
+	if uid == "" {
+		return errors.New("journal installation UID is empty")
+	}
+	if uid != s.uid {
+		return fmt.Errorf("%w: installation UID changed from %q to %q", ErrUIDMismatch, s.uid, uid)
+	}
+	if p.UID != "" && p.UID != s.uid {
+		return fmt.Errorf("%w: pass UID %q does not match installation UID %q", ErrUIDMismatch, p.UID, s.uid)
 	}
 
-	packed, err := Pack(s.State)
-	if err != nil {
-		return fmt.Errorf("encode journal state: %w", err)
-	}
+	namespace := s.Namespace
 	if !s.Exists {
-		record := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: s.namespace,
-				Name:      model.RecordName,
-				Labels:    map[string]string{InstallationUIDLabel: string(s.uid)},
-			},
-			Data: map[string]string{StateKey: base64.StdEncoding.EncodeToString(packed)},
+		if p.Namespace != "" {
+			namespace = p.Namespace
 		}
-		if err := s.client.Create(ctx, record); err != nil {
-			return fmt.Errorf("create journal %s/%s: %w", s.namespace, model.RecordName, err)
+	} else if p.Namespace != "" && s.Namespace != "" && p.Namespace != s.Namespace {
+		return fmt.Errorf("journal namespace %s does not match configured namespace %s", s.Namespace, p.Namespace)
+	}
+	if namespace == "" {
+		return errors.New("journal namespace is empty")
+	}
+
+	live := model.Installation()
+	if err := p.Client.Get(ctx, client.ObjectKey{Name: model.Name}, live); err != nil {
+		return err
+	}
+	if live.GetUID() != s.uid {
+		return fmt.Errorf("%w: live installation UID %q does not match %q", ErrUIDMismatch, live.GetUID(), s.uid)
+	}
+	if live.GetResourceVersion() != p.Installation.GetResourceVersion() {
+		return apierrors.NewConflict(
+			schema.GroupResource{Group: model.Group, Resource: "kubeovninstallations"},
+			model.Name,
+			errors.New("installation resourceVersion changed"),
+		)
+	}
+
+	s.State = state
+	p.State = state
+	var nextRef *moveRefWire
+	if p.Installation.GetDeletionTimestamp() == nil {
+		rawRef, err := saveMoveCheckpoint(ctx, p, s.previousMoveRef.mapValue())
+		if err != nil {
+			return err
 		}
-		s.record = record
-		s.baseline = packed
-		s.Exists = true
+		if nextRef, err = moveRefFromMap(rawRef); err != nil {
+			return err
+		}
+	}
+
+	wire := checkpointFromState(state, namespace, nextRef)
+	encoded, err := json.Marshal(&wire)
+	if err != nil {
+		return fmt.Errorf("encode installation %s checkpoint: %w", model.Name, err)
+	}
+	if s.Exists && bytes.Equal(encoded, s.baseline) {
+		checkpointMap, err := decodeCheckpointMap(encoded)
+		if err != nil {
+			return err
+		}
+		if p.Installation.GetDeletionTimestamp() != nil {
+			state.Move = map[string]any{}
+		}
+		if p.Status == nil {
+			p.Status = map[string]any{}
+		}
+		p.Status["reconciliation"] = runtime.DeepCopyJSON(checkpointMap)
 		return nil
 	}
 
-	if s.record == nil {
-		return errors.New("existing journal has no observed ConfigMap")
+	checkpointMap, err := decodeCheckpointMap(encoded)
+	if err != nil {
+		return err
 	}
-	if s.record.Namespace != s.namespace || s.record.Name != model.RecordName {
-		return fmt.Errorf("%w: observed record %s/%s does not match %s/%s", ErrInvalidRecord,
-			s.record.Namespace, s.record.Name, s.namespace, model.RecordName)
+	next := p.Installation.DeepCopy()
+	if next.GroupVersionKind().Empty() {
+		next.SetGroupVersionKind(model.Installation().GroupVersionKind())
 	}
-	if bound := s.record.Labels[InstallationUIDLabel]; bound != string(s.uid) {
-		return fmt.Errorf("%w: record %s/%s is bound to %q, expected %q", ErrUIDMismatch,
-			s.namespace, model.RecordName, bound, s.uid)
+	if next.Object == nil {
+		next.Object = map[string]any{}
 	}
-	if len(s.baseline) > 0 && bytes.Equal(packed, s.baseline) {
-		return nil
+	status := map[string]any{}
+	if raw, ok := next.Object["status"]; ok && raw != nil {
+		current, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%w: installation %s status is not an object", ErrInvalidRecord, model.Name)
+		}
+		if current != nil {
+			status = current
+		}
+	}
+	status["reconciliation"] = checkpointMap
+	next.Object["status"] = status
+	if err := p.Client.Status().Update(ctx, next); err != nil {
+		return err
 	}
 
-	next := s.record.DeepCopy()
-	if next.Data == nil {
-		next.Data = map[string]string{}
+	*p.Installation = *next
+	if p.Status == nil {
+		p.Status = map[string]any{}
 	}
-	next.Data[StateKey] = base64.StdEncoding.EncodeToString(packed)
-	if err := s.client.Update(ctx, next); err != nil {
-		return fmt.Errorf("update journal %s/%s: %w", s.namespace, model.RecordName, err)
+	p.Status["reconciliation"] = runtime.DeepCopyJSON(checkpointMap)
+	p.Namespace = namespace
+	s.Namespace = namespace
+	s.Exists = true
+	s.baseline = append([]byte(nil), encoded...)
+	s.previousMoveRef = nextRef
+	if p.Installation.GetDeletionTimestamp() != nil {
+		state.Move = map[string]any{}
 	}
-	s.record = next
-	s.baseline = packed
 	return nil
+}
+
+func checkpointFromState(state *model.State, namespace string, moveRef *moveRefWire) checkpoint {
+	return checkpoint{
+		State:           state,
+		Namespace:       namespace,
+		MoveRef:         moveRef,
+		Release:         releaseToWire(state.Release),
+		Bindings:        bindingsToWire(state.Bindings),
+		Applied:         snapshotToWire(state.Applied),
+		AdoptionPending: model.AdoptionUnsettled(state.Adoption),
+	}
+}
+
+func stateFromWire(wire *checkpoint) (*model.State, error) {
+	if len(wire.Move) != 0 {
+		return nil, fmt.Errorf("%w: installation %s checkpoint must not persist move directly", ErrInvalidRecord, model.Name)
+	}
+	state := wire.State
+	state.Release = releaseFromWire(wire.Release)
+	state.Bindings = bindingsFromWire(wire.Bindings)
+	state.Applied = snapshotFromWire(wire.Applied)
+	preserveStateMaps(state)
+	return state, nil
+}
+
+func releaseToWire(bundle *model.Bundle) *releaseWire {
+	if bundle == nil {
+		return nil
+	}
+	wire := releaseWire(*bundle)
+	return &wire
+}
+
+func releaseFromWire(wire *releaseWire) *model.Bundle {
+	if wire == nil {
+		return nil
+	}
+	bundle := model.Bundle(*wire)
+	return &bundle
+}
+
+func snapshotToWire(snapshot *model.Snapshot) *snapshotWire {
+	if snapshot == nil {
+		return nil
+	}
+	return &snapshotWire{
+		Revision:         snapshot.Revision,
+		TopologyRevision: snapshot.TopologyRevision,
+		Config:           snapshot.Config,
+		ConfigHash:       snapshot.ConfigHash,
+		Bundle:           releaseToWire(&snapshot.Bundle),
+		Bindings:         bindingsToWire(snapshot.Bindings),
+		CompletedAt:      snapshot.CompletedAt.UTC(),
+		Generation:       snapshot.Generation,
+	}
+}
+
+func snapshotFromWire(wire *snapshotWire) *model.Snapshot {
+	if wire == nil {
+		return nil
+	}
+	snapshot := &model.Snapshot{
+		Revision:         wire.Revision,
+		TopologyRevision: wire.TopologyRevision,
+		Config:           wire.Config,
+		ConfigHash:       wire.ConfigHash,
+		Bindings:         bindingsFromWire(wire.Bindings),
+		CompletedAt:      wire.CompletedAt,
+		Generation:       wire.Generation,
+	}
+	if wire.Bundle != nil {
+		snapshot.Bundle = *releaseFromWire(wire.Bundle)
+	}
+	return snapshot
+}
+
+func bindingsToWire(bindings []model.Binding) []bindingWire {
+	if bindings == nil {
+		return nil
+	}
+	out := make([]bindingWire, len(bindings))
+	for i := range bindings {
+		out[i] = bindingWire(bindings[i])
+	}
+	return out
+}
+
+func bindingsFromWire(bindings []bindingWire) []model.Binding {
+	if bindings == nil {
+		return nil
+	}
+	out := make([]model.Binding, len(bindings))
+	for i := range bindings {
+		out[i] = model.Binding(bindings[i])
+	}
+	return out
+}
+
+func (ref *moveRefWire) validate() error {
+	if ref == nil {
+		return nil
+	}
+	if ref.Name == "" || ref.UID == "" || ref.Digest == "" {
+		return fmt.Errorf("%w: moveRef requires name, uid and digest", ErrInvalidRecord)
+	}
+	return nil
+}
+
+func (ref *moveRefWire) mapValue() map[string]any {
+	if ref == nil {
+		return nil
+	}
+	return map[string]any{"name": ref.Name, "uid": ref.UID, "digest": ref.Digest}
+}
+
+func moveRefFromMap(ref map[string]any) (*moveRefWire, error) {
+	if len(ref) == 0 {
+		return nil, nil
+	}
+	wire := &moveRefWire{}
+	for key, value := range ref {
+		text, ok := value.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: moveRef.%s must be a string", ErrInvalidRecord, key)
+		}
+		switch key {
+		case "name":
+			wire.Name = text
+		case "uid":
+			wire.UID = text
+		case "digest":
+			wire.Digest = text
+		default:
+			return nil, fmt.Errorf("%w: unknown moveRef field %q", ErrInvalidRecord, key)
+		}
+	}
+	if err := wire.validate(); err != nil {
+		return nil, err
+	}
+	return wire, nil
+}
+
+func validateState(state *model.State, uid types.UID) error {
+	if state.InstallationUID != uid {
+		return fmt.Errorf("%w: state belongs to %q, expected %q", ErrUIDMismatch, state.InstallationUID, uid)
+	}
+	for key, entry := range state.Inventory {
+		if entry.Kind == "Secret" && len(entry.Managed) != 0 {
+			return fmt.Errorf("%w: Secret inventory entry %s must not contain managed data", ErrInvalidRecord, key)
+		}
+	}
+	return nil
+}
+
+func preserveStateMaps(state *model.State) {
+	if state.Inventory == nil {
+		state.Inventory = map[string]model.Entry{}
+	}
+	if state.Source == nil {
+		state.Source = map[string]types.UID{}
+	}
+	if state.Bootstrap == nil {
+		state.Bootstrap = map[string]any{}
+	}
+	if state.Adoption == nil {
+		state.Adoption = map[string]any{}
+	}
+	if state.Upgrade == nil {
+		state.Upgrade = map[string]any{}
+	}
+	if state.Move == nil {
+		state.Move = map[string]any{}
+	}
+	if state.Progress == nil {
+		state.Progress = map[string]any{}
+	}
+	if state.Overrides == nil {
+		state.Overrides = map[string]any{}
+	}
+}
+
+func decodeCheckpointMap(encoded []byte) (map[string]any, error) {
+	result := map[string]any{}
+	if err := sigsjson.UnmarshalCaseSensitivePreserveInts(encoded, &result); err != nil {
+		return nil, fmt.Errorf("%w: decode installation %s checkpoint: %w", ErrInvalidRecord, model.Name, err)
+	}
+	return result, nil
+}
+
+// cloneJSONMap copies already-decoded JSON values; replacement checkpoints and
+// status isolates never contain Go values outside the JSON type set.
+func cloneJSONMap(source map[string]any) map[string]any {
+	if source == nil {
+		return nil
+	}
+	return runtime.DeepCopyJSON(source)
 }
 
 // Pack serializes an arbitrary JSON-compatible value into deterministic gzip data.
@@ -394,33 +629,4 @@ func Unpack(data []byte, v any) error {
 		return fmt.Errorf("decode json payload: %w", err)
 	}
 	return nil
-}
-
-func decodeRecord(record *corev1.ConfigMap, uid types.UID) (*model.State, error) {
-	location := record.Namespace + "/" + record.Name
-	bound, ok := record.Labels[InstallationUIDLabel]
-	if !ok || bound == "" {
-		return nil, fmt.Errorf("%w: %s has no installation UID label", ErrInvalidRecord, location)
-	}
-	if bound != string(uid) {
-		return nil, fmt.Errorf("%w: %s is bound to %q, expected %q", ErrUIDMismatch, location, bound, uid)
-	}
-
-	encoded, ok := record.Data[StateKey]
-	if !ok || encoded == "" {
-		return nil, fmt.Errorf("%w: %s has no %q data", ErrInvalidRecord, location, StateKey)
-	}
-	compressed, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("%w: decode %s %q: %w", ErrInvalidRecord, location, StateKey, err)
-	}
-	state := &model.State{}
-	if err := Unpack(compressed, state); err != nil {
-		return nil, fmt.Errorf("%w: unpack %s %q: %w", ErrInvalidRecord, location, StateKey, err)
-	}
-	if state.InstallationUID != uid {
-		return nil, fmt.Errorf("%w: %s contains installation UID %q, expected %q", ErrUIDMismatch,
-			location, state.InstallationUID, uid)
-	}
-	return state, nil
 }

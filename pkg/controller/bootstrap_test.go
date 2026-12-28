@@ -133,7 +133,7 @@ func TestPausedReleaseAllowsBootstrapAndQuietRetry(t *testing.T) {
 	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
 	run := func() {
 		t.Helper()
-		// Each pass starts a new leader with only the live objects and journal.
+		// Each pass starts a new leader with only the live objects and status checkpoint.
 		if _, err := New(c, contractBundle(), db).Reconcile(ctx, req); err != nil {
 			t.Fatal(err)
 		}
@@ -194,7 +194,7 @@ func TestPausedReleaseAllowsBootstrapAndQuietRetry(t *testing.T) {
 		t.Fatalf("missing repair: %v, UID %s", err, nat.UID)
 	}
 	for _, action := range writes {
-		if action != "update "+model.RecordName && action != "create "+key.Name {
+		if action != "create "+key.Name {
 			t.Fatalf("unrelated change on resume: %s", action)
 		}
 	}

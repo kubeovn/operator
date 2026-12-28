@@ -8,3 +8,5 @@
 /bundle.json
 /ovn-schemas/
 /hack/e2e/__pycache__/
+/.gocache/
+/.gocache-tmp/

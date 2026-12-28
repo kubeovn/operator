@@ -283,7 +283,7 @@ func prepareAndStartBinding(ctx context.Context, p *model.Pass, slot int, bindin
 		return false, fmt.Errorf("central slot %d startup requires persisted database identities", slot)
 	}
 	bootstrap := p.State.Bootstrap
-	startedKey := "started-" + model.SlotName(slot)
+	startedKey := fmt.Sprintf("startedCentral%d", slot)
 	started, _ := bootstrap[startedKey].(bool)
 	if !started {
 		host, err := inspectBindingHost(ctx, p, binding)

@@ -13,7 +13,7 @@ all: build
 
 build:
 	@mkdir -p $(dir $(BINARY))
-	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/kube-ovn-operator
+	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -buildvcs=false -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd
 
 test: unit-test
 
@@ -43,7 +43,7 @@ image: verify-bundle
 clean:
 	rm -rf bin
 
-# The API schema and CEL rules are the reviewed CRDs shipped in the Chart.
+# The API schema and CEL rules are the reviewed CRDs shipped in config/crd/bases and charts/kube-ovn-operator/crds.
 # Generate only the Go artifacts derived from the API definitions.
 CONTROLLER_GEN ?= controller-gen
 API_DIR := pkg/apis/operator/v1alpha1
@@ -64,3 +64,4 @@ test-integration:
 
 include makefiles/e2e.mk
 include makefiles/kind.mk
+include makefiles/olm.mk

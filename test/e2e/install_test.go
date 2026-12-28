@@ -69,7 +69,7 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 		gomega.Expect(f.Client.Create(ctx, fresh)).To(gomega.Succeed())
 
 		ready := waitReady(ctx)
-		installE2EAssertConverged(ready)
+		installE2EAssertConverged(ctx, ready)
 	})
 
 	ginkgo.It("publishes deterministic Central placement and verified database quorum", func(ctx ginkgo.SpecContext) {
@@ -242,10 +242,11 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 			gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, configMap)).To(gomega.Succeed())
 			gomega.Expect(installE2EControlledBy(configMap, current.UID)).To(gomega.BeTrue())
 		}
-		record := &corev1.ConfigMap{}
-		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "kube-ovn-operator-applied-config"}, record)).To(gomega.Succeed())
-		gomega.Expect(record.Labels).To(gomega.HaveKeyWithValue("operator.kubeovn.io/installation-uid", string(current.UID)))
-		gomega.Expect(record.Data["state"]).NotTo(gomega.BeEmpty())
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
+		reconciliation, _ := frameworkAssertReconciliationReady(ctx, current)
+		gomega.Expect(current.Status.Central).NotTo(gomega.BeNil())
+		gomega.Expect(current.Status.Central.Replicas).NotTo(gomega.BeNil())
+		installE2EAssertReconciliation(current, reconciliation, int(*current.Status.Central.Replicas))
 	})
 
 	ginkgo.It("keeps placement, member identities, and Central Pods stable across an Operator restart", func(ctx ginkgo.SpecContext) {
@@ -277,6 +278,14 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 		gomega.Expect(*after.Status.AppliedRevision).To(gomega.Equal(*before.Status.AppliedRevision))
 		gomega.Expect(after.Status.CurrentVersion).NotTo(gomega.BeNil())
 		gomega.Expect(*after.Status.CurrentVersion).To(gomega.Equal(*before.Status.CurrentVersion))
+		beforeReconciliation, _ := frameworkAssertReconciliationReady(ctx, before)
+		afterReconciliation, _ := frameworkAssertReconciliationReady(ctx, after)
+		gomega.Expect(afterReconciliation.Applied.Revision).To(gomega.Equal(beforeReconciliation.Applied.Revision))
+		gomega.Expect(afterReconciliation.Applied.TopologyRevision).To(gomega.Equal(beforeReconciliation.Applied.TopologyRevision))
+		gomega.Expect(afterReconciliation.Applied.ConfigHash).To(gomega.Equal(beforeReconciliation.Applied.ConfigHash))
+		gomega.Expect(afterReconciliation.Applied.Bindings).To(gomega.Equal(beforeReconciliation.Applied.Bindings))
+		gomega.Expect(afterReconciliation.Bindings).To(gomega.Equal(beforeReconciliation.Bindings))
+		frameworkAssertNoOperatorStateConfigMap(ctx, namespace)
 
 		membersAfter := &operatorv1.OVNCentralMemberList{}
 		gomega.Expect(f.Client.List(ctx, membersAfter)).To(gomega.Succeed())
@@ -384,7 +393,7 @@ func installE2ETLSEnabled(in *operatorv1.KubeOVNInstallation) bool {
 		*in.Spec.Config.Networking.TLS.Enabled
 }
 
-func installE2EAssertConverged(in *operatorv1.KubeOVNInstallation) {
+func installE2EAssertConverged(ctx context.Context, in *operatorv1.KubeOVNInstallation) {
 	ginkgo.GinkgoHelper()
 	gomega.Expect(in.Status.ObservedGeneration).NotTo(gomega.BeNil())
 	gomega.Expect(*in.Status.ObservedGeneration).To(gomega.Equal(in.Generation))
@@ -402,6 +411,45 @@ func installE2EAssertConverged(in *operatorv1.KubeOVNInstallation) {
 	gomega.Expect(conditionStatus(in, "CentralTopologyConsistent")).To(gomega.Equal(metav1.ConditionTrue))
 	installE2EExpectCondition(in, "Degraded", metav1.ConditionFalse)
 	installE2EExpectCondition(in, "Progressing", metav1.ConditionFalse)
+	gomega.Expect(in.Status.Central).NotTo(gomega.BeNil())
+	gomega.Expect(in.Status.Central.Replicas).NotTo(gomega.BeNil())
+	reconciliation, _ := frameworkAssertReconciliationReady(ctx, in)
+	installE2EAssertReconciliation(in, reconciliation, int(*in.Status.Central.Replicas))
+	frameworkAssertNoOperatorStateConfigMap(ctx, operandNamespace(ctx))
+}
+
+func installE2EAssertReconciliation(in *operatorv1.KubeOVNInstallation, reconciliation *frameworkReconciliation, replicas int) {
+	ginkgo.GinkgoHelper()
+	gomega.ExpectWithOffset(1, in.Status.Central).NotTo(gomega.BeNil())
+	gomega.ExpectWithOffset(1, in.Status.Central.TopologyRevision).NotTo(gomega.BeNil())
+	gomega.ExpectWithOffset(1, reconciliation.InstallationUID).To(gomega.Equal(string(in.UID)))
+	gomega.ExpectWithOffset(1, reconciliation.Applied.ConfigHash).To(gomega.Equal(*in.Status.AppliedConfigHash))
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Revision).To(gomega.Equal(*in.Status.AppliedRevision))
+	gomega.ExpectWithOffset(1, reconciliation.Applied.TopologyRevision).To(gomega.Equal(*in.Status.Central.TopologyRevision))
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.Version).To(gomega.Equal(*in.Status.CurrentVersion))
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.OperatorVersion).NotTo(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.TemplateRevision).NotTo(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.ProfileID).NotTo(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.Digests).NotTo(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Bindings).To(gomega.HaveLen(replicas))
+	gomega.ExpectWithOffset(1, reconciliation.Bindings).To(gomega.HaveLen(replicas))
+	for slot := range replicas {
+		binding := reconciliation.Applied.Bindings[slot]
+		gomega.ExpectWithOffset(1, binding.Node).NotTo(gomega.BeEmpty(), "binding %d node", slot)
+		gomega.ExpectWithOffset(1, binding.NodeUID).NotTo(gomega.BeEmpty(), "binding %d nodeUID", slot)
+		gomega.ExpectWithOffset(1, binding.Address).NotTo(gomega.BeEmpty(), "binding %d address", slot)
+		gomega.ExpectWithOffset(1, binding.StorageID).NotTo(gomega.BeEmpty(), "binding %d storageID", slot)
+		gomega.ExpectWithOffset(1, binding.StoragePath).NotTo(gomega.BeEmpty(), "binding %d storagePath", slot)
+		gomega.ExpectWithOffset(1, binding.NBCID).NotTo(gomega.BeEmpty(), "binding %d nbCID", slot)
+		gomega.ExpectWithOffset(1, binding.NBSID).NotTo(gomega.BeEmpty(), "binding %d nbSID", slot)
+		gomega.ExpectWithOffset(1, binding.SBCID).NotTo(gomega.BeEmpty(), "binding %d sbCID", slot)
+		gomega.ExpectWithOffset(1, binding.SBSID).NotTo(gomega.BeEmpty(), "binding %d sbSID", slot)
+	}
+	gomega.ExpectWithOffset(1, reconciliation.Inventory).NotTo(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, frameworkJSONFieldAbsent(reconciliation.Pending)).To(gomega.BeTrue())
+	gomega.ExpectWithOffset(1, frameworkJSONFieldAbsent(reconciliation.Cleanup)).To(gomega.BeTrue())
+	gomega.ExpectWithOffset(1, reconciliation.ActiveSlot).To(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, reconciliation.MoveRef).To(gomega.BeNil())
 }
 
 func installE2EExpectCondition(in *operatorv1.KubeOVNInstallation, name string, status metav1.ConditionStatus) {

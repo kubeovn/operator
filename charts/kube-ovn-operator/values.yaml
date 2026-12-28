@@ -9,12 +9,25 @@ operator:
   imagePullSecrets: []
   nodeSelector: {}
   resources: {}
-  tolerations: []
+  # Lets the host-network Operator schedule while Nodes are NotReady before a
+  # primary CNI exists. Replace the list to override it or set [] to clear it.
+  tolerations:
+    - key: node.kubernetes.io/not-ready
+      operator: Exists
+      effect: NoSchedule
   strategy:
     type: RollingUpdate
+    # Scale down the old ReplicaSet without waiting for a Ready surge Pod on a
+    # single eligible node. The replacement can be briefly Pending on port 8081
+    # (healthz/readyz) while the old host-network Pod terminates.
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
 
 cluster:
-  # Create KubeOVNInstallation/cluster once with a post-install hook.
+  # Create KubeOVNInstallation/cluster once as a post-install hook.
+  # The hook runs after ordinary resource submission, not after Pod readiness.
+  # Existing CRs are never replaced and the hook CR is not removed on uninstall.
   # This never templates Kube-OVN operand workloads.
   create: false
   spec: {}

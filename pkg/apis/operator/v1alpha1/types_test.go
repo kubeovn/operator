@@ -46,7 +46,7 @@ func testInstallationStatus() KubeOVNInstallationStatus {
 				ConfigHash:   ptr(strings.Repeat("e", 64)),
 			},
 			Phase:                ptr(AdoptionPhaseApplyingComponents),
-			PlanRef:              &AdoptionPlanReference{Namespace: "kube-system", Name: "adoption-plan", UID: types.UID("plan-uid")},
+			PlanHash:             ptr(strings.Repeat("f", 64)),
 			TargetVersion:        ptr("1.16.0"),
 			SourceImageDigest:    ptr("sha256:" + strings.Repeat("1", 64)),
 			TargetImageDigest:    ptr("sha256:" + strings.Repeat("2", 64)),

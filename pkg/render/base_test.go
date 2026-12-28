@@ -123,36 +123,64 @@ func TestBasePackagedNetworkCRDs(t *testing.T) {
 	}
 }
 
-func TestBasePackagesPolicyAPIsForANP(t *testing.T) {
+func TestBaseDoesNotRenderPolicyAPIs(t *testing.T) {
 	t.Parallel()
-	in := baseTestInput()
-	in.Config["features"] = map[string]any{"enableAnp": true}
-	served := map[string][]string{}
-	storage := map[string]string{}
-	for _, obj := range baseTestRender(t, in) {
-		crd, ok := obj.(*apiextv1.CustomResourceDefinition)
-		if !ok || crd.Spec.Group != "policy.networking.k8s.io" {
-			continue
+	for _, enabled := range []bool{false, true} {
+		name := "default"
+		if enabled {
+			name = "enableAnp"
 		}
-		for _, v := range crd.Spec.Versions {
-			if v.Served {
-				if v.Schema == nil || v.Schema.OpenAPIV3Schema == nil {
-					t.Fatalf("%s/%s has no schema", crd.Name, v.Name)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			in := baseTestInput()
+			if enabled {
+				in.Config["features"] = map[string]any{"enableAnp": true}
+			}
+			crds := map[string]bool{}
+			for _, object := range baseTestRender(t, in) {
+				crd, ok := object.(*apiextv1.CustomResourceDefinition)
+				if !ok {
+					continue
 				}
-				served[crd.Spec.Names.Kind] = append(served[crd.Spec.Names.Kind], v.Name)
+				if crd.Spec.Group != "kubeovn.io" {
+					t.Fatalf("Base rendered externally managed CRD %s in group %s", crd.Name, crd.Spec.Group)
+				}
+				crds[crd.Name] = true
 			}
-			if v.Storage {
-				storage[crd.Spec.Names.Kind] = v.Name
+			if len(crds) != len(baseTestCRDNames) {
+				t.Fatalf("CRD count = %d, want %d", len(crds), len(baseTestCRDNames))
 			}
+		})
+	}
+}
+
+func TestClusterNetworkPolicyCRDProvidesLegacyUpgradeTarget(t *testing.T) {
+	t.Parallel()
+	crd, err := render.ClusterNetworkPolicyCRD()
+	if err != nil {
+		t.Fatalf("ClusterNetworkPolicyCRD() error = %v", err)
+	}
+	if crd.Name != "clusternetworkpolicies.policy.networking.k8s.io" ||
+		crd.Spec.Group != "policy.networking.k8s.io" || crd.Spec.Names.Kind != "ClusterNetworkPolicy" {
+		t.Fatalf("ClusterNetworkPolicy CRD identity = %s %s/%s", crd.Name, crd.Spec.Group, crd.Spec.Names.Kind)
+	}
+	if crd.UID != "" || crd.ResourceVersion != "" {
+		t.Fatalf("ClusterNetworkPolicy CRD retained identity metadata: UID=%q RV=%q", crd.UID, crd.ResourceVersion)
+	}
+	versions := map[string]apiextv1.CustomResourceDefinitionVersion{}
+	for _, version := range crd.Spec.Versions {
+		if version.Schema == nil || version.Schema.OpenAPIV3Schema == nil {
+			t.Fatalf("%s/%s has no schema", crd.Name, version.Name)
 		}
+		versions[version.Name] = version
 	}
-	want := map[string][]string{
-		"AdminNetworkPolicy":         {"v1alpha1"},
-		"BaselineAdminNetworkPolicy": {"v1alpha1"},
-		"ClusterNetworkPolicy":       {"v1alpha2", "v1beta1"},
+	alpha, alphaOK := versions["v1alpha2"]
+	beta, betaOK := versions["v1beta1"]
+	if !alphaOK || !alpha.Served || alpha.Storage {
+		t.Fatalf("v1alpha2 version = %#v", alpha)
 	}
-	if !reflect.DeepEqual(served, want) || storage["ClusterNetworkPolicy"] != "v1beta1" {
-		t.Fatalf("policy APIs served = %v, storage = %v", served, storage)
+	if !betaOK || !beta.Served || !beta.Storage {
+		t.Fatalf("v1beta1 version = %#v", beta)
 	}
 }
 
@@ -546,6 +574,9 @@ func TestBaseRejectsInvalidInputs(t *testing.T) {
 		{name: "bad pull secret item", mutate: func(in *model.RenderInput) {
 			in.Config["image"].(map[string]any)["pullSecrets"] = []any{"ok", int64(2)}
 		}, wantErr: "image.pullSecrets[1] must be a string"},
+		{name: "bad ANP switch", mutate: func(in *model.RenderInput) {
+			in.Config["features"] = map[string]any{"enableAnp": "true"}
+		}, wantErr: "features.enableAnp must be a boolean"},
 	}
 	for _, test := range tests {
 		test := test

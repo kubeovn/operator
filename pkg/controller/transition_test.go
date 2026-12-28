@@ -40,7 +40,13 @@ func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			w.State.Applied = &model.Snapshot{Revision: 2, Bundle: w.Bundle, Config: cfg, ConfigHash: hash(cfg)}
+			bindings := []model.Binding{{
+				Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.10",
+				StorageID: "disk-a", StoragePath: "/var/lib/ovn",
+				NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid", Mode: "restart",
+			}}
+			w.State.Bindings = bindings
+			w.State.Applied = &model.Snapshot{Revision: 2, Bundle: w.Bundle, Config: cfg, ConfigHash: hash(cfg), Bindings: bindings}
 			if err := w.Save(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -62,6 +68,7 @@ func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
 			}
 			checkCondition(t, next.Status, "Degraded", "True", tc.reason)
 			checkCondition(t, next.Status, "Upgradeable", "False", tc.reason)
+			assertNoJournalConfigMaps(t, r.client)
 		})
 	}
 }
@@ -245,6 +252,7 @@ func TestAdoptionTransferPrecedesNativeWrites(t *testing.T) {
 	if err != nil || res.Reason != "UpgradePaused" || len(w.State.Inventory) != 0 {
 		t.Fatalf("paused takeover started dependencies: %+v %v", res, err)
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestTopologyIdentityAndQuorumDuringTransition(t *testing.T) {
@@ -366,6 +374,7 @@ func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
 	if err != nil || result.Reason != "UpgradePausePending" || str(restarted.State.Adoption, "lastCheckpoint") != "VerifyingMember" || updates != 1 || db.inspections != 1 {
 		t.Fatalf("repeated activation: %+v %v, updates=%d inspections=%d checkpoint=%v", result, err, updates, db.inspections, restarted.State.Adoption["lastCheckpoint"])
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestDeletionRequiresSettledIntentAndSuccessfulCleanup(t *testing.T) {
@@ -403,6 +412,7 @@ func TestDeletionRequiresSettledIntentAndSuccessfulCleanup(t *testing.T) {
 			t.Fatalf("%T after cleanup: %v", target, err)
 		}
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestUninstallConflictRetainsFinalizer(t *testing.T) {
@@ -429,4 +439,5 @@ func TestUninstallConflictRetainsFinalizer(t *testing.T) {
 	if reason != "CleanupBlocked" || len(current.GetFinalizers()) == 0 {
 		t.Fatalf("blocked uninstall: %v", current)
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }

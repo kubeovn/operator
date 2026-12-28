@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -80,25 +81,30 @@ func TestUnmanagedResolvesOnlyRecordedWrite(t *testing.T) {
 	if err := r.client.Update(ctx, install); err != nil {
 		t.Fatal(err)
 	}
-	journalUpdates := 0
+	statusUpdates := 0
 	r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, options ...client.UpdateOption) error {
-			if obj.GetName() != model.RecordName {
-				t.Fatalf("unexpected update %T", obj)
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if subResourceName != "status" || obj.GetName() != model.Name {
+				t.Fatalf("unexpected subresource update %s %T %s", subResourceName, obj, obj.GetName())
 			}
-			journalUpdates++
-			return c.Update(ctx, obj, options...)
+			statusUpdates++
+			return c.SubResource(subResourceName).Update(ctx, obj, opts...)
 		},
 	})
 	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
-	for range 2 {
-		if _, err := r.Reconcile(ctx, req); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if statusUpdates == 0 {
+		t.Fatal("resolving the recorded write did not persist a checkpoint")
+	}
+	statusUpdates = 0
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
 	}
 	next := openPass(t, r, installationFor(t, r.client))
-	if next.State.Pending != nil || len(next.State.Inventory) != 1 || journalUpdates != 1 {
-		t.Fatalf("pending %v, inventory %v, writes %d", next.State.Pending, next.State.Inventory, journalUpdates)
+	if next.State.Pending != nil || len(next.State.Inventory) != 1 || statusUpdates != 0 {
+		t.Fatalf("pending %v, inventory %v, writes %d", next.State.Pending, next.State.Inventory, statusUpdates)
 	}
 	checkCondition(t, next.Status, "ReconciliationPaused", "True", "ReconciliationPaused")
 	e := next.State.Inventory[model.Key("ConfigMap", o.Namespace, o.Name)]
@@ -112,9 +118,10 @@ func TestUnmanagedResolvesOnlyRecordedWrite(t *testing.T) {
 			t.Fatalf("Unmanaged writer allowed dispatch: %v", err)
 		}
 	}
-	if next.State.Pending != nil || journalUpdates != 1 {
+	if next.State.Pending != nil || statusUpdates != 0 {
 		t.Fatal("Unmanaged created another intent")
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestResolveRequiresProof(t *testing.T) {
@@ -174,14 +181,14 @@ func TestResolveRequiresProof(t *testing.T) {
 			if err := w.resolve(ctx); err == nil {
 				t.Fatal("unverified result accepted")
 			}
-			if w.State.Pending == nil || openPass(t, r, install).State.Pending == nil {
+			if w.State.Pending == nil || openPass(t, r, installationFor(t, r.client)).State.Pending == nil {
 				t.Fatal("lost unresolved intent")
 			}
 		})
 	}
 }
 
-func TestRejectedUpdateRecomputesAndNoopKeepsJournalVersion(t *testing.T) {
+func TestRejectedUpdateRecomputesAndNoopKeepsStatusVersion(t *testing.T) {
 	ctx := t.Context()
 	r, install := writerFixture(t)
 	w := openPass(t, r, install)
@@ -198,7 +205,7 @@ func TestRejectedUpdateRecomputesAndNoopKeepsJournalVersion(t *testing.T) {
 	if _, err := w.Ensure(ctx, desired); !apierrors.IsConflict(err) {
 		t.Fatalf("expected explicit conflict: %v", err)
 	}
-	next := openPass(t, r, install)
+	next := openPass(t, r, installationFor(t, r.client))
 	if next.State.Pending != nil {
 		t.Fatal("definitely rejected update still pending")
 	}
@@ -206,25 +213,23 @@ func TestRejectedUpdateRecomputesAndNoopKeepsJournalVersion(t *testing.T) {
 	if changed, err := next.Ensure(ctx, desired); err != nil || !changed {
 		t.Fatalf("retry: %v %v", changed, err)
 	}
-	key := client.ObjectKey{Name: model.RecordName, Namespace: w.Namespace}
-	before := &corev1.ConfigMap{}
-	if err := r.client.Get(ctx, key, before); err != nil {
-		t.Fatal(err)
-	}
-	next = openPass(t, r, install)
+	before := installationFor(t, r.client)
+	beforeCheckpoint := copyJSONMap(t, reconciliationFor(t, before))
+	next = openPass(t, r, before.DeepCopy())
 	if changed, err := next.Ensure(ctx, desired); err != nil || changed {
 		t.Fatalf("no-op: %v %v", changed, err)
 	}
 	if err := next.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
-	after := &corev1.ConfigMap{}
-	if err := r.client.Get(ctx, key, after); err != nil {
-		t.Fatal(err)
+	after := installationFor(t, r.client)
+	if before.GetResourceVersion() != after.GetResourceVersion() {
+		t.Fatal("no-op updated checkpoint status")
 	}
-	if before.ResourceVersion != after.ResourceVersion {
-		t.Fatal("no-op updated journal")
+	if !reflect.DeepEqual(reconciliationFor(t, after), beforeCheckpoint) {
+		t.Fatal("no-op changed status.reconciliation")
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestUnmanagedHoldsAmbiguousIntent(t *testing.T) {
@@ -240,24 +245,22 @@ func TestUnmanagedHoldsAmbiguousIntent(t *testing.T) {
 	if err := r.client.Update(ctx, install); err != nil {
 		t.Fatal(err)
 	}
-	key := client.ObjectKey{Name: model.RecordName, Namespace: w.Namespace}
-	record := &corev1.ConfigMap{}
-	if err := r.client.Get(ctx, key, record); err != nil {
-		t.Fatal(err)
-	}
-	before := record.ResourceVersion
+	before := installationFor(t, r.client)
+	beforeCheckpoint := copyJSONMap(t, reconciliationFor(t, before))
 	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}); !apierrors.IsNotFound(err) {
 		t.Fatalf("unknown create outcome: %v", err)
 	}
-	next := openPass(t, r, installationFor(t, r.client))
+	after := installationFor(t, r.client)
+	if !reflect.DeepEqual(reconciliationFor(t, after), beforeCheckpoint) {
+		t.Fatal("ambiguous result changed status.reconciliation")
+	}
+	next := openPass(t, r, after)
 	checkCondition(t, next.Status, "Degraded", "True", "RecoveryRequired")
 	checkCondition(t, next.Status, "ReconciliationPaused", "False", "")
-	if err := r.client.Get(ctx, key, record); err != nil {
-		t.Fatal(err)
+	if next.State.Pending == nil {
+		t.Fatal("ambiguous result cleared pending intent")
 	}
-	if next.State.Pending == nil || before != record.ResourceVersion {
-		t.Fatal("ambiguous result changed journal")
-	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestLostUpdateDeleteAndCASConflict(t *testing.T) {
@@ -281,13 +284,17 @@ func TestLostUpdateDeleteAndCASConflict(t *testing.T) {
 	if _, err := w.Ensure(ctx, o); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
-	next := openPass(t, r, install)
-	stale := openPass(t, r, install)
+	next := openPass(t, r, installationFor(t, r.client))
+	stale := openPass(t, r, installationFor(t, r.client))
 	if err := next.resolve(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := stale.resolve(ctx); !apierrors.IsConflict(err) || stale.State.Pending == nil {
 		t.Fatalf("expected CAS conflict with pending intact: %v", err)
+	}
+	persisted := openPass(t, r, installationFor(t, r.client))
+	if persisted.State.Pending != nil {
+		t.Fatalf("stale conflict restored pending intent: %+v", persisted.State.Pending)
 	}
 	e := next.State.Inventory[key]
 	var recovered corev1.ConfigMap
@@ -300,13 +307,14 @@ func TestLostUpdateDeleteAndCASConflict(t *testing.T) {
 	if err := r.client.Delete(ctx, o); err != nil {
 		t.Fatal(err)
 	}
-	next = openPass(t, r, install)
+	next = openPass(t, r, installationFor(t, r.client))
 	if err := next.resolve(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if next.State.Pending != nil || len(next.State.Inventory) > 0 {
 		t.Fatal("absence did not settle deletion")
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestAdoptedSelectorPersistsAcrossRecreation(t *testing.T) {
@@ -357,11 +365,28 @@ func TestCommitAdoptionKeepsPrivateEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := openPass(t, r, install)
+	planHash := strings.Repeat("d", 64)
+	plan := map[string]any{
+		"schemaVersion":     int64(1),
+		"installationUID":   string(w.UID),
+		"releaseName":       "network",
+		"releaseNamespace":  "store",
+		"helmRevision":      int64(2),
+		"sourceHash":        "source-hash",
+		"configHash":        "original-config-hash",
+		"sourceVersion":     "v1.16.21",
+		"targetVersion":     r.bundle.Version,
+		"sourceImageDigest": "sha256:" + strings.Repeat("e", 64),
+		"targetImageDigest": r.bundle.Digests["kubeovn"],
+		"largeInteger":      int64(9007199254740993),
+		"config":            map[string]any{"replicas": int64(1)},
+	}
+	originalPlan := copyJSONMap(t, plan)
 	a := map[string]any{
 		"releaseName": "network", "releaseNamespace": "store", "detectedVersion": "v1.18.0", "sourceImageDigest": r.bundle.Digests["kubeovn"],
 		"currentMember": "central-0", "reason": "CommitPending", "sourceHash": "hash", "accountPullSecrets": map[string]any{"controller": true},
 		"configImport": map[string]any{"phase": "Succeeded", "sourceHash": "hash", "configHash": "original", "helmRevision": int64(2), "private": "internal"},
-		"planRef":      map[string]any{"name": "plan", "namespace": "store", "uid": "uid", "other": "private"},
+		"planHash":     planHash, "plan": plan, "privateNote": "internal",
 	}
 	w.State.Adoption = a
 	w.State.Bindings = []model.Binding{{Node: "node", Address: "192.0.2.3"}}
@@ -373,24 +398,67 @@ func TestCommitAdoptionKeepsPrivateEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	a["configImport"].(map[string]any)["sourceHash"] = "changed"
+	plan["releaseName"] = "mutated"
+	plan["config"].(map[string]any)["replicas"] = int64(9)
 	if str(w.State.LastAdoption, "configImport", "sourceHash") != "hash" || str(w.Status, "adoption", "sourceImageDigest") != r.bundle.Digests["kubeovn"] || str(w.Status, "adoption", "driftSummary") != "summary" {
 		t.Fatal("evidence overwritten or aliased")
+	}
+	if str(w.State.LastAdoption, "planHash") != planHash || !reflect.DeepEqual(w.State.LastAdoption["plan"], originalPlan) {
+		t.Fatalf("LastAdoption lost or aliased historical plan: hash=%#v plan=%#v", w.State.LastAdoption["planHash"], w.State.LastAdoption["plan"])
 	}
 	if len(w.State.Source) != 0 || len(w.State.SharedTemplate) != 0 || len(w.State.Adoption) != 0 {
 		t.Fatal("temporary migration state retained")
 	}
-	for _, k := range []string{"reason", "currentMember", "sourceHash", "accountPullSecrets", "releaseName", "releaseNamespace"} {
+	publicAdoption, ok := w.Status["adoption"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing public adoption status: %#v", w.Status["adoption"])
+	}
+	assertPublicAdoptionWhitelist(t, publicAdoption)
+	for _, k := range []string{"reason", "currentMember", "sourceHash", "accountPullSecrets", "releaseName", "releaseNamespace", "plan", "planRef", "privateNote"} {
 		if section(w.Status, "adoption")[k] != nil {
 			t.Fatalf("leaked %s", k)
 		}
 	}
-	if str(w.Status, "adoption", "configImport", "private") != "" || str(w.Status, "adoption", "planRef", "other") != "" {
+	if str(w.Status, "adoption", "planHash") != planHash {
+		t.Fatalf("status.adoption.planHash = %#v, want %q", str(w.Status, "adoption", "planHash"), planHash)
+	}
+	if str(w.Status, "adoption", "configImport", "private") != "" {
 		t.Fatal("leaked nested evidence")
 	}
-	next := openPass(t, r, install)
+	checkpoint := reconciliationFor(t, installationFor(t, r.client))
+	lastAdoption, ok := checkpoint["lastAdoption"].(map[string]any)
+	if !ok || lastAdoption["planHash"] != planHash || !reflect.DeepEqual(lastAdoption["plan"], originalPlan) {
+		t.Fatalf("checkpoint lastAdoption = %#v, want historical plan once", checkpoint["lastAdoption"])
+	}
+	activeAdoption, _ := checkpoint["adoption"].(map[string]any)
+	if _, exists := activeAdoption["plan"]; exists {
+		t.Fatalf("checkpoint kept duplicate active plan: %#v", activeAdoption)
+	}
+	if _, exists := activeAdoption["planHash"]; exists {
+		t.Fatalf("checkpoint kept duplicate active planHash: %#v", activeAdoption)
+	}
+	if got := countJSONKey(checkpoint, "plan"); got != 1 {
+		t.Fatalf("checkpoint contains %d structured plans, want 1", got)
+	}
+	if got := countJSONKey(checkpoint, "planRef"); got != 0 {
+		t.Fatalf("checkpoint contains %d planRef fields, want 0", got)
+	}
+
+	next := openPass(t, r, installationFor(t, r.client))
 	projectSnapshot(next.Pass)
 	if !next.AccountPullSecrets["controller"] || str(next.Status, "adoption", "phase") != "Adopted" {
 		t.Fatal("lost adoption on restart")
+	}
+	if str(next.Status, "adoption", "planHash") != planHash || !reflect.DeepEqual(next.State.LastAdoption["plan"], originalPlan) {
+		t.Fatalf("restart lost historical plan or planHash: %#v", next.State.LastAdoption)
+	}
+	restartedAdoption, ok := next.Status["adoption"].(map[string]any)
+	if !ok {
+		t.Fatalf("restart missing public adoption status: %#v", next.Status["adoption"])
+	}
+	assertPublicAdoptionWhitelist(t, restartedAdoption)
+	if _, exists := restartedAdoption["plan"]; exists {
+		t.Fatal("restart exposed plan in public adoption status")
 	}
 	previous := next.Installation.GetResourceVersion()
 	res, err := clearAdoption(ctx, next.Pass)
@@ -404,6 +472,30 @@ func TestCommitAdoptionKeepsPrivateEvidence(t *testing.T) {
 	if str(saved.Object, "spec", "adoption", "mode") != "Disabled" || str(saved.Object, "status", "adoption", "phase") != "Adopted" {
 		t.Fatal("commit not published")
 	}
+	if str(saved.Object, "status", "adoption", "planHash") != planHash {
+		t.Fatalf("saved status.adoption.planHash = %#v, want %q", str(saved.Object, "status", "adoption", "planHash"), planHash)
+	}
+	savedAdoption := saved.Object["status"].(map[string]any)["adoption"].(map[string]any)
+	assertPublicAdoptionWhitelist(t, savedAdoption)
+	for _, key := range []string{"plan", "planRef"} {
+		if _, exists := savedAdoption[key]; exists {
+			t.Fatalf("saved public adoption status exposed %s: %#v", key, savedAdoption[key])
+		}
+	}
+	savedCheckpoint := reconciliationFor(t, saved)
+	savedLast, ok := savedCheckpoint["lastAdoption"].(map[string]any)
+	if !ok || savedLast["planHash"] != planHash || !reflect.DeepEqual(savedLast["plan"], originalPlan) {
+		t.Fatalf("saved lastAdoption = %#v, want historical plan", savedCheckpoint["lastAdoption"])
+	}
+	if active, ok := savedCheckpoint["adoption"].(map[string]any); ok {
+		if _, exists := active["plan"]; exists {
+			t.Fatalf("saved checkpoint duplicated active plan: %#v", active)
+		}
+	}
+	if got := countJSONKey(saved.Object["status"], "plan"); got != 1 {
+		t.Fatalf("saved status contains %d structured plans, want 1", got)
+	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestClearAdoptionHonorsEditedRequest(t *testing.T) {

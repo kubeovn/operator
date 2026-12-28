@@ -10,8 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -29,12 +27,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	operatorv1alpha1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 	"github.com/kubeovn/kube-ovn-operator/pkg/controller"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
@@ -658,49 +653,13 @@ func lifecycleEndpointMatches(slice *discoveryv1.EndpointSlice, pod *corev1.Pod)
 // installation, verifies a same-version configuration update, and checks that
 // steady-state reconciliation does not rewrite managed resources.
 func TestLiveLifecycle(t *testing.T) {
-	local := false
-	env := &envtest.Environment{
-		UseExistingCluster:    &local,
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "charts", "kube-ovn-operator", "crds")},
-		ErrorIfCRDPathMissing: true,
-	}
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		env.DownloadBinaryAssets = true
-		env.DownloadBinaryAssetsVersion = "1.34.1"
-		env.BinaryAssetsDirectory = filepath.Join("..", "..", "bin", "envtest")
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-	cfg.QPS = 100
-	cfg.Burst = 200
-
-	scheme := runtime.NewScheme()
-	if err = clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err = apiextensionsv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err = operatorv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	env := startTestEnvironment(t)
 	ctx := t.Context()
+	c := env.admin
 	createWorkflowObjects(ctx, t, c)
 	db := newLifecycleDatabase()
 	simulator := newLifecycleSimulator(c)
-	reconciler := controller.New(c, workflowBundle(), db)
+	reconciler := controller.New(env.operator, workflowBundle(), db)
 	request := reconcile.Request{NamespacedName: types.NamespacedName{Name: model.Name}}
 
 	driveLifecycle(ctx, t, reconciler, request, simulator, func(ctx context.Context) (bool, error) {
@@ -714,16 +673,16 @@ func TestLiveLifecycle(t *testing.T) {
 		t.Fatal("committed workloads have no Pod UIDs")
 	}
 
-	// A no-op pass must leave workload UIDs/resourceVersions and the journal untouched.
+	// A no-op pass must leave workload UIDs/resourceVersions and structured
+	// reconciliation state untouched.
 	before := captureWorkflowResources(ctx, c, t)
-	journalBefore := captureWorkflowJournal(ctx, c, t)
+	reconciliationBefore := runtime.DeepCopyJSON(installationReconciliation(t, getWorkflowInstallation(ctx, c, t)))
 	if _, err := reconciler.Reconcile(ctx, request); err != nil {
 		t.Fatalf("idempotent Reconcile() error = %v", err)
 	}
 	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, c, t), before)
-	if after := captureWorkflowJournal(ctx, c, t); after.ResourceVersion != journalBefore.ResourceVersion ||
-		!reflect.DeepEqual(after.Data, journalBefore.Data) {
-		t.Fatalf("idempotent reconciliation rewrote journal: before=%s after=%s", journalBefore.ResourceVersion, after.ResourceVersion)
+	if after := installationReconciliation(t, getWorkflowInstallation(ctx, c, t)); !reflect.DeepEqual(after, reconciliationBefore) {
+		t.Fatalf("idempotent reconciliation changed status.reconciliation:\n before=%#v\n after=%#v", reconciliationBefore, after)
 	}
 	lifecycleRequireReady(ctx, c, t, 1)
 
@@ -765,14 +724,13 @@ func TestLiveLifecycle(t *testing.T) {
 
 	// The updated revision must also remain stable when no desired state changes.
 	before = captureWorkflowResources(ctx, c, t)
-	journalBefore = captureWorkflowJournal(ctx, c, t)
+	reconciliationBefore = runtime.DeepCopyJSON(installationReconciliation(t, getWorkflowInstallation(ctx, c, t)))
 	if _, err := reconciler.Reconcile(ctx, request); err != nil {
 		t.Fatalf("post-update idempotent Reconcile() error = %v", err)
 	}
 	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, c, t), before)
-	if after := captureWorkflowJournal(ctx, c, t); after.ResourceVersion != journalBefore.ResourceVersion ||
-		!reflect.DeepEqual(after.Data, journalBefore.Data) {
-		t.Fatalf("post-update idempotent reconciliation rewrote journal: before=%s after=%s", journalBefore.ResourceVersion, after.ResourceVersion)
+	if after := installationReconciliation(t, getWorkflowInstallation(ctx, c, t)); !reflect.DeepEqual(after, reconciliationBefore) {
+		t.Fatalf("post-update idempotent reconciliation changed status.reconciliation:\n before=%#v\n after=%#v", reconciliationBefore, after)
 	}
 	lifecycleRequireReady(ctx, c, t, 2)
 
@@ -977,6 +935,18 @@ func lifecycleRevisionReady(ctx context.Context, c client.Client, revision int64
 	if err != nil || !found || got != revision {
 		return false, err
 	}
+	record, found, err := unstructured.NestedMap(installation.Object, "status", "reconciliation")
+	if err != nil || !found {
+		return false, err
+	}
+	applied, found, err := unstructured.NestedMap(record, "applied")
+	if err != nil || !found {
+		return false, err
+	}
+	structuredRevision, found, err := unstructured.NestedInt64(applied, "revision")
+	if err != nil || !found || structuredRevision != revision {
+		return false, err
+	}
 	return workflowConditionStatus(installation, "Available") == "True" &&
 		workflowConditionStatus(installation, "Progressing") == "False" &&
 		workflowConditionStatus(installation, "Degraded") == "False", nil
@@ -989,6 +959,7 @@ func lifecycleRequireReady(ctx context.Context, c client.Client, t *testing.T, r
 	if err != nil || !found || got != revision {
 		t.Fatalf("status.appliedRevision = %d found=%v err=%v, want %d", got, found, err, revision)
 	}
+	requireSettledReconciliation(t, installation, workflowNamespace, revision)
 	if version, _, _ := unstructured.NestedString(installation.Object, "status", "currentVersion"); version != workflowBundle().Version {
 		t.Fatalf("status.currentVersion = %q, want %q", version, workflowBundle().Version)
 	}
@@ -1007,6 +978,15 @@ func lifecycleRequireReady(ctx context.Context, c client.Client, t *testing.T, r
 	nodeIPs, found, err := unstructured.NestedStringSlice(installation.Object, "status", "central", "nodeIps")
 	if err != nil || !found || !reflect.DeepEqual(nodeIPs, []string{workflowNodeIP}) {
 		t.Fatalf("status.central.nodeIps = %#v found=%v err=%v", nodeIPs, found, err)
+	}
+	requirePolicyAPIsAbsent(t, c)
+	var controllerDeployment appsv1.Deployment
+	if err := c.Get(ctx, client.ObjectKey{Namespace: workflowNamespace, Name: "kube-ovn-controller"}, &controllerDeployment); err != nil {
+		t.Fatalf("read Controller Deployment: %v", err)
+	}
+	if !lifecycleContainerHasArg(&controllerDeployment, "--enable-anp=false") ||
+		lifecycleContainerHasArg(&controllerDeployment, "--enable-anp=true") {
+		t.Fatalf("default Controller Deployment args = %#v, want --enable-anp=false", lifecycleDeploymentArgs(&controllerDeployment))
 	}
 
 	member := model.Member()

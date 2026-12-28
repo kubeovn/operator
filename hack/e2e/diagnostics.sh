@@ -18,6 +18,7 @@ collect pods.txt get pods -A -o wide
 collect workloads.txt get deployments,daemonsets -A -o wide
 collect services.txt get services,endpointslices -A -o wide
 collect events.txt get events -A --sort-by=.metadata.creationTimestamp
+collect admission.txt get validatingadmissionpolicies,validatingadmissionpolicybindings -o wide
 collect installation.txt get kubeovninstallations.operator.kubeovn.io cluster -o jsonpath='{.status}'
 collect members.txt get ovncentralmembers.operator.kubeovn.io \
   -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.nodeName}{" "}{.status}{"\n"}{end}'

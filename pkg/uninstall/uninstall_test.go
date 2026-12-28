@@ -51,7 +51,6 @@ func (w *recordingWriter) Save(ctx context.Context) error {
 	if w.store == nil {
 		return nil
 	}
-	w.store.State = w.pass.State
 	return w.store.Save(ctx)
 }
 func (w *recordingWriter) Check(context.Context) error { return nil }
@@ -138,6 +137,41 @@ func installationForTest() *unstructured.Unstructured {
 	return obj
 }
 
+func liveInstallation(t *testing.T, c client.Client) *unstructured.Unstructured {
+	t.Helper()
+	obj := model.Installation()
+	if err := c.Get(t.Context(), client.ObjectKey{Name: model.Name}, obj); err != nil {
+		t.Fatalf("get Installation: %v", err)
+	}
+	return obj
+}
+
+func newTestClient(t *testing.T, install *unstructured.Unstructured, objects ...client.Object) client.Client {
+	t.Helper()
+	all := append([]client.Object{install}, objects...)
+	return fake.NewClientBuilder().
+		WithScheme(schemeForTest(t)).
+		WithStatusSubresource(install).
+		WithObjects(all...).
+		Build()
+}
+
+func assertNoOperatorStateConfigMap(t *testing.T, c client.Client) {
+	t.Helper()
+	configMaps := &corev1.ConfigMapList{}
+	if err := c.List(t.Context(), configMaps); err != nil {
+		t.Fatalf("list ConfigMaps: %v", err)
+	}
+	for _, configMap := range configMaps.Items {
+		if strings.HasPrefix(configMap.Name, "kube-ovn-operator-applied-config") ||
+			strings.HasPrefix(configMap.Name, "kube-ovn-operator-plan-") ||
+			configMap.Labels["operator.kubeovn.io/adoption-plan"] == "true" ||
+			configMap.Data["plan.json"] != "" {
+			t.Fatalf("operator state ConfigMap %s/%s exists", configMap.Namespace, configMap.Name)
+		}
+	}
+}
+
 func ownedMeta(namespace, name string, uid types.UID) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Namespace:       namespace,
@@ -159,19 +193,28 @@ func inventoryFor(entries ...model.Entry) map[string]model.Entry {
 	return inventory
 }
 
-func newPass(install *unstructured.Unstructured, c client.Client, entries map[string]model.Entry) (*model.Pass, *recordingWriter) {
+func newPass(t *testing.T, install *unstructured.Unstructured, c client.Client, entries map[string]model.Entry) (*model.Pass, *recordingWriter) {
+	t.Helper()
 	p := &model.Pass{
-		RenderInput:  model.RenderInput{Namespace: testNamespace, UID: "installation-a"},
+		RenderInput:  model.RenderInput{Namespace: testNamespace, UID: install.GetUID()},
 		Installation: install,
 		Client:       c,
-		State:        model.NewState("installation-a"),
 		Status:       map[string]any{},
 		Managed:      true,
 	}
-	p.State.Inventory = entries
-	p.State.Bindings = []model.Binding{{Node: "node-a", NodeUID: "node-uid-a", StorageID: "disk-a", Address: "10.0.0.11"}}
+	store, err := journal.Open(t.Context(), p)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	p.State = store.State
+	if entries != nil {
+		p.State.Inventory = entries
+	}
+	if len(p.State.Bindings) == 0 {
+		p.State.Bindings = []model.Binding{{Node: "node-a", NodeUID: "node-uid-a", StorageID: "disk-a", Address: "10.0.0.11"}}
+	}
 	p.Bindings = p.State.Bindings
-	w := &recordingWriter{client: c, pass: p, fail: map[string]error{}}
+	w := &recordingWriter{client: c, pass: p, fail: map[string]error{}, store: store}
 	p.Writer = w
 	return p, w
 }
@@ -195,7 +238,7 @@ func TestReconcileRemovesVerifiedInventoryInDependencyOrder(t *testing.T) {
 		memberForTest("central-0", "uid-member"),
 		&apiextv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "vpcs.kubeovn.io", UID: "uid-crd"}},
 	}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(objects...).Build()
+	c := newTestClient(t, install, objects...)
 	entries := inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-controller", "uid-controller"),
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-monitor", "uid-monitor"),
@@ -217,7 +260,7 @@ func TestReconcileRemovesVerifiedInventoryInDependencyOrder(t *testing.T) {
 	crdEntry := entries[crdKey]
 	crdEntry.Retain = true
 	entries[crdKey] = crdEntry
-	p, writer := newPass(install, c, entries)
+	p, writer := newPass(t, install, c, entries)
 	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Clean: false, Idle: true}}}
 	p.DB = db
 
@@ -266,19 +309,20 @@ func memberForTest(name string, uid types.UID) *operatorv1alpha1.OVNCentralMembe
 
 func TestReconcileWaitsForCentralProcessesBeforeRemovingCNI(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(
+	install := installationForTest()
+	c := newTestClient(t, install,
 		&appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-controller", "uid-controller")},
 		&appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-central")},
 		&appsv1.DaemonSet{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-cni", "uid-cni")},
 		&corev1.Service{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-service")},
-	).Build()
+	)
 	entries := inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-controller", "uid-controller"),
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 		entry("v1", "Service", testNamespace, "ovn-central1", "uid-service"),
 	)
-	p, writer := newPass(installationForTest(), c, entries)
+	p, writer := newPass(t, install, c, entries)
 	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: false}}}
 	p.DB = db
 
@@ -311,16 +355,12 @@ func TestReconcilePersistsCleanupPlanAcrossRestart(t *testing.T) {
 	ctx := t.Context()
 	central := &appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-central")}
 	cni := &appsv1.DaemonSet{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-cni", "uid-cni")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(central, cni).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, central, cni)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	store, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writer.store = store
 	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: false}}}
 	p.DB = db
 
@@ -334,16 +374,12 @@ func TestReconcilePersistsCleanupPlanAcrossRestart(t *testing.T) {
 	if writer.saves == 0 {
 		t.Fatal("cleanup plan was not persisted before mutation")
 	}
-
-	restored, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
+	if _, found, err := unstructured.NestedMap(liveInstallation(t, c).Object, "status", "reconciliation"); err != nil || !found {
+		t.Fatalf("cleanup checkpoint missing from Installation status: found=%v err=%v", found, err)
 	}
-	p, writer = newPass(installationForTest(), c, nil)
-	p.State = restored.State
-	p.Bindings = p.State.Bindings
-	writer.pass = p
-	writer.store = restored
+	assertNoOperatorStateConfigMap(t, c)
+
+	p, writer = newPass(t, liveInstallation(t, c), c, nil)
 	writer.saves = 0
 	db.calls = 0
 	p.DB = db
@@ -371,19 +407,15 @@ func TestReconcilePersistsCleanupPlanAcrossRestart(t *testing.T) {
 
 func TestReconcileResumesAfterCentralCheckpointWithoutObserver(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(
+	install := installationForTest()
+	c := newTestClient(t, install,
 		&appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-central")},
 		&appsv1.DaemonSet{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-cni", "uid-cni")},
-	).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	store, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writer.store = store
 	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: true}}}
 	p.DB = db
 	writer.fail[model.Key("DaemonSet", testNamespace, "kube-ovn-cni")] = errors.New("stop after Central checkpoint")
@@ -402,18 +434,10 @@ func TestReconcileResumesAfterCentralCheckpointWithoutObserver(t *testing.T) {
 
 	// Central hostPID helpers may disappear after their verification. A new
 	// process must resume at CNI without consulting the Central observer again.
-	restored, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
+	p, _ = newPass(t, liveInstallation(t, c), c, nil)
+	if p.State.Cleanup == nil || p.State.Cleanup.NextStage != stageCNI {
+		t.Fatalf("restored cleanup checkpoint = %#v", p.State.Cleanup)
 	}
-	if restored.State.Cleanup == nil || restored.State.Cleanup.NextStage != stageCNI {
-		t.Fatalf("restored cleanup checkpoint = %#v", restored.State.Cleanup)
-	}
-	p, writer = newPass(installationForTest(), c, nil)
-	p.State = restored.State
-	p.Bindings = p.State.Bindings
-	writer.pass = p
-	writer.store = restored
 	result, err = Reconcile(ctx, p)
 	if err != nil || !result.Done {
 		t.Fatalf("resume result=%+v err=%v", result, err)
@@ -423,26 +447,22 @@ func TestReconcileResumesAfterCentralCheckpointWithoutObserver(t *testing.T) {
 
 func TestReconcileBlocksNextStageWhenCheckpointCannotPersist(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(
+	install := installationForTest()
+	c := newTestClient(t, install,
 		&appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-central")},
 		&appsv1.DaemonSet{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-cni", "uid-cni")},
-	).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	store, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writer.store = store
 	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: true}}}
 	p.DB = db
-	writer.saveErr = errors.New("journal unavailable")
+	writer.saveErr = errors.New("checkpoint unavailable")
 	writer.failSaveCalls = []int{2}
 
 	result, err := Reconcile(ctx, p)
-	if err == nil || !strings.Contains(err.Error(), "journal unavailable") {
+	if err == nil || !strings.Contains(err.Error(), "checkpoint unavailable") {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	if result.Reason != "CleanupBlocked" || p.State.Cleanup == nil || p.State.Cleanup.NextStage != stageCentral {
@@ -454,18 +474,10 @@ func TestReconcileBlocksNextStageWhenCheckpointCannotPersist(t *testing.T) {
 	assertNotExists(t, c, &appsv1.Deployment{}, testNamespace, "ovn-central1")
 	assertExists(t, c, &appsv1.DaemonSet{}, testNamespace, "kube-ovn-cni")
 
-	restored, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
+	p, _ = newPass(t, liveInstallation(t, c), c, nil)
+	if p.State.Cleanup == nil || p.State.Cleanup.NextStage != stageCentral {
+		t.Fatalf("persisted cleanup checkpoint = %#v", p.State.Cleanup)
 	}
-	if restored.State.Cleanup == nil || restored.State.Cleanup.NextStage != stageCentral {
-		t.Fatalf("persisted cleanup checkpoint = %#v", restored.State.Cleanup)
-	}
-	p, writer = newPass(installationForTest(), c, nil)
-	p.State = restored.State
-	p.Bindings = p.State.Bindings
-	writer.pass = p
-	writer.store = restored
 	p.DB = db
 	result, err = Reconcile(ctx, p)
 	if err != nil || !result.Done || db.calls != 2 {
@@ -476,11 +488,12 @@ func TestReconcileBlocksNextStageWhenCheckpointCannotPersist(t *testing.T) {
 
 func TestReconcileRetainsCleanupPlanAcrossPasses(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(
+	install := installationForTest()
+	c := newTestClient(t, install,
 		&appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-central")},
 		&appsv1.DaemonSet{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-cni", "uid-cni")},
-	).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
@@ -523,8 +536,9 @@ func TestReconcileRetainsWorkloadEvidenceAcrossPasses(t *testing.T) {
 	}}
 	tenantPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "tenant-pod", UID: "uid-tenant"}}
 	monitor := &appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-monitor", "uid-monitor")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(controller, replicaSet, ownedPod, tenantPod, monitor).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, controller, replicaSet, ownedPod, tenantPod, monitor)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-controller", "uid-controller"),
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-monitor", "uid-monitor"),
 	))
@@ -571,16 +585,12 @@ func TestReconcileRetainsReplicaSetEvidenceAfterCollectionAndRestart(t *testing.
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: replicaSet.Name, UID: "uid-other-rs", Controller: ptr(true)}},
 	}}
 	monitor := &appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-monitor", "uid-monitor")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(controller, replicaSet, ownedPod, foreignPod, monitor).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, controller, replicaSet, ownedPod, foreignPod, monitor)
+	p, _ := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-controller", "uid-controller"),
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-monitor", "uid-monitor"),
 	))
-	store, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writer.store = store
 
 	result, err := Reconcile(ctx, p)
 	if err != nil || result.Done || result.Reason != "WaitingForPodExit" {
@@ -595,15 +605,7 @@ func TestReconcileRetainsReplicaSetEvidenceAfterCollectionAndRestart(t *testing.
 	if err := c.Delete(ctx, replicaSet); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := journal.Open(ctx, c, testNamespace, p.UID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, writer = newPass(installationForTest(), c, nil)
-	p.State = restored.State
-	p.Bindings = p.State.Bindings
-	writer.pass = p
-	writer.store = restored
+	p, _ = newPass(t, liveInstallation(t, c), c, nil)
 	result, err = Reconcile(ctx, p)
 	if err != nil || result.Done || result.Reason != "WaitingForPodExit" {
 		t.Fatalf("restored pass result=%+v err=%v", result, err)
@@ -636,8 +638,9 @@ func TestReconcileRetainsCronJobEvidenceAfterJobCollection(t *testing.T) {
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: ptr(true)}},
 	}}
 	tenantPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "tenant-pod", UID: "uid-tenant"}}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(cronJob, job, ownedPod, tenantPod).Build()
-	p, _ := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, cronJob, job, ownedPod, tenantPod)
+	p, _ := newPass(t, install, c, inventoryFor(
 		entry("batch/v1", "CronJob", testNamespace, "periodic-cleanup", "uid-cronjob"),
 	))
 
@@ -673,15 +676,16 @@ func TestReconcileSavesWorkloadOwnersBeforeDeletingParent(t *testing.T) {
 		Namespace: testNamespace, Name: "controller-pod", UID: "uid-owned-pod",
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: replicaSet.Name, UID: replicaSet.UID, Controller: ptr(true)}},
 	}}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(controller, replicaSet, ownedPod).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, controller, replicaSet, ownedPod)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-controller", "uid-controller"),
 	))
-	writer.saveErr = errors.New("journal unavailable")
+	writer.saveErr = errors.New("checkpoint unavailable")
 	writer.failSaveCalls = []int{2}
 
 	result, err := Reconcile(ctx, p)
-	if err == nil || !strings.Contains(err.Error(), "journal unavailable") {
+	if err == nil || !strings.Contains(err.Error(), "checkpoint unavailable") {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	if len(writer.actions) != 0 || p.State.Cleanup == nil || len(p.State.Cleanup.WorkloadOwners) != 0 {
@@ -701,18 +705,19 @@ func TestReconcileSavesWorkloadOwnersBeforeDeletingParent(t *testing.T) {
 
 func TestReconcileDoesNotDeleteWhenCleanupPlanCannotPersist(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(
+	install := installationForTest()
+	c := newTestClient(t, install,
 		&appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-central")},
 		&appsv1.DaemonSet{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-cni", "uid-cni")},
-	).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	writer.saveErr = errors.New("journal unavailable")
+	writer.saveErr = errors.New("checkpoint unavailable")
 
 	result, err := Reconcile(ctx, p)
-	if err == nil || !strings.Contains(err.Error(), "journal unavailable") {
+	if err == nil || !strings.Contains(err.Error(), "checkpoint unavailable") {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	if result.Reason != "CleanupBlocked" || len(writer.actions) != 0 || p.State.Cleanup != nil {
@@ -735,8 +740,9 @@ func TestReconcileWaitsForOwnedPodsAndIgnoresTenantPods(t *testing.T) {
 	}}
 	tenantPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "tenant-pod", UID: "uid-tenant"}}
 	monitor := &appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-monitor", "uid-monitor")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(controller, replicaSet, ownedPod, tenantPod, monitor).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, controller, replicaSet, ownedPod, tenantPod, monitor)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-controller", "uid-controller"),
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-monitor", "uid-monitor"),
 	))
@@ -773,7 +779,8 @@ func TestReconcileWaitsForOwnedPodsAndIgnoresTenantPods(t *testing.T) {
 func TestReconcileBlocksOnForeignUIDAndResumesAfterCorrection(t *testing.T) {
 	ctx := t.Context()
 	service := &corev1.Service{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-service")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(service, memberForTest("central-0", "uid-member")).Build()
+	install := installationForTest()
+	c := newTestClient(t, install, service, memberForTest("central-0", "uid-member"))
 	entries := inventoryFor(
 		entry("v1", "Service", testNamespace, "ovn-central1", "uid-service"),
 		entry(model.APIVersion, "OVNCentralMember", "", "central-0", "uid-member"),
@@ -793,7 +800,7 @@ func TestReconcileBlocksOnForeignUIDAndResumesAfterCorrection(t *testing.T) {
 	if err := c.Create(ctx, foreign); err != nil {
 		t.Fatal(err)
 	}
-	p, writer := newPass(installationForTest(), c, entries)
+	p, writer := newPass(t, install, c, entries)
 
 	result, err := Reconcile(ctx, p)
 	if err == nil || !strings.Contains(err.Error(), "UID changed") {
@@ -827,8 +834,9 @@ func TestReconcileRejectsOwnershipConflictBeforeWriter(t *testing.T) {
 		Namespace: testNamespace, Name: "ovn-central1", UID: "uid-service",
 		OwnerReferences: []metav1.OwnerReference{model.Owner("someone-else")},
 	}}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(service).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, service)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("v1", "Service", testNamespace, "ovn-central1", "uid-service"),
 	))
 
@@ -849,11 +857,12 @@ func TestReconcilePreservesHelmHistoryAndRetainedObjects(t *testing.T) {
 		Namespace: testNamespace, Name: "sh.helm.release.v1.kube-ovn.v1", UID: "uid-helm",
 		Labels: map[string]string{"owner": "helm", "name": "kube-ovn", "status": "deployed"},
 	}, Type: "helm.sh/release.v1"}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(helm).Build()
+	install := installationForTest()
+	c := newTestClient(t, install, helm)
 	keep := entry("v1", "Secret", testNamespace, helm.Name, helm.UID)
 	retained := entry("v1", "Namespace", "", testNamespace, "uid-namespace")
 	retained.Retain = true
-	p, writer := newPass(installationForTest(), c, inventoryFor(keep, retained))
+	p, writer := newPass(t, install, c, inventoryFor(keep, retained))
 
 	result, err := Reconcile(ctx, p)
 	if err != nil || !result.Done {
@@ -869,12 +878,13 @@ func TestReconcilePreservesHelmHistoryAndRetainedObjects(t *testing.T) {
 func TestReconcileReturnsDeleteFailureAndResumes(t *testing.T) {
 	ctx := t.Context()
 	service := &corev1.Service{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-service")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(service).Build()
+	install := installationForTest()
+	c := newTestClient(t, install, service)
 	entries := inventoryFor(
 		entry("v1", "Service", testNamespace, "ovn-central1", "uid-service"),
 		entry(model.APIVersion, "OVNCentralMember", "", "central-0", "uid-member"),
 	)
-	p, writer := newPass(installationForTest(), c, entries)
+	p, writer := newPass(t, install, c, entries)
 	key := model.Key("Service", testNamespace, "ovn-central1")
 	writer.fail[key] = errors.New("api unavailable")
 
@@ -894,8 +904,9 @@ func TestReconcileReturnsDeleteFailureAndResumes(t *testing.T) {
 func TestReconcileReportsDatabaseInspectionFailure(t *testing.T) {
 	ctx := t.Context()
 	central := &appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-central")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(central).Build()
-	p, _ := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, central)
+	p, _ := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 	))
 	p.DB = &databaseStub{err: errors.New("host unreachable")}
@@ -911,8 +922,9 @@ func TestReconcileUsesRecordedUIDsAndHandlesFinalizingDelete(t *testing.T) {
 	ctx := t.Context()
 	deployment := &appsv1.Deployment{ObjectMeta: ownedMeta(testNamespace, "kube-ovn-controller", "uid-controller")}
 	deployment.Finalizers = []string{"external.example.com/hold"}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(deployment).Build()
-	p, writer := newPass(installationForTest(), c, inventoryFor(
+	install := installationForTest()
+	c := newTestClient(t, install, deployment)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("apps/v1", "Deployment", testNamespace, "kube-ovn-controller", "uid-controller"),
 	))
 	writer.keepPending = true
@@ -941,8 +953,8 @@ func TestReconcileNoopsWithoutDeletionTimestamp(t *testing.T) {
 	install := installationForTest()
 	install.SetDeletionTimestamp(nil)
 	service := &corev1.Service{ObjectMeta: ownedMeta(testNamespace, "ovn-central1", "uid-service")}
-	c := fake.NewClientBuilder().WithScheme(schemeForTest(t)).WithObjects(service).Build()
-	p, writer := newPass(install, c, inventoryFor(
+	c := newTestClient(t, install, service)
+	p, writer := newPass(t, install, c, inventoryFor(
 		entry("v1", "Service", testNamespace, "ovn-central1", "uid-service"),
 	))
 	result, err := Reconcile(ctx, p)

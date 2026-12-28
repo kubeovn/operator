@@ -183,8 +183,21 @@ class KindWorkflow(unittest.TestCase):
         self.failure = "install"
         with self.assertRaises(subprocess.CalledProcessError):
             kind.main("run")
-        self.assertEqual(self.suites, ["management", "install"])
+        self.assertEqual(self.suites, ["install"])
         self.assertEqual(self.events[-2:], ["diagnostics.sh", "delete cluster"])
+
+    def test_default_install_flow_starts_with_install(self):
+        kind.main("run")
+        self.assertEqual(self.suites, ["install", "smoke", "admission", "network"])
+        self.assertNotIn("management", self.suites)
+        self.assertEqual(self.events.count("install.sh"), 1)
+
+    def test_management_flow_is_independent(self):
+        os.environ["KIND_SUITE"] = "management"
+        kind.main("run")
+        self.assertEqual(self.suites, ["management", "blocked"])
+        self.assertNotIn("install", self.suites)
+        self.assertEqual(self.events.count("install.sh"), 1)
 
     def test_load_exact_images_and_preserve_failure(self):
         for name, body in {
@@ -259,39 +272,145 @@ class KindWorkflow(unittest.TestCase):
                     kind.settings(suite)
         self.assertEqual(kind.settings("smoke")["KIND_NODES"], "1")
 
-    def test_install_waits_for_any_ready_webhook_endpoint(self):
-        for name, body in {
-            "helm": "exit 0",
-            "kubectl": """
+    def install_scripts(self, state):
+        self.base.mkdir(exist_ok=True)
+        state.mkdir(exist_ok=True)
+        scripts = {
+            "helm": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HELM_LOG\"\nexit \"${HELM_EXIT:-0}\"\n",
+            "kubectl": """#!/bin/sh
+printf '%s\\n' "$*" >> "$KUBECTL_LOG"
 case " $* " in
-  *" wait "*) exit 0 ;;
-  *" --request-timeout=1m2.5s get endpointslices -l kubernetes.io/service-name=operator-webhook --watch --output-watch-events "*)
-    printf '%s' "$WATCH_EVENTS"
-    exit "$WATCH_EXIT"
-    ;;
-  *) exit 90 ;;
+  *" wait --for=condition=Established "*)
+    exit "${WAIT_EXIT:-0}" ;;
+  *" get validatingadmissionpolicy/"*|*" get validatingadmissionpolicybinding/"*)
+    case " $* " in
+      *"${MISSING_RESOURCE:-unmatched}"*) exit 1 ;;
+    esac
+    exit 0 ;;
+  *" create --dry-run=server -f - "*)
+    cat > "$PROBE_MANIFEST"
+    printf '%s' "${DRY_RUN_OUTPUT:-}"
+    exit "${DRY_RUN_EXIT:-1}" ;;
+  *) echo "unexpected kubectl: $*" >&2; exit 90 ;;
 esac
 """,
-        }.items():
+        }
+        for name, body in scripts.items():
             command = self.base / name
-            command.write_text("#!/bin/sh\n" + body + "\n")
+            command.write_text(body)
             command.chmod(0o700)
-        env = dict(PATH=f"{self.base}:{Path(kind.sys.executable).parent}", E2E_OPERATOR_NAMESPACE="management",
-                   E2E_OPERATOR_NAME="operator", KUBECONFIG="fixture", E2E_CONTEXT="kind-lab",
-                   E2E_CHART_PATH="chart", KIND_STATE_DIR=str(self.base), E2E_TIMEOUT="1m2.5s")
+        log = state / "kubectl.log"
+        helm_log = state / "helm.log"
+        probe = state / "probe.yaml"
+        env = dict(
+            PATH=f"{self.base}:{Path(kind.sys.executable).parent}:/usr/bin:/bin",
+            E2E_OPERATOR_NAMESPACE="management", E2E_OPERATOR_NAME="operator",
+            KUBECONFIG="fixture", E2E_CONTEXT="kind-lab", E2E_CHART_PATH="chart",
+            KIND_STATE_DIR=str(state), E2E_TIMEOUT="1m2.5s",
+            HELM_LOG=str(helm_log), KUBECTL_LOG=str(log),
+            PROBE_MANIFEST=str(probe),
+        )
+        return env, log, probe, helm_log
 
-        for events, watch_exit, expected in [
-            ("", 0, 1),
-            ("ADDED \n", 0, 1),
-            ("ADDED false\nDELETED true\n", 0, 1),
-            ("ADDED \nADDED false\nMODIFIED false true\n", 0, 0),
-            ("ADDED true\n", 0, 0),
-            ("", 7, 7),
+    def test_install_submits_without_wait_and_checks_native_admission(self):
+        state = self.base / "state"
+        env, log, probe, helm_log = self.install_scripts(state)
+        denial = (
+            'Error from server (Forbidden): error when creating "STDIN": '
+            'kubeovninstallations.operator.kubeovn.io "cluster" is forbidden: '
+            "ValidatingAdmissionPolicy 'kube-ovn-operator-installation' with binding "
+            "'kube-ovn-operator-installation' denied request: ConfigImportRequired: "
+            "Adopt CREATE must omit spec.config\n"
+        )
+        result = subprocess.run(
+            ["/bin/bash", kind.SCRIPTS / "install.sh"],
+            env=dict(env, DRY_RUN_OUTPUT=denial, DRY_RUN_EXIT="1"),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helm_log = helm_log.read_text().strip()
+        self.assertEqual(
+            helm_log,
+            f"install operator chart --namespace management --create-namespace "
+            f"--kubeconfig fixture --kube-context kind-lab -f {state}/operator.json "
+            f"--timeout 1m2.5s",
+        )
+        helm_args = helm_log.split()
+        for flag in ("--wait", "--wait-for-jobs", "--atomic", "--rollback-on-failure"):
+            self.assertNotIn(flag, helm_args)
+        calls = log.read_text().splitlines()
+        self.assertTrue(any("wait --for=condition=Established" in call for call in calls))
+        for policy in (
+            "kube-ovn-operator-installation", "kube-ovn-operator-member",
+            "kube-ovn-operator-member-delete",
+            "kube-ovn-operator-status", "kube-ovn-operator-network-warning",
+        ):
+            for kind_name in ("validatingadmissionpolicy", "validatingadmissionpolicybinding"):
+                self.assertTrue(any(f"get {kind_name}/{policy} -o name" in call for call in calls), calls)
+        creates = [call for call in calls if " create " in call]
+        self.assertEqual(len(creates), 1, calls)
+        self.assertIn("create --dry-run=server -f -", creates[0])
+        self.assertFalse(any(word in " ".join(calls) for word in (" delete ", " apply ", " patch ")))
+        manifest = probe.read_text()
+        self.assertIn("kind: KubeOVNInstallation", manifest)
+        self.assertIn("name: cluster", manifest)
+        self.assertIn("mode: Adopt", manifest)
+        self.assertIn("config: {}", manifest)
+        joined = " ".join(calls)
+        for readiness in (
+            "rollout status", "wait --for=condition=Available", "wait --for=condition=Ready",
+            "get deployment", "get deployments", "get pods", "get pod",
+        ):
+            self.assertNotIn(readiness, joined)
+
+    def test_install_rejects_missing_policy_or_binding(self):
+        denial = (
+            'Error from server (Forbidden): kube-ovn-operator-installation '
+            "denied request: ConfigImportRequired\n"
+        )
+        for missing in (
+            "validatingadmissionpolicy/kube-ovn-operator-member",
+            "validatingadmissionpolicy/kube-ovn-operator-member-delete",
+            "validatingadmissionpolicybinding/kube-ovn-operator-network-warning",
+        ):
+            with self.subTest(missing=missing):
+                state = Path(tempfile.mkdtemp(dir=self.base))
+                env, _, _, _ = self.install_scripts(state)
+                result = subprocess.run(
+                    ["/bin/bash", kind.SCRIPTS / "install.sh"],
+                    env=dict(env, E2E_TIMEOUT="0s", MISSING_RESOURCE=missing,
+                             DRY_RUN_OUTPUT=denial, DRY_RUN_EXIT="1"),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(missing, result.stderr)
+                self.assertIn("not active", result.stderr)
+
+    def test_install_rejects_unrelated_or_allowed_dry_run_probe(self):
+        for name, output, code, snippet in [
+            ("allowed", "kubeovninstallation.operator.kubeovn.io/cluster created (server dry run)\n", 0, "server dry run"),
+            ("unrelated", 'Error from server (Invalid): spec.adoption must use a known mode\n', 1, "spec.adoption"),
+            ("wrong-code", "Error from server (Forbidden): kube-ovn-operator-installation denied: OtherReason\n", 1, "OtherReason"),
         ]:
-            with self.subTest(events=events, watch_exit=watch_exit):
-                result = subprocess.run(["/bin/bash", kind.SCRIPTS / "install.sh"],
-                                        env=dict(env, WATCH_EVENTS=events, WATCH_EXIT=str(watch_exit)),
-                                        capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, expected, result.stderr)
-                if expected == 1:
-                    self.assertIn("No ready endpoint for webhook Service management/operator-webhook", result.stderr)
+            with self.subTest(name=name):
+                state = Path(tempfile.mkdtemp(dir=self.base))
+                env, log, _, _ = self.install_scripts(state)
+                result = subprocess.run(
+                    ["/bin/bash", kind.SCRIPTS / "install.sh"],
+                    env=dict(env, E2E_TIMEOUT="0s", DRY_RUN_OUTPUT=output, DRY_RUN_EXIT=str(code)),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("native admission policies were not active", result.stderr)
+                self.assertIn(snippet, result.stderr)
+                self.assertFalse(any(" delete " in line for line in log.read_text().splitlines()))
+
+    def test_install_preserves_crd_wait_failure(self):
+        state = self.base / "wait-state"
+        env, _, _, _ = self.install_scripts(state)
+        result = subprocess.run(
+            ["/bin/bash", kind.SCRIPTS / "install.sh"],
+            env=dict(env, WAIT_EXIT="7"),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)

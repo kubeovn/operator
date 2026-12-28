@@ -11,12 +11,13 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const clusterNetworkPolicyCRDFile = "policy.networking.k8s.io_clusternetworkpolicies.yaml"
+
 //go:embed assets/crds/*.yaml
 var baseCRDData embed.FS
 
 func baseCRDs(config map[string]any) ([]client.Object, error) {
-	enableANP, err := baseConfigBool(config, false, "features", "enableAnp")
-	if err != nil {
+	if _, err := baseConfigBool(config, false, "features", "enableAnp"); err != nil {
 		return nil, err
 	}
 	entries, err := baseCRDData.ReadDir("assets/crds")
@@ -28,7 +29,10 @@ func baseCRDs(config map[string]any) ([]client.Object, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
 			continue
 		}
-		if !enableANP && strings.HasPrefix(entry.Name(), "policy.networking.k8s.io_") {
+		// Network Policy API CRDs are external prerequisites. Base must never
+		// create, overwrite or take ownership of them. The packaged ClusterNetworkPolicy
+		// manifest remains available for the adopted legacy v1alpha2 upgrade.
+		if strings.HasPrefix(entry.Name(), "policy.networking.k8s.io_") {
 			continue
 		}
 		crd, err := baseDecodeCRD(entry.Name())
@@ -45,6 +49,13 @@ func baseCRDs(config map[string]any) ([]client.Object, error) {
 		objects = append(objects, crd)
 	}
 	return objects, nil
+}
+
+// ClusterNetworkPolicyCRD returns a fresh copy of the packaged
+// ClusterNetworkPolicy CRD used to upgrade an adopted legacy v1alpha2-only CRD
+// in place before consumer rollout.
+func ClusterNetworkPolicyCRD() (*apiextv1.CustomResourceDefinition, error) {
+	return baseDecodeCRD(clusterNetworkPolicyCRDFile)
 }
 
 func baseDecodeCRD(name string) (*apiextv1.CustomResourceDefinition, error) {

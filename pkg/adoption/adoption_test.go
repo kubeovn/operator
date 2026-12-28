@@ -2,7 +2,6 @@ package adoption
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -96,17 +95,30 @@ func TestPrepareImportsConfigurationAndPublishesVerifiedPreview(t *testing.T) {
 		}
 	}
 
-	ref := nestedMap(f.pass.State.Adoption, "planRef")
-	preview := &corev1.ConfigMap{}
-	if err := f.client.Get(t.Context(), client.ObjectKey{Namespace: mapString(ref, "namespace"), Name: mapString(ref, "name")}, preview); err != nil {
-		t.Fatalf("get preview ConfigMap: %v", err)
+	planMap := nestedMap(f.pass.State.Adoption, "plan")
+	planHash := mapString(adoptionStatus, "planHash")
+	if len(planMap) == 0 || planHash == "" {
+		t.Fatalf("structured preview plan/hash = %#v/%q, want populated", planMap, planHash)
 	}
-	if preview.Immutable == nil || !*preview.Immutable {
-		t.Fatal("preview ConfigMap is not immutable")
+	recomputed, err := canonicalHash(planMap)
+	if err != nil {
+		t.Fatalf("hash stored preview plan: %v", err)
 	}
-	var plan previewPlan
-	if err := json.Unmarshal([]byte(preview.Data["plan.json"]), &plan); err != nil {
-		t.Fatalf("decode preview plan: %v", err)
+	if recomputed != planHash {
+		t.Fatalf("status.adoption.planHash = %s, want canonical hash %s", planHash, recomputed)
+	}
+	if _, exists := adoptionStatus["plan"]; exists {
+		t.Fatal("status.adoption duplicated the preview plan")
+	}
+	if _, exists := adoptionStatus["planRef"]; exists {
+		t.Fatal("status.adoption exposed planRef")
+	}
+	if got, ok := planMap["helmRevision"].(int64); !ok || got != 5 {
+		t.Fatalf("preview helmRevision = %#v, want int64(5)", planMap["helmRevision"])
+	}
+	plan, err := decodePreviewPlan(planMap)
+	if err != nil {
+		t.Fatalf("decode structured preview plan: %v", err)
 	}
 	for i, binding := range plan.Bindings {
 		if binding.NBCID != f.bindings[i].NBCID || binding.NBSID != f.bindings[i].NBSID ||
@@ -116,6 +128,13 @@ func TestPrepareImportsConfigurationAndPublishesVerifiedPreview(t *testing.T) {
 	}
 	if len(plan.MemberServices) != len(f.bindings) {
 		t.Fatalf("preview member services = %d, want %d", len(plan.MemberServices), len(f.bindings))
+	}
+	configMaps := &corev1.ConfigMapList{}
+	if err := f.client.List(t.Context(), configMaps); err != nil {
+		t.Fatalf("list ConfigMaps: %v", err)
+	}
+	if len(configMaps.Items) != 1 || configMaps.Items[0].Name != f.configMap.Name {
+		t.Fatalf("preview created unexpected ConfigMaps: %#v", configMaps.Items)
 	}
 }
 
@@ -151,9 +170,9 @@ func TestPreparePausesBeforeNetworkWritesAndRevalidatesSourceOnResume(t *testing
 	if got := dedicatedDeploymentCount(t, f.client); got != 0 {
 		t.Fatalf("dedicated Deployments = %d, want 0 while paused", got)
 	}
-	ref := nestedMap(f.pass.State.Adoption, "planRef")
-	if mapString(ref, "name") == "" {
-		t.Fatal("paused Prepare did not publish a preview")
+	if len(nestedMap(f.pass.State.Adoption, adoptionPlan)) == 0 ||
+		mapString(mapOf(f.pass.Status["adoption"]), adoptionPlanHash) == "" {
+		t.Fatal("paused Prepare did not persist a preview")
 	}
 
 	f.pass.Paused = false
@@ -224,9 +243,9 @@ func TestPrepareKeepsPublishedPreviewFrozenAfterTransferStarts(t *testing.T) {
 		t.Fatal("Migrate did not record that transfer started")
 	}
 	planHash := adoptString(f.pass, "planHash")
-	planRef := deepCopyMap(nestedMap(f.pass.State.Adoption, "planRef"))
-	if planHash == "" || len(planRef) == 0 {
-		t.Fatal("preview reference was not recorded")
+	plan := deepCopyMap(nestedMap(f.pass.State.Adoption, adoptionPlan))
+	if planHash == "" || len(plan) == 0 {
+		t.Fatal("preview plan was not recorded")
 	}
 
 	// Recreate a member Service under this Installation and replace a source
@@ -269,8 +288,8 @@ func TestPrepareKeepsPublishedPreviewFrozenAfterTransferStarts(t *testing.T) {
 	if got := adoptString(f.pass, "planHash"); got != planHash {
 		t.Fatalf("plan hash changed from %s to %s", planHash, got)
 	}
-	if got := nestedMap(f.pass.State.Adoption, "planRef"); !reflect.DeepEqual(got, planRef) {
-		t.Fatalf("plan ref changed from %#v to %#v", planRef, got)
+	if got := nestedMap(f.pass.State.Adoption, adoptionPlan); !reflect.DeepEqual(got, plan) {
+		t.Fatalf("plan changed from %#v to %#v", plan, got)
 	}
 }
 

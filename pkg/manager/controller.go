@@ -23,14 +23,19 @@ import (
 
 const networkControllerName = "kube-ovn-network"
 
-func registerNetworkController(mgr ctrlmanager.Manager, reconciler reconcile.Reconciler) error {
+type networkController struct {
+	reconciler reconcile.Reconciler
+}
+
+// SetupWithManager registers the singleton Network Controller with mgr.
+func (c *networkController) SetupWithManager(mgr ctrlmanager.Manager) error {
 	events := make(chan event.GenericEvent, 1)
 	// Prepopulate the initial pass. The leader-only controller consumes it after
 	// cache synchronization and election, including when no Installation exists.
 	events <- event.GenericEvent{Object: model.Installation()}
 
 	scheduler := newWakeupScheduler(events)
-	wrapped := &scheduledReconciler{next: reconciler, schedule: scheduler.Schedule}
+	wrapped := &scheduledReconciler{next: c.reconciler, schedule: scheduler.Schedule}
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{singletonRequest()}
 	})
@@ -58,6 +63,10 @@ func registerNetworkController(mgr ctrlmanager.Manager, reconciler reconcile.Rec
 		return err
 	}
 	return nil
+}
+
+func registerNetworkController(mgr ctrlmanager.Manager, reconciler reconcile.Reconciler) error {
+	return (&networkController{reconciler: reconciler}).SetupWithManager(mgr)
 }
 
 func watchedGVKs() []schema.GroupVersionKind {

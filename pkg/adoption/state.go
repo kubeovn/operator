@@ -36,7 +36,8 @@ const (
 	checkpointFinalVerification   = "FinalVerification"
 	checkpointCommitted           = "Committed"
 	sharedDeploymentName          = "ovn-central"
-	adoptionPlanPrefix            = "kube-ovn-operator-plan-"
+	adoptionPlan                  = "plan"
+	adoptionPlanHash              = "planHash"
 	adoptionManagedBy             = "kube-ovn-operator"
 	adoptionImportedConfig        = "importedConfig"
 	adoptionConfigImport          = "configImport"
@@ -314,10 +315,12 @@ func syncAdoptionStatus(p *model.Pass) {
 		status[adoptionConfigImport] = copyConfigImportStatus(configImport)
 	}
 	// Preserve the journal while withholding a preview that the current target cannot publish.
-	preTransferUnsupported := mapString(state, "reason") == "UnsupportedReleaseProfile" &&
+	preTransferWithheld := (mapString(state, "reason") == "UnsupportedReleaseProfile" ||
+		mapString(state, "reason") == "InvalidConfiguration") &&
 		!transferStarted(p) && !mapBool(state, adoptionNetworkWriteStarted)
-	if planRef := nestedMap(state, "planRef"); len(planRef) > 0 && !preTransferUnsupported {
-		status["planRef"] = copyStringMap(planRef)
+	if planHash := mapString(state, adoptionPlanHash); planHash != "" &&
+		len(nestedMap(state, adoptionPlan)) > 0 && !preTransferWithheld {
+		status[adoptionPlanHash] = planHash
 	}
 	if completed := completedMembers(p); completed != nil {
 		values := make([]any, len(completed))
@@ -330,6 +333,36 @@ func syncAdoptionStatus(p *model.Pass) {
 		status[adoptionSharedReplicasTarget] = target
 	}
 	p.Status["adoption"] = status
+}
+
+// CompleteAdoptionState moves the frozen adoption preview into LastAdoption
+// once when an adopted Installation commits, leaving no duplicate payload in
+// the active adoption state.
+func CompleteAdoptionState(state *model.State) {
+	if state == nil {
+		return
+	}
+	adoption := state.Adoption
+	if adoption == nil {
+		return
+	}
+	plan := nestedMap(adoption, adoptionPlan)
+	if len(plan) > 0 {
+		if state.LastAdoption == nil {
+			state.LastAdoption = map[string]any{}
+		}
+		state.LastAdoption[adoptionPlan] = deepCopyMap(plan)
+	}
+	if hash := mapString(adoption, adoptionPlanHash); hash != "" {
+		if state.LastAdoption == nil {
+			state.LastAdoption = map[string]any{}
+		}
+		if mapString(state.LastAdoption, adoptionPlanHash) == "" {
+			state.LastAdoption[adoptionPlanHash] = hash
+		}
+	}
+	delete(adoption, adoptionPlan)
+	delete(adoption, adoptionPlanHash)
 }
 
 func copyStatusString(target, source map[string]any, key string) {
@@ -345,14 +378,6 @@ func copyConfigImportStatus(source map[string]any) map[string]any {
 	copyStatusString(out, source, "configHash")
 	if revision, ok := mapInt64(source, "helmRevision"); ok && revision > 0 {
 		out["helmRevision"] = revision
-	}
-	return out
-}
-
-func copyStringMap(source map[string]any) map[string]any {
-	out := make(map[string]any, len(source))
-	for key, value := range source {
-		out[key] = value
 	}
 	return out
 }

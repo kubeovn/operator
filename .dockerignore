@@ -7,3 +7,6 @@ coverage.out
 .DS_Store
 .idea
 ovn-schemas
+.gocache
+.gocache-tmp
+__pycache__

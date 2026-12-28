@@ -34,11 +34,3 @@ kube-ovn-operator
 {{- $tag := default .Chart.AppVersion .Values.operator.image.tag -}}
 {{- printf "%s:%s" .Values.operator.image.repository $tag -}}
 {{- end -}}
-
-{{- define "kubeovn-operator.webhookServiceName" -}}
-{{- printf "%s-webhook" (include "kubeovn-operator.fullname" .) -}}
-{{- end -}}
-
-{{- define "kubeovn-operator.webhookSecretName" -}}
-{{- printf "%s-webhook-cert" (include "kubeovn-operator.fullname" .) -}}
-{{- end -}}

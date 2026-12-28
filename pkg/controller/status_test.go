@@ -74,8 +74,8 @@ func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 		t.Fatalf("first commit: %+v %v", result, err)
 	}
 
-	// Drop the status response, then reconstruct a fresh pass from just the journal.
-	next, err := reconciler.open(ctx, obj)
+	// Reconstruct a fresh pass from the live Installation status checkpoint.
+	next, err := reconciler.open(ctx, installationFor(t, reconciler.client))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +112,7 @@ func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 	if next.State.Applied.Revision != 3 || next.State.Applied.TopologyRevision != 2 || str(next.Status, "upgrade", "completedTime") != completed {
 		t.Fatal("member replacement must not complete another release upgrade")
 	}
+	assertNoJournalConfigMaps(t, reconciler.client)
 }
 
 func TestAvailabilityRequiresBothLeadersAndNodeDataplane(t *testing.T) {

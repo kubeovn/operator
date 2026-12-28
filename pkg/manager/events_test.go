@@ -64,9 +64,12 @@ func TestNetworkEventPredicateRelevantObjects(t *testing.T) {
 		{name: "endpointslice service owner", gvk: endpointSlice, object: partialObject(
 			endpointSlice, "custom", nil, ownerReference("v1", "Service", "ovn-sb"),
 		), want: true},
-		{name: "operator journal", gvk: configMap, object: partialObject(configMap, model.RecordName, nil), want: true},
+		{name: "operator journal", gvk: configMap, object: partialObject(configMap, "kube-ovn-operator-applied-config", nil), want: false},
+		{name: "archived operator journal", gvk: configMap, object: partialObject(configMap, "kube-ovn-operator-applied-config-uid", nil), want: false},
 		{name: "adoption plan", gvk: configMap, object: partialObject(configMap, eventPlanConfigPrefix+"abc", nil), want: true},
 		{name: "nat config", gvk: configMap, object: partialObject(configMap, "ovn-vpc-nat-config", nil), want: true},
+		{name: "nat gateway config", gvk: configMap, object: partialObject(configMap, "ovn-vpc-nat-gw-config", nil), want: true},
+		{name: "cni config", gvk: configMap, object: partialObject(configMap, "cni-kube-ovn", nil), want: true},
 		{name: "helm configmap storage", gvk: configMap, object: partialObject(configMap, eventHelmRevisionPrefix+"network.v1",
 			helmReleaseLabels()), want: true},
 		{name: "tls secret", gvk: secret, object: partialObject(secret, "kube-ovn-tls", nil), want: true},

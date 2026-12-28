@@ -33,8 +33,7 @@ def main():
         raise SystemExit("OPERATOR_IMAGE must be a tagged Docker image")
     # kube-proxy and management Pods start before the primary CNI exists.
     tolerations = [{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}]
-    operator = {"image": {"repository": repo, "tag": tag, "pullPolicy": "IfNotPresent"},
-                "tolerations": tolerations}
+    operator = {"image": {"repository": repo, "tag": tag, "pullPolicy": "IfNotPresent"}}
     write("operator.json", {"operator": operator, "cluster": {"create": False}})
 
     spec = {"managementState": "Managed"}

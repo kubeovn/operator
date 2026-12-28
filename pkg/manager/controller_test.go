@@ -13,7 +13,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	ctrlmanager "sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
@@ -111,10 +110,9 @@ func TestManagerOptions(t *testing.T) {
 	scheme := testScheme(t)
 	opts := Options{
 		Namespace:              "operator-system",
-		WebhookCertDir:         "/certs",
-		WebhookPort:            10443,
 		HealthProbeBindAddress: "127.0.0.1:9091",
 		LeaderElection:         true,
+		BundlePath:             "/tmp/bundle.json",
 	}
 	got := managerOptions(opts, scheme)
 	if got.Scheme != scheme || got.LeaderElectionNamespace != "operator-system" || !got.LeaderElection {
@@ -132,12 +130,8 @@ func TestManagerOptions(t *testing.T) {
 	if !got.Cache.ReaderFailOnMissingInformer || got.Cache.DefaultTransform == nil {
 		t.Fatalf("cache settings = %+v", got.Cache)
 	}
-	server, ok := got.WebhookServer.(*webhook.DefaultServer)
-	if !ok {
-		t.Fatalf("webhook server type = %T", got.WebhookServer)
-	}
-	if server.Options.CertDir != "/certs" || server.Options.Port != 10443 {
-		t.Fatalf("webhook server options = %+v", server.Options)
+	if got.WebhookServer != nil {
+		t.Fatalf("webhook server = %T, want disabled", got.WebhookServer)
 	}
 	if got.Logger.GetSink() == nil {
 		t.Fatal("manager logger is not configured")

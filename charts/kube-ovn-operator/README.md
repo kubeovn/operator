@@ -2,15 +2,20 @@
 
 This Chart installs the Kube-OVN Operator management plane only. It does not render or install any Kube-OVN operand workload. A separate `KubeOVNInstallation/cluster` resource activates network management.
 
+The Chart ships the Operator Deployment, RBAC, the two management CRDs, and native `ValidatingAdmissionPolicy`/`ValidatingAdmissionPolicyBinding` pairs rendered from `templates/admission-policy.yaml`. There is no self-hosted admission Service, CA, TLS Secret, webhook configuration, init Job, or init ConfigMap.
+
+Helm and OLM Classic are independent management-plane alternatives. Install only one in a cluster. This Chart is self-contained and requires no OLM or operator-sdk client.
+
 ## Prerequisites
 
-- Kubernetes with `ValidatingWebhookConfiguration.matchConditions` support.
-- A running `kube-proxy` or equivalent that forwards ClusterIPs from `hostNetwork` Pods before the primary CNI is available.
-- An Operator image whose entrypoint implements the Controller, webhook server and `init` subcommand. The image carries the immutable component release bundle at `/etc/kube-ovn-operator/bundle.json` and runs as a non-root user.
+- Kubernetes `1.30` or later (`kubeVersion: ">=1.30.0-0"`) with `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` enabled.
+- Helm. The Chart is rendered with `--kube-version 1.30.0` or newer and rejects earlier Kubernetes versions.
+- API access before the primary CNI exists, with `kube-proxy` or equivalent forwarding ClusterIPs from `hostNetwork` Pods.
+- An Operator image whose entrypoint implements the Controller. The image carries the immutable component release bundle at `/etc/kube-ovn-operator/bundle.json` and runs as a non-root user. It has no `init` subcommand.
 
 ## Install the management plane
 
-The default configuration installs both management CRDs, RBAC, admission and the host-networked Operator Deployment. It creates no `KubeOVNInstallation`, `OVNCentralMember`, workload or ConfigMap.
+The default configuration installs both management CRDs, RBAC, the native admission policies and the host-networked Operator Deployment. It creates no `KubeOVNInstallation`, `OVNCentralMember`, operand workload or ConfigMap.
 
 ```sh
 helm install kube-ovn-operator ./charts/kube-ovn-operator \
@@ -18,7 +23,55 @@ helm install kube-ovn-operator ./charts/kube-ovn-operator \
   --create-namespace
 ```
 
-Create `KubeOVNInstallation/cluster` separately after the Operator is ready. To create it once during a fresh installation, set `cluster.create` and provide `cluster.spec`:
+The Operator Deployment and `KubeOVNInstallation/cluster` can be created in parallel. No Pod readiness or leader election is required before submitting a valid Installation. The API server stores the CR while the manager is Pending and status can be absent until startup. After leader election and cache sync, the initial reconcile processes the same UID without resubmission.
+
+On fresh installs the standard post-install hook runs after ordinary resource submission, not after Pod readiness. If chosen, `--wait` (or implicit readiness waiting such as Helm 3 `--atomic` or Helm 4 `--rollback-on-failure`) delays the post-install hook until Deployment readiness. Upgrades may keep `--wait`.
+
+The Operator ServiceAccount is always `kube-ovn-operator` in the actual release namespace. Keep one management release per cluster and always use the same release name and namespace for install, upgrade, uninstall and reinstall. The admission policy bindings refer to `system:serviceaccount:<operator namespace>:kube-ovn-operator`. Installing a second management release in another namespace would target a different ServiceAccount and conflict on the cluster-scoped policy and binding names.
+
+### Confirm CRDs and admission policies
+
+After the management plane release is submitted, verify both CRDs and the five policy and binding pairs.
+
+```sh
+kubectl wait --for=condition=Established \
+  crd/kubeovninstallations.operator.kubeovn.io \
+  crd/ovncentralmembers.operator.kubeovn.io
+kubectl get validatingadmissionpolicies \
+  kube-ovn-operator-installation \
+  kube-ovn-operator-member \
+  kube-ovn-operator-member-delete \
+  kube-ovn-operator-status \
+  kube-ovn-operator-network-warning
+kubectl get validatingadmissionpolicybindings \
+  kube-ovn-operator-installation \
+  kube-ovn-operator-member \
+  kube-ovn-operator-member-delete \
+  kube-ovn-operator-status \
+  kube-ovn-operator-network-warning
+```
+
+The two management CRDs are installed first from `crds/` and excluded from regular release templates. The five policy and binding pairs and the Deployment are submitted as ordinary resources along with RBAC, so no separate policy apply is needed on the Helm path. The hook neither waits for policy propagation nor checks enforcement. On the explicit path, confirm policy enforcement with the server-side negative dry-run in the [main README](../../README.md#install-the-management-plane).
+
+## Submit the Installation
+
+The default path uses `cluster.create: false`. Prepare the operand namespace, adapt `examples/fresh-install.yaml`, and submit it once. Use `examples/adopt-helm.yaml` for an existing Helm cluster with its adoption prerequisites.
+
+```sh
+kubectl create namespace kube-ovn
+kubectl create -f examples/fresh-install.yaml
+```
+
+Then check the Operator rollout and wait for the same Installation to become Available.
+
+```sh
+kubectl rollout status deployment/kube-ovn-operator -n kube-ovn-system
+kubectl wait --for=condition=Available kubeovninstallation/cluster --timeout=10m
+```
+
+### Optional one-shot hook
+
+On a clean cluster, set `cluster.create: true` with the complete `cluster.spec` to create `KubeOVNInstallation/cluster` once during Helm install. Prepare the operand namespace before helm install. The Chart validates the external shape of `spec.config` and `spec.adoption` before rendering and submits the CR directly as a one-shot `post-install` hook outside Helm release ownership.
 
 ```yaml
 cluster:
@@ -32,7 +85,51 @@ cluster:
           kube-ovn/role: master
 ```
 
-With `cluster.create: true`, Helm renders a post-install hook ConfigMap and Job. The Job runs only `init --file=/etc/kube-ovn-operator/installation.yaml` against the Operator image. It is not a normal release resource, is never run on upgrade, and never templates operand resources. The second creation path is to submit the same `spec` directly as `KubeOVNInstallation/cluster`.
+```sh
+kubectl create namespace kube-ovn
+helm install kube-ovn-operator ./charts/kube-ovn-operator \
+  --namespace kube-ovn-system \
+  --create-namespace \
+  -f values.yaml
+```
+
+Then run the same rollout and Available checks above.
+
+Template validation rejects an empty `cluster.spec`, an unsupported `spec.adoption.mode`, a fresh Installation without a `spec.config` object, and an `Adopt` Installation that includes `spec.config` or lacks `adoption.releaseName` and `adoption.releaseNamespace`.
+
+Adoption values use only the adoption coordinates and omit `spec.config`.
+
+```yaml
+cluster:
+  create: true
+  spec:
+    adoption:
+      mode: Adopt
+      releaseName: kube-ovn
+      releaseNamespace: kube-system
+```
+
+The hook has annotations `helm.sh/hook: post-install`, `helm.sh/resource-policy: keep`, and an explicit `helm.sh/hook-delete-policy` that avoids Helm's default `before-hook-creation` deletion. The template uses `lookup` to check for an existing `KubeOVNInstallation/cluster`. If one already exists, the hook is not rendered, the existing CR is left unchanged, and no create or replace is attempted. It is never rendered for `post-upgrade`, so management Chart upgrades never create or edit the Installation. Helm uninstall does not delete it, and the Chart never templates operand resources.
+
+### Upgrade and update CRDs explicitly
+
+Helm installs the files in `crds/` only on a fresh install and never upgrades or deletes them on `helm upgrade` or `helm uninstall`. Apply the updated CRDs explicitly before upgrading the Chart. Helm 3.19 installs ordinary CRDs with field manager `helm` via Update, so changing `.spec.versions` with `kubectl apply --server-side` conflicts with Helm. Review the CRD differences first. Use plain client-side apply without `--server-side` or `--force-conflicts`, optionally checking the update with a server dry-run.
+
+```sh
+kubectl apply --dry-run=server -f ./charts/kube-ovn-operator/crds/
+kubectl apply -f ./charts/kube-ovn-operator/crds/
+kubectl wait --for=condition=Established --timeout=120s \
+  crd/kubeovninstallations.operator.kubeovn.io \
+  crd/ovncentralmembers.operator.kubeovn.io
+```
+
+Confirm both CRDs are Established and show the updated schema before upgrading the Chart. The first client-side apply can add the previously missing `kubectl.kubernetes.io/last-applied-configuration` annotation, which is normal. Keep standalone OLM policy prerequisites on `--server-side` and let OLM upgrade its CRDs through the InstallPlan. Helm submits its own VAPs and bindings with the Chart, so do not manually reapply them on this path.
+
+```sh
+helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
+  --namespace kube-ovn-system \
+  --wait
+```
 
 ## Values
 
@@ -44,33 +141,50 @@ With `cluster.create: true`, Helm renders a post-install hook ConfigMap and Job.
 | `operator.imagePullSecrets` | `[]` | Optional image pull secret references. |
 | `operator.nodeSelector` | `{}` | Node labels selecting Operator Pods. |
 | `operator.resources` | `{}` | Operator container requests and limits. |
-| `operator.tolerations` | `[]` | Operator Pod tolerations. |
+| `operator.tolerations` | one `Exists` toleration for `node.kubernetes.io/not-ready` with effect `NoSchedule` | Lets the host-network Operator schedule on a fresh all-NotReady cluster before a primary CNI exists. Replace the list to override it or set `[]` to clear it. No control-plane or `NoExecute` toleration is added by default. |
 | `operator.strategy.type` | `RollingUpdate` | Native Deployment strategy, `RollingUpdate` or `Recreate`. |
-| `operator.strategy.rollingUpdate` | omitted | Optional native rolling limits. It is omitted in rendered output for `Recreate`. |
-| `cluster.create` | `false` | Render the one-time `post-install` singleton creation hook. |
+| `operator.strategy.rollingUpdate` | `maxSurge: 0`, `maxUnavailable: 1` | Native rolling limits that scale down the old ReplicaSet without waiting for a Ready surge Pod on a single eligible node. Overrides remain available for multi-node eligibility and are omitted for `Recreate`. |
+| `cluster.create` | `false` | Render the one-time `post-install` Installation hook when no `KubeOVNInstallation/cluster` exists. |
 | `cluster.spec` | `{}` | `KubeOVNInstallation.spec` used only when `cluster.create` is true. |
+
+The Operator Deployment runs one `hostNetwork: true` replica because it must reach the API before the primary CNI is available. Port `8081` serves `/healthz` and `/readyz`. The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) allow scaling down the old ReplicaSet without waiting for a Ready surge Pod, avoiding a single-eligible-node host-port deadlock. While the old Pod terminates, the replacement Pod can briefly be `Pending` while retrying to schedule on port `8081`. Only `Recreate` enforces waiting for old Pods to terminate on a template rollout. Reconciliation pauses briefly during rotation while server-side CEL and native admission policies remain active. Explicit `operator.strategy.rollingUpdate` overrides remain available for multi-node eligibility, `Recreate` renders no `rollingUpdate`, and operand rollout strategies and replicas are unchanged.
+
+The default `operator.tolerations` value contains one explicit `Exists` toleration for `node.kubernetes.io/not-ready` with effect `NoSchedule` so the host-network Operator can start before Nodes become Ready on a cluster with no primary CNI yet. It adds no wildcard, control-plane, or `NoExecute` toleration. Replace the list to override it or set it to `[]` to clear it. Scheduling on Nodes with a dedicated control-plane taint is separate. If you select or allow such Nodes, add the corresponding `node-role.kubernetes.io/control-plane` toleration explicitly.
 
 Changing only `operator.strategy` does not change the Deployment Pod template. The Deployment controller applies the requested native strategy when a Pod template change rolls out. Other `operator` values also leave the existing `KubeOVNInstallation` spec untouched.
 
-## Admission and TLS
+The Deployment also preserves startup scheduling controls and the non-root read-only-root-filesystem security context.
 
-The Chart generates a separate admission CA, leaf certificate and private key in `<release>-webhook-cert`; it preserves an existing Secret on upgrade through Helm `lookup`. The private key is mounted read-only at `/etc/webhook`. The generated certificate covers the webhook Service DNS names. This admission trust is independent of OVN TLS, including when OVN TLS is disabled.
+## Admission policies
 
-Three fail-closed webhooks listen on the Service port 443 and container port 9443:
+Admission uses native `ValidatingAdmissionPolicy` and identically named `ValidatingAdmissionPolicyBinding` objects from `templates/admission-policy.yaml`. The policies use actual `system:serviceaccount:<operator namespace>:kube-ovn-operator` identities, match explicit resources only (no wildcard resources and no ConfigMaps), cover `CREATE`, `UPDATE`, `DELETE`, and `/status` as required, and retain a separate warning policy for `KubeOVNInstallation` deletion across allowed and denied requests. Domain configuration errors remain conditions on the Installation rather than admission failures. The admission protections are kept across Helm uninstall through `helm.sh/resource-policy: keep`.
 
-- `/validate-installation` for `kubeovninstallations.operator.kubeovn.io/v1alpha1` (`CREATE`, `UPDATE`, `DELETE`)
-- `/validate-member` for `ovncentralmembers.operator.kubeovn.io/v1alpha1` (`CREATE`, `UPDATE`, `DELETE`)
-- `/validate-configmap` for core ConfigMaps. A CEL `matchConditions` entry restricts calls to `kube-ovn-operator-applied-config`, including `DELETE` via `oldObject`.
+Startup and `/readyz` verify both CRDs are `Established` and five readable matching policy and binding pairs, with `spec.policyName` matching, `Deny` on the guard bindings and `Warn` on the warning binding, independently of any `CREATE`.
+
+The Chart does not install a validation webhook server, CA, TLS Secret, Service, Port, or certificate mount. OVN data and serving TLS remains configured by `spec.config.networking.tls`. The RBAC still allows the Operator to manage operand TLS Secrets.
 
 ## RBAC
 
-The Operator ServiceAccount and ClusterRole include management CRDs, core journal and workload resources, `pods/exec`, Node patch access, EndpointSlices, leader-election Leases, app/batch workloads, CRDs, RBAC objects and the `kubeovn.io` API group. The same identity runs the optional singleton creation Job.
+The Operator ServiceAccount and ClusterRole cover management CRs and status, operand ConfigMaps, Secrets (including OVN TLS), ServiceAccounts, Services, Deployments and DaemonSets, Pod/Node observation and required patches, `pods/exec` for Raft maintenance, ReplicaSets, EndpointSlices, the support-network CRDs and RBAC bindings, leader-election Leases, read-only `kubeovn.io` VPCs and Subnets, and `get` restricted by `resourceNames` to the five required `ValidatingAdmissionPolicies` and `ValidatingAdmissionPolicyBindings` for readiness. A namespaced Role and RoleBinding named `<release fullname>-events` (for the default release, `kube-ovn-operator-events`) in the release namespace grant only `create` and `patch` on core `events` for event recording by the fixed `kube-ovn-operator` ServiceAccount. It has no init Job or operator-state ConfigMap permissions.
+
+## Chart uninstall lifecycle
+
+`helm uninstall` removes the management Deployment, ServiceAccount, RBAC and ordinary release resources but does not uninstall the network and does not delete CRDs from `crds/`. The admission policy protections and any `cluster.create` `KubeOVNInstallation/cluster` resource remain. Deleting the hook CR is never implicit.
+
+To remove the network, uninstall `KubeOVNInstallation/cluster` explicitly while the Operator and admission policies are still available, using the protected uninstall request described in the project documentation. After network cleanup finishes, remove the management Chart as a separate operation, then remove the retained cluster-scoped admission objects and management CRDs explicitly only after the network is gone. Do not remove the Chart first, and do not delete the management CRDs while the network or an Installation CR still exists.
+
+Reinstalling the management Chart in the same namespace preserves cluster-scoped policy identity and continues managing the same installation. If `cluster.create: true` is used again and `KubeOVNInstallation/cluster` was kept, the lookup guard skips creation and never replaces the existing CR.
 
 ## Verify the Chart
 
 ```sh
-helm lint ./charts/kube-ovn-operator
+helm lint ./charts/kube-ovn-operator --kube-version 1.30.0
 helm template kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system --include-crds
+  --namespace kube-ovn-system \
+  --kube-version 1.30.0 \
+  --include-crds
+helm template kube-ovn-operator ./charts/kube-ovn-operator \
+  --namespace kube-ovn-system \
+  --kube-version 1.29.0 # expected to fail
 go test -mod=readonly ./charts/kube-ovn-operator/tests
 ```

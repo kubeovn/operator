@@ -80,6 +80,7 @@ func registerAdoption(edit bool) {
 	var verifyCNP func(context.Context)
 	var slots []centralE2ESlot
 	var historyRevision int64
+	var originalPlanHash string
 	var targetWorker int32
 	var cnpMode string
 
@@ -94,6 +95,8 @@ func registerAdoption(edit bool) {
 		gomega.Expect(f.Client.Create(ctx, request)).To(gomega.Succeed())
 		current := waitForAdoptionPreview(ctx, request.UID, request.Generation)
 		original = readAdoptionPlan(ctx, current, source)
+		originalPlanHash = adoptionPublicPlanHash(ctx)
+		frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
 		target = original
 		gomega.Expect(current.Spec.Config.Controller).NotTo(gomega.BeNil())
 		gomega.Expect(current.Spec.Config.Controller.WorkerNum).NotTo(gomega.BeNil())
@@ -106,8 +109,10 @@ func registerAdoption(edit bool) {
 		ginkgo.By("restarting the Operator while takeover remains paused")
 		restartOperator(ctx)
 		after := waitForAdoptionPreview(ctx, request.UID, current.Generation)
-		gomega.Expect(after.Status.Adoption.PlanRef).To(gomega.Equal(current.Status.Adoption.PlanRef))
+		gomega.Expect(after.UID).To(gomega.Equal(current.UID))
+		gomega.Expect(adoptionPublicPlanHash(ctx)).To(gomega.Equal(originalPlanHash), "the committed preview hash must survive an Operator restart")
 		gomega.Expect(readAdoptionPlan(ctx, after, source)).To(gomega.Equal(original))
+		frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
 		source.verify(ctx, nil)
 	})
 	if edit {
@@ -122,11 +127,14 @@ func registerAdoption(edit bool) {
 			gomega.Expect(patched.Generation).To(gomega.BeNumerically(">", current.Generation))
 			updated := waitForAdoptionPreview(ctx, request.UID, patched.Generation)
 			target = readAdoptionPlan(ctx, updated, source)
-			gomega.Expect(updated.Status.Adoption.PlanRef.UID).NotTo(gomega.Equal(current.Status.Adoption.PlanRef.UID))
+			updatedPlanHash := adoptionPublicPlanHash(ctx)
+			gomega.Expect(updatedPlanHash).NotTo(gomega.BeEmpty())
+			gomega.Expect(updatedPlanHash).NotTo(gomega.Equal(originalPlanHash), "a revised target must refresh the public preview hash")
 			gomega.Expect(updated.Status.Adoption.ConfigImport.ConfigHash).To(gomega.HaveValue(gomega.Equal(original.ConfigHash)))
 			gomega.Expect(target.SourceHash).To(gomega.Equal(original.SourceHash))
 			gomega.Expect(target.ConfigHash).NotTo(gomega.Equal(original.ConfigHash))
 			gomega.Expect(target.Bindings).To(gomega.Equal(original.Bindings))
+			frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
 			source.verify(ctx, nil)
 		})
 	}
@@ -154,6 +162,23 @@ func registerAdoption(edit bool) {
 		gomega.Expect(final.Status.Adoption.ConfigImport.ConfigHash).To(gomega.HaveValue(gomega.Equal(original.ConfigHash)))
 		gomega.Expect(final.Status.AppliedRevision).NotTo(gomega.BeNil())
 		historyRevision = *final.Status.AppliedRevision
+		var committedPlan adoptionPlan
+		gomega.Eventually(func(g gomega.Gomega) {
+			view, fetchErr := frameworkFetchAdoptionStatus(ctx)
+			g.Expect(fetchErr).NotTo(gomega.HaveOccurred())
+			g.Expect(view.Plan).To(gomega.BeNil(), "the committed preview must not remain duplicated at status.reconciliation.adoption.plan")
+			g.Expect(view.LastPlan).NotTo(gomega.BeNil(), "the committed preview must be retained at status.reconciliation.lastAdoption.plan")
+			var decodeErr error
+			committedPlan, decodeErr = adoptionDecodePlan(view.LastPlan)
+			g.Expect(decodeErr).NotTo(gomega.HaveOccurred())
+			g.Expect(committedPlan.InstallationUID).To(gomega.Equal(request.UID))
+			g.Expect(committedPlan.ReleaseName).To(gomega.Equal(source.release))
+			g.Expect(committedPlan.ReleaseNamespace).To(gomega.Equal(source.storage))
+			g.Expect(committedPlan.TargetVersion).To(gomega.Equal(target.TargetVersion))
+			g.Expect(committedPlan.ConfigHash).To(gomega.Equal(target.ConfigHash))
+			g.Expect(committedPlan.Bindings).To(gomega.HaveLen(int(source.replicas)))
+		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+		frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
 		source.verify(ctx, final)
 		slots = centralE2ELoadSlots(ctx, source.namespace, int(source.replicas))
 		db, err := raft.New(f.Config, f.Client)
@@ -176,6 +201,20 @@ func registerAdoption(edit bool) {
 		gomega.Expect(current.Status.AppliedRevision).To(gomega.HaveValue(gomega.Equal(historyRevision)))
 		gomega.Expect(current.Status.Adoption.Phase).To(gomega.HaveValue(gomega.Equal(operatorv1.AdoptionPhaseAdopted)))
 		gomega.Expect(current.Spec.Config.Controller.WorkerNum).To(gomega.HaveValue(gomega.Equal(targetWorker)))
+		var committedPlan adoptionPlan
+		gomega.Eventually(func(g gomega.Gomega) {
+			view, fetchErr := frameworkFetchAdoptionStatus(ctx)
+			g.Expect(fetchErr).NotTo(gomega.HaveOccurred())
+			g.Expect(view.Plan).To(gomega.BeNil())
+			g.Expect(view.LastPlan).NotTo(gomega.BeNil(), "the committed preview must survive an Operator restart")
+			var decodeErr error
+			committedPlan, decodeErr = adoptionDecodePlan(view.LastPlan)
+			g.Expect(decodeErr).NotTo(gomega.HaveOccurred())
+			g.Expect(committedPlan.InstallationUID).To(gomega.Equal(request.UID))
+			g.Expect(committedPlan.TargetVersion).To(gomega.Equal(target.TargetVersion))
+			g.Expect(committedPlan.ConfigHash).To(gomega.Equal(target.ConfigHash))
+		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+		frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
 		source.verify(ctx, current)
 		after := centralE2ELoadSlots(ctx, source.namespace, len(slots))
 		for i, slot := range slots {
@@ -338,8 +377,11 @@ func waitForAdoptionPreview(ctx context.Context, uid types.UID, generation int64
 		g.Expect(a.Reason).To(gomega.HaveValue(gomega.Equal("UpgradePaused")))
 		g.Expect(a.ConfigImport).NotTo(gomega.BeNil())
 		g.Expect(a.ConfigImport.Phase).To(gomega.Equal(operatorv1.AdoptionConfigImportPhaseSucceeded))
-		g.Expect(a.PlanRef).NotTo(gomega.BeNil())
 		g.Expect(current.Spec.Config).NotTo(gomega.BeNil())
+		view, fetchErr := frameworkFetchAdoptionStatus(ctx)
+		g.Expect(fetchErr).NotTo(gomega.HaveOccurred())
+		g.Expect(view.PlanHash).NotTo(gomega.BeEmpty(), "a supported preview must publish status.adoption.planHash")
+		g.Expect(view.Plan).NotTo(gomega.BeNil(), "a supported preview must store its sanitized plan at status.reconciliation.adoption.plan")
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 	return current
 }
@@ -347,13 +389,12 @@ func waitForAdoptionPreview(ctx context.Context, uid types.UID, generation int64
 func readAdoptionPlan(ctx context.Context, current *operatorv1.KubeOVNInstallation, source *adoptionSource) adoptionPlan {
 	ginkgo.GinkgoHelper()
 	a := current.Status.Adoption
-	ref := a.PlanRef
-	cm := &corev1.ConfigMap{}
-	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, cm)).To(gomega.Succeed())
-	gomega.Expect(cm.UID).To(gomega.Equal(ref.UID))
-	gomega.Expect(cm.Immutable).To(gomega.HaveValue(gomega.BeTrue()))
-	var plan adoptionPlan
-	gomega.Expect(json.Unmarshal([]byte(cm.Data["plan.json"]), &plan)).To(gomega.Succeed())
+	view, err := frameworkFetchAdoptionStatus(ctx)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(view.PlanHash).NotTo(gomega.BeEmpty(), "a supported preview must publish status.adoption.planHash")
+	gomega.Expect(view.Plan).NotTo(gomega.BeNil(), "a supported preview must store its sanitized plan at status.reconciliation.adoption.plan")
+	plan, err := adoptionDecodePlan(view.Plan)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(plan.InstallationUID).To(gomega.Equal(current.UID))
 	gomega.Expect(plan.ReleaseName).To(gomega.Equal(source.release))
 	gomega.Expect(plan.ReleaseNamespace).To(gomega.Equal(source.storage))
@@ -371,6 +412,25 @@ func readAdoptionPlan(ctx context.Context, current *operatorv1.KubeOVNInstallati
 		gomega.Expect(adoptionVoter{b.NBCID, b.NBSID, b.SBCID, b.SBSID, voter.storage}).To(gomega.Equal(voter))
 	}
 	return plan
+}
+
+func adoptionDecodePlan(raw map[string]any) (adoptionPlan, error) {
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return adoptionPlan{}, err
+	}
+	var plan adoptionPlan
+	if err := json.Unmarshal(encoded, &plan); err != nil {
+		return adoptionPlan{}, err
+	}
+	return plan, nil
+}
+
+func adoptionPublicPlanHash(ctx context.Context) string {
+	ginkgo.GinkgoHelper()
+	view, err := frameworkFetchAdoptionStatus(ctx)
+	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	return view.PlanHash
 }
 
 func (s *adoptionSource) observeMigration(ctx context.Context, uid types.UID, checkPolicy, requireOverlap bool) {

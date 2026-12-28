@@ -181,7 +181,7 @@ func isNetworkEndpointSlice(object metav1.Object) bool {
 func isNetworkConfigMap(object client.Object) bool {
 	name := object.GetName()
 	switch name {
-	case model.RecordName, "ovn-vpc-nat-config", "ovn-vpc-nat-gw-config", "cni-kube-ovn":
+	case "ovn-vpc-nat-config", "ovn-vpc-nat-gw-config", "cni-kube-ovn":
 		return true
 	}
 	return strings.HasPrefix(name, eventPlanConfigPrefix) || isHelmReleaseStorage(object) || hasNetworkLabels(object)

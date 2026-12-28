@@ -1,0 +1,400 @@
+apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  annotations:
+    alm-examples: |-
+      [
+        {
+          "apiVersion": "operator.kubeovn.io/v1alpha1",
+          "kind": "KubeOVNInstallation",
+          "metadata": {
+            "name": "cluster"
+          },
+          "spec": {
+            "config": {
+              "agent": {
+                "tunnelInterface": {
+                  "default": "eth0"
+                }
+              },
+              "central": {
+                "nodeSelector": {
+                  "kube-ovn/role": "master"
+                },
+                "replicas": 3
+              },
+              "global": {
+                "nodeSelector": {
+                  "kubernetes.io/os": "linux"
+                }
+              },
+              "namespace": "kube-ovn",
+              "networking": {
+                "join": {
+                  "cidr": {
+                    "v4": "203.0.113.0/24"
+                  }
+                },
+                "pods": {
+                  "cidr": {
+                    "v4": "192.0.2.0/24"
+                  },
+                  "gateways": {
+                    "v4": "192.0.2.1"
+                  }
+                },
+                "services": {
+                  "cidr": {
+                    "v4": "198.51.100.0/24"
+                  }
+                },
+                "stack": "IPv4",
+                "tls": {
+                  "enabled": true,
+                  "maxVersion": "TLS13",
+                  "minVersion": "TLS12",
+                  "secureServing": true
+                }
+              }
+            },
+            "managementState": "Managed"
+          }
+        },
+        {
+          "apiVersion": "operator.kubeovn.io/v1alpha1",
+          "kind": "OVNCentralMember",
+          "metadata": {
+            "name": "central-0"
+          },
+          "spec": {
+            "installationRef": {
+              "name": "cluster",
+              "uid": "replace-with-cluster-uid"
+            },
+            "nodeName": "replace-with-node-name"
+          }
+        }
+      ]
+    capabilities: Basic Install
+    categories: Networking
+    containerImage: registry.alauda.io/kubeovn/kube-ovn-operator:0.1.0
+    description: Manages the primary Kube-OVN network on Kubernetes.
+    operators.operatorframework.io/builder: operator-sdk-v1.42.3
+    operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
+  name: kube-ovn-operator.v0.1.0
+spec:
+  apiservicedefinitions: {}
+  customresourcedefinitions:
+    owned:
+    - description: Singleton desired state, lifecycle controls, and observed status
+        of the primary Kube-OVN network.
+      displayName: Kube-OVN Installation
+      kind: KubeOVNInstallation
+      name: kubeovninstallations.operator.kubeovn.io
+      version: v1alpha1
+    - description: Operator-managed placement slot for one OVN Central voter with
+        a Northbound and Southbound database voter.
+      displayName: OVN Central Member
+      kind: OVNCentralMember
+      name: ovncentralmembers.operator.kubeovn.io
+      version: v1alpha1
+  description: The Kube-OVN Operator manages the primary Kube-OVN network directly
+    through Kubernetes APIs, renders and reconciles its components from an immutable
+    release bundle, supports existing Helm cluster adoption, and removes verified
+    owned resources in dependency order.
+  displayName: Kube-OVN Operator
+  install:
+    spec:
+      clusterPermissions:
+      - rules:
+        - apiGroups:
+          - operator.kubeovn.io
+          resources:
+          - kubeovninstallations
+          verbs:
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - operator.kubeovn.io
+          resources:
+          - kubeovninstallations/status
+          verbs:
+          - patch
+          - update
+        - apiGroups:
+          - operator.kubeovn.io
+          resources:
+          - ovncentralmembers
+          verbs:
+          - create
+          - delete
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - operator.kubeovn.io
+          resources:
+          - ovncentralmembers/status
+          verbs:
+          - patch
+          - update
+        - apiGroups:
+          - ""
+          resources:
+          - configmaps
+          - secrets
+          - serviceaccounts
+          - services
+          verbs:
+          - create
+          - delete
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - ""
+          resources:
+          - namespaces
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - ""
+          resources:
+          - nodes
+          verbs:
+          - get
+          - list
+          - patch
+          - watch
+        - apiGroups:
+          - ""
+          resources:
+          - pods
+          verbs:
+          - get
+          - list
+          - patch
+          - watch
+        - apiGroups:
+          - ""
+          resources:
+          - pods/exec
+          verbs:
+          - create
+        - apiGroups:
+          - apps
+          resources:
+          - daemonsets
+          - deployments
+          verbs:
+          - create
+          - delete
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - apps
+          resources:
+          - replicasets
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - batch
+          resources:
+          - jobs
+          - cronjobs
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - discovery.k8s.io
+          resources:
+          - endpointslices
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - kubeovn.io
+          resources:
+          - vpcs
+          - subnets
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - apiextensions.k8s.io
+          resources:
+          - customresourcedefinitions
+          verbs:
+          - create
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - rbac.authorization.k8s.io
+          resources:
+          - clusterrolebindings
+          - clusterroles
+          - rolebindings
+          - roles
+          verbs:
+          - create
+          - delete
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - rbac.authorization.k8s.io
+          resources:
+          - clusterroles
+          - roles
+          verbs:
+          - bind
+          - escalate
+        - apiGroups:
+          - coordination.k8s.io
+          resources:
+          - leases
+          verbs:
+          - create
+          - delete
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - admissionregistration.k8s.io
+          resourceNames:
+          - kube-ovn-operator-installation
+          - kube-ovn-operator-member
+          - kube-ovn-operator-member-delete
+          - kube-ovn-operator-status
+          - kube-ovn-operator-network-warning
+          resources:
+          - validatingadmissionpolicies
+          - validatingadmissionpolicybindings
+          verbs:
+          - get
+        serviceAccountName: kube-ovn-operator
+      deployments:
+      - label:
+          app.kubernetes.io/instance: kube-ovn-operator
+          app.kubernetes.io/name: kube-ovn-operator
+        name: kube-ovn-operator
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app.kubernetes.io/instance: kube-ovn-operator
+              app.kubernetes.io/name: kube-ovn-operator
+          strategy:
+            rollingUpdate:
+              maxSurge: 0
+              maxUnavailable: 1
+            type: RollingUpdate
+          template:
+            metadata:
+              labels:
+                app.kubernetes.io/component: operator
+                app.kubernetes.io/instance: kube-ovn-operator
+                app.kubernetes.io/name: kube-ovn-operator
+            spec:
+              containers:
+              - args:
+                - --namespace=$(POD_NAMESPACE)
+                - --health-probe-bind-address=:8081
+                - --leader-elect=true
+                - --bundle=/etc/kube-ovn-operator/bundle.json
+                env:
+                - name: POD_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                image: registry.alauda.io/kubeovn/kube-ovn-operator:0.1.0
+                imagePullPolicy: IfNotPresent
+                livenessProbe:
+                  httpGet:
+                    path: /healthz
+                    port: health
+                    scheme: HTTP
+                name: operator
+                ports:
+                - containerPort: 8081
+                  name: health
+                  protocol: TCP
+                readinessProbe:
+                  httpGet:
+                    path: /readyz
+                    port: health
+                    scheme: HTTP
+                resources: {}
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                    - ALL
+                  readOnlyRootFilesystem: true
+                  runAsNonRoot: true
+              dnsPolicy: ClusterFirstWithHostNet
+              hostNetwork: true
+              priorityClassName: system-cluster-critical
+              securityContext:
+                fsGroup: 65532
+                seccompProfile:
+                  type: RuntimeDefault
+              serviceAccountName: kube-ovn-operator
+              tolerations:
+              - effect: NoSchedule
+                key: node.kubernetes.io/not-ready
+                operator: Exists
+      permissions:
+      - rules:
+        - apiGroups:
+          - ""
+          resources:
+          - events
+          verbs:
+          - create
+          - patch
+        serviceAccountName: kube-ovn-operator
+    strategy: deployment
+  installModes:
+  - supported: false
+    type: OwnNamespace
+  - supported: false
+    type: SingleNamespace
+  - supported: false
+    type: MultiNamespace
+  - supported: true
+    type: AllNamespaces
+  keywords:
+  - kube-ovn
+  - kubernetes
+  - networking
+  - ovn
+  maturity: alpha
+  minKubeVersion: 1.30.0
+  provider:
+    name: Kube-OVN
+  version: 0.1.0

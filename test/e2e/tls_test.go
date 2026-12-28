@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -64,7 +65,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator OVN TLS", ginkgo.Label("tls"), ginkgo
 		expectedData := maps.Clone(original.Data)
 		delete(expectedData, tlsE2EMissingDataKey)
 		gomega.Expect(maps.EqualFunc(live.Data, expectedData, bytes.Equal)).To(gomega.BeTrue(), "only the removed CA key may differ during the fault")
-		tlsE2EAssertNoSecretMaterial(faulted, original)
+		tlsE2EAssertNoSecretMaterial(ctx, faulted, original)
 
 		ginkgo.By("restoring the administratively removed key and waiting for trust verification")
 		gomega.Eventually(func() error {
@@ -76,7 +77,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator OVN TLS", ginkgo.Label("tls"), ginkgo
 		gomega.Expect(repaired.UID).To(gomega.Equal(original.UID), "administrator repair must not require Secret recreation")
 		tlsE2EAssertSecretDataUnchanged(original, repaired)
 		tlsE2EAssertHealthMatchesSecret(recovered, repaired)
-		tlsE2EAssertNoSecretMaterial(recovered, repaired)
+		tlsE2EAssertNoSecretMaterial(ctx, recovered, repaired)
 	})
 
 	ginkgo.It("rejects changing the active OVN TLS mode without rolling workloads or changing trust", func(ctx ginkgo.SpecContext) {
@@ -118,7 +119,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator OVN TLS", ginkgo.Label("tls"), ginkgo
 		gomega.Expect(live.UID).To(gomega.Equal(original.UID), "a rejected transition must not replace active trust")
 		tlsE2EAssertSecretDataUnchanged(original, live)
 		gomega.Expect(tlsE2ESnapshotWorkloads(ctx, namespace, owner)).To(gomega.Equal(beforeWorkloads), "a rejected transition must not change workload templates")
-		tlsE2EAssertNoSecretMaterial(rejected, original)
+		tlsE2EAssertNoSecretMaterial(ctx, rejected, original)
 
 		ginkgo.By("restoring the requested mode and confirming convergence")
 		gomega.Eventually(func() error {
@@ -281,9 +282,15 @@ func tlsE2EAssertHealthMatchesSecret(current *operatorv1.KubeOVNInstallation, se
 	gomega.Expect(current.Status.TLS.LastRotationTime.Time.Equal(certificate.NotBefore)).To(gomega.BeTrue(), "status.tls.lastRotationTime must reflect the live certificate")
 }
 
-func tlsE2EAssertNoSecretMaterial(current *operatorv1.KubeOVNInstallation, secret *corev1.Secret) {
+func tlsE2EAssertNoSecretMaterial(ctx context.Context, current *operatorv1.KubeOVNInstallation, secret *corev1.Secret) {
 	ginkgo.GinkgoHelper()
 	encodedCurrent, err := json.Marshal(current)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	raw := &unstructured.Unstructured{}
+	raw.SetAPIVersion(operatorv1.GroupVersion.String())
+	raw.SetKind("KubeOVNInstallation")
+	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, raw)).To(gomega.Succeed())
+	encodedStatus, err := json.Marshal(raw.Object["status"])
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	for _, key := range []string{"cacert", "cert", "key"} {
 		value := secret.Data[key]
@@ -293,10 +300,13 @@ func tlsE2EAssertNoSecretMaterial(current *operatorv1.KubeOVNInstallation, secre
 		encodedString, err := json.Marshal(string(value))
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(bytes.Contains(encodedCurrent, encodedString[1:len(encodedString)-1])).To(gomega.BeFalse(), "KubeOVNInstallation must not contain secret data")
+		gomega.Expect(bytes.Contains(encodedStatus, encodedString[1:len(encodedString)-1])).To(gomega.BeFalse(), "KubeOVNInstallation status.reconciliation must not contain secret data")
 		encodedValue := []byte(base64.StdEncoding.EncodeToString(value))
 		gomega.Expect(bytes.Contains(encodedCurrent, encodedValue)).To(gomega.BeFalse(), "KubeOVNInstallation must not contain base64 secret data")
+		gomega.Expect(bytes.Contains(encodedStatus, encodedValue)).To(gomega.BeFalse(), "KubeOVNInstallation status.reconciliation must not contain base64 secret data")
 	}
 	gomega.Expect(bytes.Contains(encodedCurrent, []byte("PRIVATE KEY"))).To(gomega.BeFalse(), "KubeOVNInstallation must not expose private key material")
+	gomega.Expect(bytes.Contains(encodedStatus, []byte("PRIVATE KEY"))).To(gomega.BeFalse(), "KubeOVNInstallation status.reconciliation must not expose private key material")
 }
 
 type tlsE2EWorkloadSnapshot struct {

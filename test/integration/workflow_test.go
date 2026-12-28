@@ -5,8 +5,6 @@ package integration
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -21,17 +19,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	operatorv1alpha1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 	"github.com/kubeovn/kube-ovn-operator/pkg/controller"
-	"github.com/kubeovn/kube-ovn-operator/pkg/journal"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
@@ -72,75 +65,42 @@ func (d *workflowDatabase) inspections(node string) int {
 }
 
 // TestFreshInstallationRendersAndResumes covers the integrated reconcile path
-// against a real API server without starting Kubernetes workload controllers.
+// against a real API server with native admission policies and the real
+// Operator ServiceAccount without starting Kubernetes workload controllers.
 func TestFreshInstallationRendersAndResumes(t *testing.T) {
-	local := false
-	env := &envtest.Environment{
-		UseExistingCluster:    &local,
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "charts", "kube-ovn-operator", "crds")},
-		ErrorIfCRDPathMissing: true,
-	}
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		env.DownloadBinaryAssets = true
-		env.DownloadBinaryAssetsVersion = "1.34.1"
-		env.BinaryAssetsDirectory = filepath.Join("..", "..", "bin", "envtest")
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-	cfg.QPS = 100
-	cfg.Burst = 200
-
-	scheme := runtime.NewScheme()
-	if err = clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err = apiextensionsv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err = operatorv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	env := startTestEnvironment(t)
 	ctx := t.Context()
-	createWorkflowObjects(ctx, t, c)
+	createWorkflowObjects(ctx, t, env.admin)
 	db := newWorkflowDatabase()
-	r := controller.New(c, workflowBundle(), db)
+	reconciler := controller.New(env.operator, workflowBundle(), db)
 	request := reconcile.Request{NamespacedName: types.NamespacedName{Name: model.Name}}
 
-	driveWorkflow(ctx, t, r, request, func(ctx context.Context) (bool, error) {
-		_, found, err := workflowJournal(ctx, c)
+	driveWorkflow(ctx, t, reconciler, request, func(ctx context.Context) (bool, error) {
+		installation := getWorkflowInstallation(ctx, env.admin, t)
+		record, found, err := unstructured.NestedMap(installation.Object, "status", "reconciliation")
 		if err != nil || !found {
 			return false, err
 		}
-		installation := getWorkflowInstallation(ctx, c, t)
+		if got, _ := record["installationUID"].(string); got != string(installation.GetUID()) {
+			return false, nil
+		}
 		started, _, err := unstructured.NestedBool(installation.Object, "status", "bootstrap", "operandWriteStarted")
 		return started, err
-	}, "bootstrap write-ahead state")
+	}, "durable reconciliation checkpoint before bootstrap writes")
 
 	// A fresh Reconciler simulates a leader restart after durable state was
 	// recorded but before the remaining dependencies had been rendered.
-	r = controller.New(c, workflowBundle(), db)
-	driveWorkflow(ctx, t, r, request, func(ctx context.Context) (bool, error) {
+	reconciler = controller.New(env.operator, workflowBundle(), db)
+	driveWorkflow(ctx, t, reconciler, request, func(ctx context.Context) (bool, error) {
 		var crd apiextensionsv1.CustomResourceDefinition
-		if err := c.Get(ctx, client.ObjectKey{Name: "subnets.kubeovn.io"}, &crd); err != nil {
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: "subnets.kubeovn.io"}, &crd); err != nil {
 			if apierrors.IsNotFound(err) {
 				return false, nil
 			}
 			return false, err
 		}
 		var role rbacv1.ClusterRole
-		if err := c.Get(ctx, client.ObjectKey{Name: "system:ovn"}, &role); err != nil {
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: "system:ovn"}, &role); err != nil {
 			if apierrors.IsNotFound(err) {
 				return false, nil
 			}
@@ -151,76 +111,81 @@ func TestFreshInstallationRendersAndResumes(t *testing.T) {
 
 	// Restart once more from a partially rendered installation and require the
 	// complete primary network resource set to converge.
-	r = controller.New(c, workflowBundle(), db)
-	driveWorkflow(ctx, t, r, request, func(ctx context.Context) (bool, error) {
-		return workflowResourcesRendered(ctx, c)
+	reconciler = controller.New(env.operator, workflowBundle(), db)
+	driveWorkflow(ctx, t, reconciler, request, func(ctx context.Context) (bool, error) {
+		return workflowResourcesRendered(ctx, env.admin)
 	}, "rendered network resources")
 
-	assertWorkflowRendered(ctx, c, db, t)
-	installation := getWorkflowInstallation(ctx, c, t)
+	assertWorkflowRendered(ctx, t, env, db)
+	installation := getWorkflowInstallation(ctx, env.admin, t)
 	assertWorkflowStatus(t, installation)
-	before := captureWorkflowResources(ctx, c, t)
-	beforeConfigMapUID := workflowConfigMapUID(ctx, c, t)
-	beforeBinding := workflowSavedBinding(ctx, c, installation, t)
+	before := captureWorkflowResources(ctx, env.admin, t)
+	beforeReconciliation := runtime.DeepCopyJSON(installationReconciliation(t, installation))
+	beforeConfigMapUID := workflowConfigMapUID(ctx, env.admin, t)
+	beforeBinding := workflowSavedBinding(ctx, t, env.operator, installation)
 
 	// A new pass without a desired-state change must observe only and leave the
 	// managed API objects untouched.
-	if _, err := r.Reconcile(ctx, request); err != nil {
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
 		t.Fatalf("idempotent Reconcile() error = %v", err)
 	}
-	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, c, t), before)
+	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, env.admin, t), before)
+	idle := getWorkflowInstallation(ctx, env.admin, t)
+	if afterReconciliation := installationReconciliation(t, idle); !reflect.DeepEqual(afterReconciliation, beforeReconciliation) {
+		t.Fatalf("idempotent reconciliation changed status.reconciliation:\n before=%#v\n after=%#v", beforeReconciliation, afterReconciliation)
+	}
 
 	// Pause managed writes, delete a repairable base object, and verify status
-	// still advances while the journal and managed objects remain untouched.
-	installation = getWorkflowInstallation(ctx, c, t)
+	// still advances while managed objects and durable reconciliation remain untouched.
+	installation = getWorkflowInstallation(ctx, env.admin, t)
 	if err := unstructured.SetNestedField(installation.Object, "Unmanaged", "spec", "managementState"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Update(ctx, installation); err != nil {
+	if err := env.admin.Update(ctx, installation); err != nil {
 		t.Fatalf("pause Installation: %v", err)
 	}
-	pausedResources := captureWorkflowResources(ctx, c, t)
-	journalBefore := captureWorkflowJournal(ctx, c, t)
+	pausedResources := captureWorkflowResources(ctx, env.admin, t)
+	pausedReconciliation := runtime.DeepCopyJSON(installationReconciliation(t, getWorkflowInstallation(ctx, env.admin, t)))
 	vpcNAT := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ovn-vpc-nat-gw-config", Namespace: workflowNamespace}}
-	if err := c.Delete(ctx, vpcNAT.DeepCopy()); err != nil {
+	if err := env.admin.Delete(ctx, vpcNAT.DeepCopy()); err != nil {
 		t.Fatalf("delete repairable ConfigMap: %v", err)
 	}
-	if _, err := r.Reconcile(ctx, request); err != nil {
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
 		t.Fatalf("paused Reconcile() error = %v", err)
 	}
-	paused := getWorkflowInstallation(ctx, c, t)
+	paused := getWorkflowInstallation(ctx, env.admin, t)
 	workflowRequireCondition(t, paused, "ReconciliationPaused", "True")
 	workflowRequireCondition(t, paused, "Progressing", "False")
-	if err := c.Get(ctx, client.ObjectKey{Name: "ovn-vpc-nat-gw-config", Namespace: workflowNamespace}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+	if err := env.admin.Get(ctx, client.ObjectKey{Name: "ovn-vpc-nat-gw-config", Namespace: workflowNamespace}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("paused reconciliation recreated ConfigMap: %v", err)
 	}
-	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, c, t), pausedResources)
-	if journalAfter := captureWorkflowJournal(ctx, c, t); !reflect.DeepEqual(journalAfter.Data, journalBefore.Data) || journalAfter.ResourceVersion != journalBefore.ResourceVersion {
-		t.Fatalf("paused reconciliation wrote journal: before=%s after=%s", journalBefore.ResourceVersion, journalAfter.ResourceVersion)
+	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, env.admin, t), pausedResources)
+	if afterReconciliation := installationReconciliation(t, paused); !reflect.DeepEqual(afterReconciliation, pausedReconciliation) {
+		t.Fatalf("paused reconciliation changed status.reconciliation:\n before=%#v\n after=%#v", pausedReconciliation, afterReconciliation)
 	}
 
 	// Resume with another fresh Reconciler. The deleted support ConfigMap must
 	// be recreated while existing allocations and Central placement stay put.
-	installation = getWorkflowInstallation(ctx, c, t)
+	installation = getWorkflowInstallation(ctx, env.admin, t)
 	if err := unstructured.SetNestedField(installation.Object, "Managed", "spec", "managementState"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Update(ctx, installation); err != nil {
+	if err := env.admin.Update(ctx, installation); err != nil {
 		t.Fatalf("resume Installation: %v", err)
 	}
-	r = controller.New(c, workflowBundle(), db)
-	driveWorkflow(ctx, t, r, request, func(ctx context.Context) (bool, error) {
-		if err := c.Get(ctx, client.ObjectKey{Name: "ovn-vpc-nat-gw-config", Namespace: workflowNamespace}, &corev1.ConfigMap{}); err != nil {
+	reconciler = controller.New(env.operator, workflowBundle(), db)
+	driveWorkflow(ctx, t, reconciler, request, func(ctx context.Context) (bool, error) {
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: "ovn-vpc-nat-gw-config", Namespace: workflowNamespace}, &corev1.ConfigMap{}); err != nil {
 			if apierrors.IsNotFound(err) {
 				return false, nil
 			}
 			return false, err
 		}
-		current := getWorkflowInstallation(ctx, c, t)
+		current := getWorkflowInstallation(ctx, env.admin, t)
 		return workflowConditionStatus(current, "ReconciliationPaused") == "False", nil
 	}, "resumed reconciliation")
-	assertWorkflowRendered(ctx, c, db, t)
-	resumed := captureWorkflowResources(ctx, c, t)
+	assertWorkflowRendered(ctx, t, env, db)
+	resumed := captureWorkflowResources(ctx, env.admin, t)
 	if resumed.services["ovn-central1"].uid != before.services["ovn-central1"].uid ||
 		resumed.services["ovn-nb"].uid != before.services["ovn-nb"].uid {
 		t.Fatal("resume replaced allocated member Services")
@@ -228,10 +193,11 @@ func TestFreshInstallationRendersAndResumes(t *testing.T) {
 	if resumed.deployments["ovn-central1"].uid != before.deployments["ovn-central1"].uid {
 		t.Fatal("resume replaced the independent Central Deployment")
 	}
-	if workflowConfigMapUID(ctx, c, t) == beforeConfigMapUID {
+	if workflowConfigMapUID(ctx, env.admin, t) == beforeConfigMapUID {
 		t.Fatal("resume did not recreate the deleted support ConfigMap")
 	}
-	if afterBinding := workflowSavedBinding(ctx, c, getWorkflowInstallation(ctx, c, t), t); !reflect.DeepEqual(afterBinding, beforeBinding) {
+	resumedInstallation := getWorkflowInstallation(ctx, env.admin, t)
+	if afterBinding := workflowSavedBinding(ctx, t, env.operator, resumedInstallation); !reflect.DeepEqual(afterBinding, beforeBinding) {
 		t.Fatalf("resume changed persisted Central binding:\n before=%#v\n after=%#v", beforeBinding, afterBinding)
 	}
 	if got := db.inspections(workflowNodeName); got != 1 {
@@ -240,6 +206,11 @@ func TestFreshInstallationRendersAndResumes(t *testing.T) {
 }
 
 func createWorkflowObjects(ctx context.Context, t *testing.T, c client.Client) {
+	t.Helper()
+	createWorkflowObjectsWithSpec(ctx, t, c, workflowSpec())
+}
+
+func createWorkflowObjectsWithSpec(ctx context.Context, t *testing.T, c client.Client, spec map[string]any) {
 	t.Helper()
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: workflowNamespace}}
 	if err := c.Create(ctx, namespace); err != nil {
@@ -269,7 +240,7 @@ func createWorkflowObjects(ctx context.Context, t *testing.T, c client.Client) {
 
 	installation := model.Installation()
 	installation.SetName(model.Name)
-	installation.Object["spec"] = workflowSpec()
+	installation.Object["spec"] = spec
 	if err := c.Create(ctx, installation); err != nil {
 		t.Fatalf("create Installation: %v", err)
 	}
@@ -280,7 +251,6 @@ func workflowSpec() map[string]any {
 		"managementState": "Managed",
 		"config": map[string]any{
 			"namespace": workflowNamespace,
-			"features":  map[string]any{"enableAnp": true},
 			"image": map[string]any{
 				"registry": "registry.example.test",
 				"repositories": map[string]any{
@@ -342,28 +312,13 @@ func getWorkflowInstallation(ctx context.Context, c client.Client, t *testing.T)
 	return installation
 }
 
-func workflowSavedBinding(ctx context.Context, c client.Client, installation *unstructured.Unstructured, t *testing.T) model.Binding {
+func workflowSavedBinding(ctx context.Context, t *testing.T, c client.Client, installation *unstructured.Unstructured) model.Binding {
 	t.Helper()
-	store, err := journal.Open(ctx, c, workflowNamespace, installation.GetUID())
-	if err != nil {
-		t.Fatalf("open journal: %v", err)
-	}
+	store := openTestJournal(ctx, t, c, installation, workflowNamespace)
 	if !store.Exists || len(store.State.Bindings) != 1 {
-		t.Fatalf("journal has exists=%v bindings=%#v", store.Exists, store.State.Bindings)
+		t.Fatalf("status reconciliation has exists=%v bindings=%#v", store.Exists, store.State.Bindings)
 	}
 	return store.State.Bindings[0]
-}
-
-func workflowJournal(ctx context.Context, c client.Client) (*corev1.ConfigMap, bool, error) {
-	record := &corev1.ConfigMap{}
-	err := c.Get(ctx, client.ObjectKey{Name: model.RecordName, Namespace: workflowNamespace}, record)
-	if apierrors.IsNotFound(err) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return record, true, nil
 }
 
 func workflowResourcesRendered(ctx context.Context, c client.Client) (bool, error) {
@@ -418,36 +373,34 @@ func workflowResourcesRendered(ctx context.Context, c client.Client) (bool, erro
 		}
 		return false, err
 	}
-	_, found, err := workflowJournal(ctx, c)
-	if err != nil || !found {
+	installation := model.Installation()
+	if err := c.Get(ctx, client.ObjectKey{Name: model.Name}, installation); err != nil {
+		return false, err
+	}
+	if _, found, err := unstructured.NestedMap(installation.Object, "status", "reconciliation"); err != nil || !found {
 		return false, err
 	}
 	return true, nil
 }
 
-func assertWorkflowRendered(ctx context.Context, c client.Client, db *workflowDatabase, t *testing.T) {
+func assertWorkflowRendered(ctx context.Context, t *testing.T, env *testEnvironment, db *workflowDatabase) {
 	t.Helper()
+	c := env.admin
 	installation := getWorkflowInstallation(ctx, c, t)
 	if !workflowHasFinalizer(installation) {
 		t.Fatal("Installation is missing the primary CNI finalizer")
 	}
-	record, found, err := workflowJournal(ctx, c)
-	if err != nil || !found {
-		t.Fatalf("read journal: found=%v err=%v", found, err)
-	}
-	if record.Labels[journal.InstallationUIDLabel] != string(installation.GetUID()) {
-		t.Fatalf("journal UID label = %q, want %q", record.Labels[journal.InstallationUIDLabel], installation.GetUID())
-	}
-	store, err := journal.Open(ctx, c, workflowNamespace, installation.GetUID())
-	if err != nil {
-		t.Fatalf("open journal: %v", err)
-	}
+	store := openTestJournal(ctx, t, env.operator, installation, workflowNamespace)
 	if !store.Exists || store.State.Pending != nil || len(store.State.Bindings) != 1 {
-		t.Fatalf("journal state has pending=%#v bindings=%#v", store.State.Pending, store.State.Bindings)
+		t.Fatalf("status reconciliation state has exists=%v pending=%#v bindings=%#v",
+			store.Exists, store.State.Pending, store.State.Bindings)
 	}
+	record := requireReconciliationIdentity(t, installation, workflowNamespace)
+	requireNoPending(t, record)
 	binding := store.State.Bindings[0]
-	if binding.Node != workflowNodeName || binding.Address != workflowNodeIP || binding.StorageID != "local-"+workflowNodeName {
-		t.Fatalf("journal binding = %#v", binding)
+	if binding.Node != workflowNodeName || binding.Address != workflowNodeIP ||
+		binding.StorageID != "local-"+workflowNodeName || binding.StoragePath == "" || binding.NodeUID == "" {
+		t.Fatalf("reconciliation binding = %#v", binding)
 	}
 	for field, value := range map[string]string{
 		"NBCID": binding.NBCID,
@@ -456,12 +409,13 @@ func assertWorkflowRendered(ctx context.Context, c client.Client, db *workflowDa
 		"SBSID": binding.SBSID,
 	} {
 		if value == "" {
-			t.Fatalf("journal %s is empty", field)
+			t.Fatalf("reconciliation %s is empty", field)
 		}
 	}
-	if started, _ := store.State.Bootstrap["started-central-0"].(bool); !started {
-		t.Fatalf("journal bootstrap state = %#v", store.State.Bootstrap)
+	if started, _ := store.State.Bootstrap["startedCentral0"].(bool); !started {
+		t.Fatalf("reconciliation bootstrap state = %#v", store.State.Bootstrap)
 	}
+	assertNoLegacyJournalConfigMaps(t, c, workflowNamespace)
 
 	coreCRDs := 0
 	var crds apiextensionsv1.CustomResourceDefinitionList
@@ -488,15 +442,7 @@ func assertWorkflowRendered(ctx context.Context, c client.Client, db *workflowDa
 	if coreCRDs != 25 {
 		t.Fatalf("Kube-OVN CRDs = %d, want 25", coreCRDs)
 	}
-	for kind, version := range map[string]string{
-		"AdminNetworkPolicyList": "v1alpha1", "BaselineAdminNetworkPolicyList": "v1alpha1", "ClusterNetworkPolicyList": "v1beta1",
-	} {
-		list := &unstructured.UnstructuredList{}
-		list.SetGroupVersionKind(schema.GroupVersionKind{Group: "policy.networking.k8s.io", Version: version, Kind: kind})
-		if err := c.List(ctx, list); err != nil {
-			t.Fatalf("list %s/%s after enabling ANP: %v", version, kind, err)
-		}
-	}
+	requirePolicyAPIsAbsent(t, c)
 
 	for _, name := range []string{"system:ovn", "system:ovn-ovs", "system:kube-ovn-cni"} {
 		var role rbacv1.ClusterRole
@@ -539,7 +485,7 @@ func assertWorkflowRendered(ctx context.Context, c client.Client, db *workflowDa
 	if !metav1.IsControlledBy(&central, installation) {
 		t.Fatal("Central Deployment is not controlled by the Installation")
 	}
-	env := workflowDeploymentEnv(&central)
+	deploymentEnv := workflowDeploymentEnv(&central)
 	for key, want := range map[string]string{
 		"OVN_START_MODE": "seed",
 		"OVN_STORAGE_ID": binding.StorageID,
@@ -548,8 +494,8 @@ func assertWorkflowRendered(ctx context.Context, c client.Client, db *workflowDa
 		"OVN_SB_CID":     binding.SBCID,
 		"OVN_SB_SID":     binding.SBSID,
 	} {
-		if env[key] != want {
-			t.Fatalf("Central env %s = %q, want %q", key, env[key], want)
+		if deploymentEnv[key] != want {
+			t.Fatalf("Central env %s = %q, want %q", key, deploymentEnv[key], want)
 		}
 	}
 	var controllerDeployment appsv1.Deployment
@@ -558,6 +504,10 @@ func assertWorkflowRendered(ctx context.Context, c client.Client, db *workflowDa
 	}
 	if !workflowHasImage(&controllerDeployment, "registry.example.test/kubeovn/kube-ovn@sha256:"+strings.Repeat("a", 64)) {
 		t.Fatal("Controller Deployment does not use the configured registry and immutable image digest")
+	}
+	if !workflowHasContainerArg(&controllerDeployment, "--enable-anp=false") ||
+		workflowHasContainerArg(&controllerDeployment, "--enable-anp=true") {
+		t.Fatalf("default Controller Deployment args = %#v, want --enable-anp=false", lifecycleDeploymentArgs(&controllerDeployment))
 	}
 	for _, name := range []string{"ovs-ovn", "kube-ovn-cni"} {
 		var daemonSet appsv1.DaemonSet
@@ -599,6 +549,12 @@ func assertWorkflowStatus(t *testing.T, installation *unstructured.Unstructured)
 	phase, found, err := unstructured.NestedString(installation.Object, "status", "bootstrap", "phase")
 	if err != nil || !found || phase != "Applying" {
 		t.Fatalf("bootstrap.phase = %q found=%v err=%v, want Applying", phase, found, err)
+	}
+	record := requireReconciliationIdentity(t, installation, workflowNamespace)
+	requireNoPending(t, record)
+	bindings, found, err := unstructured.NestedSlice(record, "bindings")
+	if err != nil || !found || len(bindings) != 1 {
+		t.Fatalf("status.reconciliation.bindings = %#v found=%v err=%v, want 1", bindings, found, err)
 	}
 	workflowRequireCondition(t, installation, "Progressing", "True")
 	workflowRequireCondition(t, installation, "Available", "False")
@@ -656,15 +612,6 @@ func workflowConfigMapUID(ctx context.Context, c client.Client, t *testing.T) ty
 	return configMap.UID
 }
 
-func captureWorkflowJournal(ctx context.Context, c client.Client, t *testing.T) *corev1.ConfigMap {
-	t.Helper()
-	record, found, err := workflowJournal(ctx, c)
-	if err != nil || !found {
-		t.Fatalf("capture journal: found=%v err=%v", found, err)
-	}
-	return record
-}
-
 func assertWorkflowResourcesUnchanged(t *testing.T, after, before workflowSnapshot) {
 	t.Helper()
 	if !reflect.DeepEqual(after.services, before.services) {
@@ -692,6 +639,17 @@ func workflowHasImage(deployment *appsv1.Deployment, image string) bool {
 	for _, container := range deployment.Spec.Template.Spec.Containers {
 		if container.Image == image {
 			return true
+		}
+	}
+	return false
+}
+
+func workflowHasContainerArg(deployment *appsv1.Deployment, want string) bool {
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		for _, arg := range container.Args {
+			if arg == want {
+				return true
+			}
 		}
 	}
 	return false

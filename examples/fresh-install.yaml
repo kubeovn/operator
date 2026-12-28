@@ -1,4 +1,12 @@
-# Replace the sample documented CIDRs, selector, and tunnel interface before use.
+# Apply after the management Chart and its native admission policies are active.
+# Create namespace kube-ovn first, and replace the sample documented CIDRs,
+# selector, and tunnel interface before use. Inspect status.reconciliation after
+# the Operator observes this request.
+# features.enableAnp is disabled by default. Before enabling it on a fresh or
+# non-adopted Installation, externally preinstall AdminNetworkPolicy and
+# BaselineAdminNetworkPolicy v1alpha1 and ClusterNetworkPolicy v1beta1 CRDs
+# using the offline manifests in pkg/render/assets/crds after checking the API
+# server accepts them; the Operator never creates, overwrites or deletes them.
 apiVersion: operator.kubeovn.io/v1alpha1
 kind: KubeOVNInstallation
 metadata:

@@ -343,6 +343,13 @@ func placementE2ECaptureBindings(ctx context.Context) (placementE2EBindingState,
 	if err := f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, current); err != nil {
 		return placementE2EBindingState{}, err
 	}
+	_, reconciliation, err := frameworkFetchReconciliation(ctx)
+	if err != nil {
+		return placementE2EBindingState{}, err
+	}
+	if issue := frameworkReconciliationReadyIssue(current, reconciliation); issue != "" {
+		return placementE2EBindingState{}, errors.New(issue)
+	}
 	if current.Status.AppliedRevision == nil || current.Status.Central == nil || current.Status.Central.TopologyRevision == nil {
 		return placementE2EBindingState{}, errors.New("Installation has not published a committed Central topology")
 	}
@@ -361,8 +368,8 @@ func placementE2ECaptureBindings(ctx context.Context) (placementE2EBindingState,
 
 	state := placementE2EBindingState{
 		installationUID: current.UID,
-		appliedRevision: *current.Status.AppliedRevision,
-		topologyRev:     *current.Status.Central.TopologyRevision,
+		appliedRevision: reconciliation.Applied.Revision,
+		topologyRev:     reconciliation.Applied.TopologyRevision,
 		nodeIPs:         append([]string(nil), current.Status.Central.NodeIPs...),
 		available:       conditionStatus(current, "Available"),
 		degraded:        conditionStatus(current, "Degraded"),

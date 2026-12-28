@@ -1,5 +1,12 @@
 # Replace the Helm release coordinates. Omit spec.config so the Operator imports
 # the deployed Helm settings and writes the imported value back to this object.
+# Import evidence and the single sanitized preview are kept in structured status
+# (status.adoption.planHash and status.reconciliation.adoption.plan), not in an
+# Operator ConfigMap or plan.json.
+# Imported features.enableAnp is retained and existing ANP/BANP/CNP APIs are
+# reused; a missing API is reported as PolicyAPIsUnavailable rather than
+# disabling ANP. A legacy v1alpha2-only ClusterNetworkPolicy CRD upgrades in
+# place before Controller rollout, retaining v1alpha2 and existing instances.
 apiVersion: operator.kubeovn.io/v1alpha1
 kind: KubeOVNInstallation
 metadata:

@@ -40,6 +40,11 @@ var _ = ginkgo.Describe("Kube-OVN Operator standalone management plane", ginkgo.
 		ginkgo.By("checking that neither Members nor network workloads were created")
 		blockedE2EAssertNoResources(ctx)
 
+		ginkgo.By("verifying native admission policies are installed without a self-hosted webhook")
+		frameworkAssertNativePolicies(ctx, f.OperatorNamespace)
+		chartE2EExpectNoLegacyAdmission(ctx, f.OperatorNamespace, f.OperatorName)
+		frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
+
 		ginkgo.By("rejecting an Adopt request with manually supplied configuration")
 		mode, name, ns := operatorv1.AdoptionModeAdopt, "kube-ovn", "kube-system"
 		request := &operatorv1.KubeOVNInstallation{
@@ -50,7 +55,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator standalone management plane", ginkgo.
 			},
 		}
 		err = f.Client.Create(ctx, request, client.DryRunAll)
-		admissionE2EExpectWebhookDenied(err, "validate-installation.operator.kubeovn.io", "ConfigImportRequired")
+		e2eExpectVAPDenied(err, e2ePolicyInstallation, "ConfigImportRequired")
 	})
 })
 

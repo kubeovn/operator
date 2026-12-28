@@ -51,8 +51,6 @@ spec:
           imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
           args:
             - --namespace=$(POD_NAMESPACE)
-            - --webhook-cert-dir=/etc/webhook
-            - --webhook-port=9443
             - --health-probe-bind-address=:8081
             - --leader-elect=true
             - --bundle=/etc/kube-ovn-operator/bundle.json
@@ -62,9 +60,6 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
           ports:
-            - name: webhook
-              containerPort: 9443
-              protocol: TCP
             - name: health
               containerPort: 8081
               protocol: TCP
@@ -89,12 +84,3 @@ spec:
                 - ALL
             readOnlyRootFilesystem: true
             runAsNonRoot: true
-          volumeMounts:
-            - name: webhook-certs
-              mountPath: /etc/webhook
-              readOnly: true
-      volumes:
-        - name: webhook-certs
-          secret:
-            secretName: {{ include "kubeovn-operator.webhookSecretName" . }}
-            defaultMode: 0440

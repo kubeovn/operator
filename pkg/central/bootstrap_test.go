@@ -28,7 +28,7 @@ func TestBootstrapSingleVoterPersistsIdentitiesBeforeStart(t *testing.T) {
 	if binding.Node != "node-a" || binding.StorageID != "storage-node-a" || binding.Mode != "seed" {
 		t.Fatalf("binding = %#v", binding)
 	}
-	if state.Bootstrap["started-central-0"] != true {
+	if state.Bootstrap["startedCentral0"] != true {
 		t.Fatalf("bootstrap state = %#v", state.Bootstrap)
 	}
 
@@ -184,7 +184,7 @@ func TestBootstrapLostJoinSaveDoesNotStartThatDeployment(t *testing.T) {
 		t.Fatalf("joining Deployment started before its start intent persisted: %#v", f.writer.ensureCalls)
 	}
 	persisted := f.savedState()
-	if persisted.Bootstrap["started-central-1"] != true {
+	if persisted.Bootstrap["startedCentral1"] != true {
 		t.Fatalf("join start intent was not saved: %#v", persisted.Bootstrap)
 	}
 	if liveCentralDeployment(t, p, 1) != nil || liveCentralDeployment(t, p, 2) != nil {

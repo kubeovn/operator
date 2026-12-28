@@ -613,6 +613,9 @@ func previewSensitiveName(name string) bool {
 	for _, token := range []string{
 		"password", "passwd", "passphrase", "token", "secret", "private",
 		"credential", "certificate", "tls.key", "tls_key", "client-key",
+		"tls.crt", "tls_crt", "ca.crt", "ca_crt", "tls.cert", "tls_cert",
+		"client.crt", "client.key", ".crt", ".key", "apikey", "api_key",
+		"authorization",
 	} {
 		if strings.Contains(lower, token) {
 			return true

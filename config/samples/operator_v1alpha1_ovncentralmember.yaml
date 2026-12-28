@@ -1,0 +1,11 @@
+# Illustrative example only. OVNCentralMember records are created and owned by
+# the Operator; administrators only change spec.nodeName after initialization.
+apiVersion: operator.kubeovn.io/v1alpha1
+kind: OVNCentralMember
+metadata:
+  name: central-0
+spec:
+  installationRef:
+    name: cluster
+    uid: replace-with-cluster-uid
+  nodeName: replace-with-node-name

@@ -52,8 +52,8 @@ func TestWriterLossAndReentry(t *testing.T) {
 	if _, err := w.Ensure(ctx, desired); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("create result = %v", err)
 	}
-	// Simulate leader handover. The new controller has only the ConfigMap and live resources.
-	next, err := r.open(ctx, installation)
+	// Simulate leader handover. The new controller has only the status checkpoint and live operand.
+	next, err := r.open(ctx, installationFor(t, r.client))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +89,7 @@ func TestWriterLossAndReentry(t *testing.T) {
 	if live.Data["managed"] != "b" || live.Data["external"] != "keep" {
 		t.Fatalf("data = %v", live.Data)
 	}
+	assertNoJournalConfigMaps(t, r.client)
 }
 
 func TestWriterRechecksGenerationAndEntryPause(t *testing.T) {
@@ -140,6 +141,19 @@ func TestNoSecretsInInventory(t *testing.T) {
 	if len(entry.Managed) > 0 || entry.UID == "" {
 		t.Fatalf("invalid Secret inventory: managed bytes=%d UID=%s", len(entry.Managed), entry.UID)
 	}
+	liveSecret := &corev1.Secret{}
+	if err := r.client.Get(t.Context(), client.ObjectKeyFromObject(secret), liveSecret); err != nil {
+		t.Fatal(err)
+	}
+	live := installationFor(t, r.client)
+	inventory, ok := reconciliationFor(t, live)["inventory"].(map[string]any)
+	if !ok {
+		t.Fatalf("status inventory = %#v", reconciliationFor(t, live)["inventory"])
+	}
+	persisted, ok := inventory[model.Key("Secret", secret.Namespace, secret.Name)].(map[string]any)
+	if !ok || persisted["managed"] != nil || persisted["uid"] != string(liveSecret.UID) {
+		t.Fatalf("persisted Secret inventory = %#v", persisted)
+	}
 }
 
 func TestWriterResolvesMissingCreateFromLatestTarget(t *testing.T) {
@@ -158,7 +172,7 @@ func TestWriterResolvesMissingCreateFromLatestTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	next, err := r.open(ctx, install)
+	next, err := r.open(ctx, installationFor(t, r.client))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +209,7 @@ func TestWriterResolveMissingCreatePreservesAmbiguousReads(t *testing.T) {
 	if err := w.begin(ctx, e, "create"); err != nil {
 		t.Fatal(err)
 	}
-	next, err := r.open(ctx, install)
+	next, err := r.open(ctx, installationFor(t, r.client))
 	if err != nil {
 		t.Fatal(err)
 	}

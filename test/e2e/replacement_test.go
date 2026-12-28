@@ -4,6 +4,8 @@ package e2e
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -20,7 +22,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
-	"github.com/kubeovn/kube-ovn-operator/pkg/journal"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 	"github.com/kubeovn/kube-ovn-operator/pkg/raft"
 )
@@ -52,8 +53,10 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 		replicaCount := centralE2EReplicaCount(before)
 		gomega.Expect(replicaCount).To(gomega.Equal(3), "the replace suite requires a three-voter Central installation")
 		namespace := operandNamespace(ctx)
-		beforeAppliedRevision := centralE2EAppliedRevision(before)
-		beforeTopologyRevision := centralE2ETopologyRevision(before)
+		beforeReconciliation, _ := frameworkAssertReconciliationReady(ctx, before)
+		beforeAppliedRevision := beforeReconciliation.Applied.Revision
+		beforeTopologyRevision := beforeReconciliation.Applied.TopologyRevision
+		gomega.Expect(beforeTopologyRevision).To(gomega.Equal(centralE2ETopologyRevision(before)))
 		beforeSlots := centralE2ELoadSlots(ctx, namespace, replicaCount)
 		beforeServices := centralE2ELoadServices(ctx, namespace, centralE2EAllServiceNames(replicaCount))
 
@@ -106,6 +109,7 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 		})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "inspect replacement Node %s; it must run a Kube-OVN hostPID workload that can verify %s", targetNodeName, storagePath)
 		gomega.Expect(host.StorageID).NotTo(gomega.BeEmpty(), "replacement Node %s storage has no stable identity", targetNodeName)
+		targetStorageID := host.StorageID
 		gomega.Expect(host.Clean).To(gomega.BeTrue(), "replacement Node %s storage at %s is not clean", targetNodeName, storagePath)
 		gomega.Expect(host.Idle).To(gomega.BeTrue(), "replacement Node %s storage at %s is still in use", targetNodeName, storagePath)
 
@@ -131,7 +135,7 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 				current.Status.TopologyRevision != nil && *current.Status.TopologyRevision == beforeTopologyRevision+1 {
 				gomega.StopTrying("replacement committed before the Operator could be stopped").Now()
 			}
-			g.Expect(replacement).NotTo(gomega.BeNil(), "waiting for the Operator to journal the replacement")
+			g.Expect(replacement).NotTo(gomega.BeNil(), "waiting for the Operator to record the replacement checkpoint")
 			rank := replaceE2EStageRank(replacement.Stage)
 			g.Expect(rank).To(gomega.BeNumerically(">=", replaceE2EStageRank(operatorv1.ReplacementStageJoiningNewMember)),
 				"waiting for the replacement to reach JoiningNewMember, current stage is %s", replacement.Stage)
@@ -165,33 +169,61 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 		gomega.Expect(centralE2EIDMatches(interruptedNBID, sourceNBID)).To(gomega.BeFalse())
 		gomega.Expect(centralE2EIDMatches(interruptedSBID, sourceSBID)).To(gomega.BeFalse())
 
-		ginkgo.By("stopping the Operator and verifying the replacement journal still records an uncommitted move")
+		ginkgo.By("stopping the Operator and verifying the replacement checkpoints still record an uncommitted move")
 		restoreNeeded := true
 		restoreOperator := func(restoreCtx context.Context) {
 			if restoreNeeded {
-				replaceE2EScaleOperator(restoreCtx, operator, operatorReplicas)
+				scaleOperator(restoreCtx, operator, operatorReplicas)
 				restoreNeeded = false
 			}
 		}
 		ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
 			restoreOperator(cleanupCtx)
 		})
-		replaceE2EScaleOperator(ctx, operator, 0)
+		scaleOperator(ctx, operator, 0)
 
-		// The journal is written before status. Read it after all old Operator
-		// Pods exit, with no new Operator able to advance the move yet.
-		record, err := journal.Open(ctx, f.Client, namespace, before.UID)
+		// Member checkpoints are written before the Installation status
+		// references their digest. Re-read both after all old Operator Pods
+		// exit, with no new Operator able to advance the move yet.
+		_, stoppedReconciliation, err := frameworkFetchReconciliation(ctx)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(record.Exists).To(gomega.BeTrue())
-		gomega.Expect(record.State.Applied).NotTo(gomega.BeNil())
-		gomega.Expect(record.State.Applied.Revision).To(gomega.Equal(beforeAppliedRevision))
-		gomega.Expect(record.State.Applied.TopologyRevision).To(gomega.Equal(beforeTopologyRevision))
-		gomega.Expect(record.State.Move["slot"]).To(gomega.Equal(source.Member.Name), "replacement checkpoint disappeared before the old Operator exited")
-		gomega.Expect(record.State.Bindings).To(gomega.HaveLen(replicaCount))
-		targetBinding := record.State.Bindings[slot]
+		gomega.Expect(stoppedReconciliation.InstallationUID).To(gomega.Equal(string(before.UID)))
+		gomega.Expect(stoppedReconciliation.Namespace).To(gomega.Equal(namespace))
+		gomega.Expect(stoppedReconciliation.Applied).NotTo(gomega.BeNil())
+		gomega.Expect(stoppedReconciliation.Applied.Revision).To(gomega.Equal(beforeAppliedRevision))
+		gomega.Expect(stoppedReconciliation.Applied.TopologyRevision).To(gomega.Equal(beforeTopologyRevision))
+		gomega.Expect(stoppedReconciliation.Applied.Bindings).To(gomega.HaveLen(replicaCount))
+		gomega.Expect(stoppedReconciliation.Bindings).To(gomega.HaveLen(replicaCount))
+		appliedSource := stoppedReconciliation.Applied.Bindings[slot]
+		gomega.Expect(appliedSource.Node).To(gomega.Equal(sourceNode))
+		gomega.Expect(appliedSource.NodeUID).To(gomega.Equal(string(*source.Member.Status.CurrentNodeUID)))
+		gomega.Expect(appliedSource.Address).To(gomega.Equal(*source.Member.Status.Address))
+		gomega.Expect(centralE2EIDMatches(appliedSource.NBSID, sourceNBID)).To(gomega.BeTrue())
+		gomega.Expect(centralE2EIDMatches(appliedSource.SBSID, sourceSBID)).To(gomega.BeTrue())
+		targetBinding := stoppedReconciliation.Bindings[slot]
 		gomega.Expect(targetBinding.Node).To(gomega.Equal(targetNodeName))
-		gomega.Expect(targetBinding.NBSID).To(gomega.Equal(interruptedNBID))
-		gomega.Expect(targetBinding.SBSID).To(gomega.Equal(interruptedSBID))
+		gomega.Expect(targetBinding.NodeUID).To(gomega.Equal(string(targetNode.UID)))
+		gomega.Expect(targetBinding.Address).To(gomega.Equal(targetAddress))
+		gomega.Expect(targetBinding.StorageID).To(gomega.Equal(targetStorageID))
+		gomega.Expect(targetBinding.StoragePath).To(gomega.Equal(storagePath))
+		gomega.Expect(centralE2EIDMatches(targetBinding.NBSID, interruptedNBID)).To(gomega.BeTrue())
+		gomega.Expect(centralE2EIDMatches(targetBinding.SBSID, interruptedSBID)).To(gomega.BeTrue())
+		gomega.Expect(stoppedReconciliation.ActiveSlot).To(gomega.Equal(source.Member.Name))
+		gomega.Expect(stoppedReconciliation.MoveRef).NotTo(gomega.BeNil())
+		gomega.Expect(stoppedReconciliation.MoveRef.Name).To(gomega.Equal(source.Member.Name))
+		gomega.Expect(stoppedReconciliation.MoveRef.UID).To(gomega.Equal(string(source.Member.UID)))
+		gomega.Expect(strings.TrimSpace(stoppedReconciliation.MoveRef.Digest)).NotTo(gomega.BeEmpty())
+		referencedCP := replaceE2EReferencedMoveCheckpoint(ctx, stoppedReconciliation.MoveRef, beforeSlots, slot)
+		replaceE2EAssertMoveCheckpoint(referencedCP, source.Member.Name, source.Member.UID, sourceNode, targetNodeName, targetNode.UID, targetAddress, targetStorageID, storagePath, interruptedNBID, interruptedSBID)
+		liveStoppedMember := &operatorv1.OVNCentralMember{}
+		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: source.Member.Name}, liveStoppedMember)).To(gomega.Succeed())
+		gomega.Expect(liveStoppedMember.UID).To(gomega.Equal(source.Member.UID))
+		gomega.Expect(liveStoppedMember.Spec.NodeName).To(gomega.Equal(targetNodeName))
+		gomega.Expect(liveStoppedMember.Status.Replacement).NotTo(gomega.BeNil())
+		gomega.Expect(liveStoppedMember.Status.CurrentNode).NotTo(gomega.BeNil())
+		gomega.Expect(*liveStoppedMember.Status.CurrentNode).To(gomega.Equal(sourceNode))
+		gomega.Expect(liveStoppedMember.Status.TopologyRevision).NotTo(gomega.BeNil())
+		gomega.Expect(*liveStoppedMember.Status.TopologyRevision).To(gomega.Equal(beforeTopologyRevision))
 
 		ginkgo.By("restoring the Operator replicas to resume the recorded move")
 		restoreOperator(ctx)
@@ -221,9 +253,38 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 			g.Expect(conditionStatus(inst, "Progressing")).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(conditionStatus(inst, "Degraded")).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(conditionStatus(inst, "CentralTopologyConsistent")).To(gomega.Equal(metav1.ConditionTrue))
+			_, reconciled, fetchErr := frameworkFetchReconciliation(ctx)
+			g.Expect(fetchErr).NotTo(gomega.HaveOccurred())
+			g.Expect(reconciled.Applied).NotTo(gomega.BeNil())
+			g.Expect(reconciled.Applied.Revision).To(gomega.BeNumerically(">", beforeAppliedRevision))
+			g.Expect(reconciled.Applied.TopologyRevision).To(gomega.Equal(newTopologyRevision))
+			g.Expect(reconciled.ActiveSlot).To(gomega.BeEmpty())
+			g.Expect(reconciled.MoveRef).To(gomega.BeNil())
+			g.Expect(reconciled.Applied.Bindings).To(gomega.HaveLen(replicaCount))
+			finalBinding := reconciled.Applied.Bindings[slot]
+			g.Expect(finalBinding.Node).To(gomega.Equal(targetNodeName))
+			g.Expect(finalBinding.NodeUID).To(gomega.Equal(string(targetNode.UID)))
+			g.Expect(finalBinding.Address).To(gomega.Equal(targetAddress))
+			g.Expect(finalBinding.StorageID).To(gomega.Equal(targetStorageID))
+			g.Expect(finalBinding.StoragePath).To(gomega.Equal(storagePath))
+			g.Expect(centralE2EIDMatches(finalBinding.NBSID, interruptedNBID)).To(gomega.BeTrue())
+			g.Expect(centralE2EIDMatches(finalBinding.SBSID, interruptedSBID)).To(gomega.BeTrue())
 		}).WithContext(ctx).WithTimeout(timeout).WithPolling(replaceE2EPoll()).Should(gomega.Succeed())
 
 		after := waitReady(ctx)
+		afterReconciliation, _ := frameworkAssertReconciliationReady(ctx, after)
+		gomega.Expect(afterReconciliation.Applied.Revision).To(gomega.BeNumerically(">", beforeAppliedRevision))
+		gomega.Expect(afterReconciliation.Applied.TopologyRevision).To(gomega.Equal(newTopologyRevision))
+		gomega.Expect(afterReconciliation.ActiveSlot).To(gomega.BeEmpty())
+		gomega.Expect(afterReconciliation.MoveRef).To(gomega.BeNil())
+		finalBinding := afterReconciliation.Applied.Bindings[slot]
+		gomega.Expect(finalBinding.Node).To(gomega.Equal(targetNodeName))
+		gomega.Expect(finalBinding.NodeUID).To(gomega.Equal(string(targetNode.UID)))
+		gomega.Expect(finalBinding.Address).To(gomega.Equal(targetAddress))
+		gomega.Expect(finalBinding.StorageID).To(gomega.Equal(targetStorageID))
+		gomega.Expect(finalBinding.StoragePath).To(gomega.Equal(storagePath))
+		gomega.Expect(centralE2EIDMatches(finalBinding.NBSID, interruptedNBID)).To(gomega.BeTrue())
+		gomega.Expect(centralE2EIDMatches(finalBinding.SBSID, interruptedSBID)).To(gomega.BeTrue())
 		afterSlots := centralE2ELoadSlots(ctx, namespace, replicaCount)
 		afterServices := centralE2ELoadServices(ctx, namespace, centralE2EAllServiceNames(replicaCount))
 		centralE2EExpectServiceSnapshotsPreserved(beforeServices, afterServices)
@@ -310,25 +371,66 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 
 type replaceE2EClientSnapshotSet []replaceE2EClientSnapshot
 
-func replaceE2EScaleOperator(ctx context.Context, operator *appsv1.Deployment, replicas int32) {
+func replaceE2EReferencedMoveCheckpoint(
+	ctx context.Context,
+	ref *frameworkMoveReference,
+	slots []centralE2ESlot,
+	slot int,
+) *frameworkCheckpointEntry {
 	ginkgo.GinkgoHelper()
-	gomega.Eventually(func(g gomega.Gomega) {
-		current := &appsv1.Deployment{}
-		g.Expect(f.Client.Get(ctx, client.ObjectKeyFromObject(operator), current)).To(gomega.Succeed())
-		g.Expect(current.UID).To(gomega.Equal(operator.UID), "Operator Deployment changed during the replacement test")
-		if ptr.Deref(current.Spec.Replicas, 1) != replicas {
-			original := current.DeepCopy()
-			current.Spec.Replicas = &replicas
-			g.Expect(f.Client.Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(gomega.Succeed())
+	var referenced *frameworkCheckpointEntry
+	for i := range slots {
+		raw, checkpoint, err := frameworkFetchMemberCheckpoint(ctx, centralE2ESlotName(i))
+		gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+		gomega.ExpectWithOffset(1, raw.GetUID()).To(gomega.Equal(slots[i].Member.UID))
+		if checkpoint == nil {
+			continue
 		}
-		g.Expect(current.Status.ObservedGeneration).To(gomega.Equal(current.Generation))
-		pods, err := deploymentPods(ctx, f.Client, current)
-		g.Expect(err).NotTo(gomega.HaveOccurred())
-		g.Expect(pods).To(gomega.HaveLen(int(replicas)))
-		for i := range pods {
-			g.Expect(frameworkPodReady(&pods[i])).To(gomega.BeTrue(), "Operator Pod %s/%s is not Ready", pods[i].Namespace, pods[i].Name)
+		for _, entry := range []*frameworkCheckpointEntry{checkpoint.Current, checkpoint.Previous} {
+			if entry == nil || entry.Digest != ref.Digest {
+				continue
+			}
+			gomega.ExpectWithOffset(1, i).To(gomega.Equal(slot), "moveRef digest resolved on the wrong OVNCentralMember")
+			gomega.ExpectWithOffset(1, referenced).To(gomega.BeNil(), "moveRef digest duplicated across member checkpoints")
+			referenced = entry
 		}
-	}).WithContext(ctx).WithTimeout(timeout).WithPolling(replaceE2EPoll()).Should(gomega.Succeed())
+	}
+	gomega.ExpectWithOffset(1, referenced).NotTo(gomega.BeNil(), "moveRef digest %s is not stored on the referenced OVNCentralMember", ref.Digest)
+	encoded, err := json.Marshal(referenced.Move)
+	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	sum := sha256.Sum256(encoded)
+	gomega.ExpectWithOffset(1, hex.EncodeToString(sum[:])).To(gomega.Equal(referenced.Digest), "member checkpoint digest does not match its checksummed move")
+	return referenced
+}
+
+func replaceE2EAssertMoveCheckpoint(
+	entry *frameworkCheckpointEntry,
+	slotName string,
+	memberUID types.UID,
+	sourceNode, targetNode string,
+	targetNodeUID types.UID,
+	targetAddress, targetStorageID, storagePath, nbSID, sbSID string,
+) {
+	ginkgo.GinkgoHelper()
+	gomega.ExpectWithOffset(1, entry.Move).NotTo(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, entry.Move["slot"]).To(gomega.Equal(slotName))
+	replacement, ok := entry.Move["replacement"].(map[string]any)
+	gomega.ExpectWithOffset(1, ok).To(gomega.BeTrue(), "move has no replacement object")
+	gomega.ExpectWithOffset(1, replacement["sourceNode"]).To(gomega.Equal(sourceNode))
+	gomega.ExpectWithOffset(1, replacement["targetNode"]).To(gomega.Equal(targetNode))
+	gomega.ExpectWithOffset(1, replacement["memberUid"]).To(gomega.Equal(string(memberUID)))
+	gomega.ExpectWithOffset(1, replacement["targetNodeUid"]).To(gomega.Equal(string(targetNodeUID)))
+	gomega.ExpectWithOffset(1, entry.Move["targetAddress"]).To(gomega.Equal(targetAddress))
+	gomega.ExpectWithOffset(1, entry.Move["targetStorageId"]).To(gomega.Equal(targetStorageID))
+	gomega.ExpectWithOffset(1, entry.Move["targetStoragePath"]).To(gomega.Equal(storagePath))
+	northbound, ok := replacement["northbound"].(map[string]any)
+	gomega.ExpectWithOffset(1, ok).To(gomega.BeTrue(), "move has no northbound database progress")
+	newNB, _ := northbound["newServerID"].(string)
+	gomega.ExpectWithOffset(1, centralE2EIDMatches(newNB, nbSID)).To(gomega.BeTrue(), "move northbound newServerID %q does not match %q", newNB, nbSID)
+	southbound, ok := replacement["southbound"].(map[string]any)
+	gomega.ExpectWithOffset(1, ok).To(gomega.BeTrue(), "move has no southbound database progress")
+	newSB, _ := southbound["newServerID"].(string)
+	gomega.ExpectWithOffset(1, centralE2EIDMatches(newSB, sbSID)).To(gomega.BeTrue(), "move southbound newServerID %q does not match %q", newSB, sbSID)
 }
 
 func replaceE2EStageRank(stage operatorv1.ReplacementStage) int {

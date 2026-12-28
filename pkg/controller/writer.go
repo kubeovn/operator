@@ -35,30 +35,341 @@ var (
 
 type writer struct {
 	*model.Pass
-	store           *journal.Store
-	recordNamespace string
+	store                 *journal.Store
+	recordNamespace       string
+	durableState          *model.State
+	durableCheckpoints    map[string]any
+	seedInitialCheckpoint bool
 }
 
 func (w *writer) Save(ctx context.Context) error {
+	if w == nil || w.Pass == nil {
+		return errors.New("writer pass is nil")
+	}
 	if !w.Managed {
 		return errUnmanaged
 	}
-	// The importer discovers the operand namespace from the deployed release.
-	if w.recordNamespace != w.Namespace {
-		if w.store.Exists {
-			return fmt.Errorf("journal namespace %s does not match configured namespace %s", w.recordNamespace, w.Namespace)
+	if w.store == nil || w.State == nil || w.store.State != w.State {
+		return errors.New("reconciliation state is not open")
+	}
+	if err := w.validateForSave(ctx); err != nil {
+		w.rollbackDurable()
+		return err
+	}
+	if err := w.store.Save(ctx); err != nil {
+		w.rollbackDurable()
+		return err
+	}
+	if w.store.Namespace != "" {
+		w.recordNamespace = w.store.Namespace
+		w.Namespace = w.store.Namespace
+	}
+	w.captureDurable()
+	return nil
+}
+
+func (w *writer) validateForSave(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := w.validateNamespace(); err != nil {
+		return err
+	}
+	if err := w.validateCachedMemberReferences(); err != nil {
+		return err
+	}
+	if len(w.State.Move) > 0 && w.Installation != nil && w.Installation.GetDeletionTimestamp() == nil {
+		return w.recheckMoveMember(ctx)
+	}
+	return nil
+}
+
+func (w *writer) validateNamespace() error {
+	if w.Namespace == "" {
+		return errors.New("workload namespace is empty")
+	}
+	if w.store.Exists {
+		// The store rejects a changed recorded namespace with its original
+		// conflict error before writing any state.
+		return nil
+	}
+	recorded := w.recordNamespace
+	if recorded == "" {
+		recorded = w.store.Namespace
+	}
+	if recorded == "" || w.Namespace == recorded || adopting(w.Pass) {
+		return nil
+	}
+	return fmt.Errorf("workload namespace %s does not match recorded namespace %s", w.Namespace, recorded)
+}
+
+func (w *writer) validateCachedMemberReferences() error {
+	for name, member := range w.Members {
+		if member == nil {
+			continue
 		}
-		next, err := openJournal(ctx, w.Client, w.Namespace, w.UID)
-		if err != nil {
+		if err := validateMemberReference(member, name, w.UID); err != nil {
 			return err
 		}
-		if next.Exists {
-			return errSuperseded
-		}
-		next.State = w.State
-		w.store, w.recordNamespace = next, w.Namespace
 	}
-	return w.store.Save(ctx)
+	return nil
+}
+
+func (w *writer) recheckMoveMember(ctx context.Context) error {
+	slot := str(w.State.Move, "slot")
+	switch slot {
+	case model.SlotName(0), model.SlotName(1), model.SlotName(2):
+	default:
+		return nil
+	}
+	live := model.Member()
+	if err := w.Client.Get(ctx, client.ObjectKey{Name: slot}, live); err != nil {
+		return err
+	}
+	return validateMemberReference(live, slot, w.UID)
+}
+
+func validateMemberReference(member *unstructured.Unstructured, name string, uid types.UID) error {
+	if member == nil {
+		return fmt.Errorf("member %s belongs to another Installation", name)
+	}
+	refUID, found, err := unstructured.NestedString(member.Object, "spec", "installationRef", "uid")
+	if err != nil {
+		return fmt.Errorf("read member %s spec.installationRef.uid: %w", name, err)
+	}
+	if !found || refUID != string(uid) {
+		return fmt.Errorf("member %s belongs to another Installation", name)
+	}
+	refName, foundName, err := unstructured.NestedString(member.Object, "spec", "installationRef", "name")
+	if err != nil {
+		return fmt.Errorf("read member %s spec.installationRef.name: %w", name, err)
+	}
+	if foundName && refName != "" && refName != model.Name {
+		return fmt.Errorf("member %s belongs to another Installation", name)
+	}
+	return nil
+}
+
+func (w *writer) captureDurable() {
+	if w.State != nil {
+		w.durableState = cloneState(w.State)
+	}
+	w.durableCheckpoints = snapshotCheckpointStatus(w.Status)
+}
+
+func (w *writer) rollbackDurable() {
+	if w == nil || w.Pass == nil {
+		return
+	}
+	if w.durableState != nil && w.State != nil {
+		*w.State = *cloneState(w.durableState)
+	}
+	if w.recordNamespace != "" {
+		w.Namespace = w.recordNamespace
+	}
+	w.restoreDurableCheckpoints()
+}
+
+func (w *writer) commitStore(ctx context.Context) error {
+	if w == nil || w.store == nil {
+		return errors.New("reconciliation state is not open")
+	}
+	if err := w.store.Save(ctx); err != nil {
+		return err
+	}
+	if w.store.Namespace != "" {
+		w.recordNamespace = w.store.Namespace
+		w.Namespace = w.store.Namespace
+	}
+	w.captureDurable()
+	return nil
+}
+
+var checkpointStatusFields = []string{
+	"currentVersion", "templateRevision", "imageDigest", "appliedRevision", "appliedConfigHash",
+	"bootstrap", "adoption", "upgrade", "uninstall",
+}
+
+func snapshotCheckpointStatus(status map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, key := range checkpointStatusFields {
+		if value, ok := status[key]; ok {
+			out[key] = cloneStatusValue(value)
+		}
+	}
+	return out
+}
+
+func (w *writer) restoreDurableCheckpoints() {
+	if w == nil || w.Status == nil {
+		return
+	}
+	for _, key := range checkpointStatusFields {
+		if value, ok := w.durableCheckpoints[key]; ok {
+			w.Status[key] = cloneStatusValue(value)
+		} else {
+			delete(w.Status, key)
+		}
+	}
+}
+
+func cloneStatusValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			out[key] = cloneStatusValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = cloneStatusValue(item)
+		}
+		return out
+	case []string:
+		return slices.Clone(typed)
+	case map[string]string:
+		out := make(map[string]string, len(typed))
+		for key, item := range typed {
+			out[key] = item
+		}
+		return out
+	case map[string]bool:
+		out := make(map[string]bool, len(typed))
+		for key, item := range typed {
+			out[key] = item
+		}
+		return out
+	case []byte:
+		return append([]byte(nil), typed...)
+	default:
+		return typed
+	}
+}
+
+func cloneState(state *model.State) *model.State {
+	if state == nil {
+		return nil
+	}
+	out := *state
+	out.Inputs = cloneStringAnyMap(state.Inputs)
+	out.Release = cloneBundlePointer(state.Release)
+	out.LastAdoption = cloneStringAnyMap(state.LastAdoption)
+	out.Applied = cloneSnapshot(state.Applied)
+	out.Bindings = cloneBindings(state.Bindings)
+	out.Inventory = cloneInventory(state.Inventory)
+	out.Cleanup = cloneCleanupPlan(state.Cleanup)
+	out.Pending = cloneIntent(state.Pending)
+	out.Bootstrap = cloneStringAnyMap(state.Bootstrap)
+	out.Adoption = cloneStringAnyMap(state.Adoption)
+	out.Upgrade = cloneStringAnyMap(state.Upgrade)
+	out.Move = cloneStringAnyMap(state.Move)
+	out.Progress = cloneStringAnyMap(state.Progress)
+	out.Overrides = cloneStringAnyMap(state.Overrides)
+	if state.Source != nil {
+		out.Source = make(map[string]types.UID, len(state.Source))
+		for key, value := range state.Source {
+			out.Source[key] = value
+		}
+	}
+	out.SharedTemplate = append([]byte(nil), state.SharedTemplate...)
+	return &out
+}
+
+func cloneStringAnyMap(source map[string]any) map[string]any {
+	if source == nil {
+		return nil
+	}
+	out := make(map[string]any, len(source))
+	for key, value := range source {
+		out[key] = cloneStatusValue(value)
+	}
+	return out
+}
+
+func cloneBundlePointer(bundle *model.Bundle) *model.Bundle {
+	if bundle == nil {
+		return nil
+	}
+	cloned := cloneBundle(*bundle)
+	return &cloned
+}
+
+func cloneBundle(bundle model.Bundle) model.Bundle {
+	out := bundle
+	if bundle.Digests != nil {
+		out.Digests = make(map[string]string, len(bundle.Digests))
+		for key, value := range bundle.Digests {
+			out.Digests[key] = value
+		}
+	}
+	out.Architectures = slices.Clone(bundle.Architectures)
+	out.UpgradeFrom = slices.Clone(bundle.UpgradeFrom)
+	return out
+}
+
+func cloneSnapshot(snapshot *model.Snapshot) *model.Snapshot {
+	if snapshot == nil {
+		return nil
+	}
+	out := *snapshot
+	out.Config = cloneStringAnyMap(snapshot.Config)
+	out.Bundle = cloneBundle(snapshot.Bundle)
+	out.Bindings = cloneBindings(snapshot.Bindings)
+	return &out
+}
+
+func cloneBindings(bindings []model.Binding) []model.Binding {
+	if bindings == nil {
+		return nil
+	}
+	out := make([]model.Binding, len(bindings))
+	for i, binding := range bindings {
+		out[i] = binding
+		out[i].StartupIPs = slices.Clone(binding.StartupIPs)
+	}
+	return out
+}
+
+func cloneEntry(entry model.Entry) model.Entry {
+	entry.Managed = append([]byte(nil), entry.Managed...)
+	return entry
+}
+
+func cloneInventory(inventory map[string]model.Entry) map[string]model.Entry {
+	if inventory == nil {
+		return nil
+	}
+	out := make(map[string]model.Entry, len(inventory))
+	for key, entry := range inventory {
+		out[key] = cloneEntry(entry)
+	}
+	return out
+}
+
+func cloneCleanupPlan(plan *model.CleanupPlan) *model.CleanupPlan {
+	if plan == nil {
+		return nil
+	}
+	out := &model.CleanupPlan{NextStage: plan.NextStage}
+	if plan.Entries != nil {
+		out.Entries = make([]model.Entry, len(plan.Entries))
+		for i, entry := range plan.Entries {
+			out.Entries[i] = cloneEntry(entry)
+		}
+	}
+	out.WorkloadOwners = slices.Clone(plan.WorkloadOwners)
+	return out
+}
+
+func cloneIntent(intent *model.Intent) *model.Intent {
+	if intent == nil {
+		return nil
+	}
+	out := *intent
+	out.Entry = cloneEntry(intent.Entry)
+	return &out
 }
 
 func (w *writer) Check(ctx context.Context) error {
@@ -93,8 +404,14 @@ func (w *writer) Check(ctx context.Context) error {
 		if m == nil || w.Installation.GetDeletionTimestamp() != nil {
 			continue
 		}
+		if err := validateMemberReference(m, key, w.UID); err != nil {
+			return err
+		}
 		current := model.Member()
 		if err := w.Client.Get(ctx, client.ObjectKey{Name: key}, current); err != nil {
+			return err
+		}
+		if err := validateMemberReference(current, key, w.UID); err != nil {
 			return err
 		}
 		if current.GetUID() != m.GetUID() || current.GetGeneration() != m.GetGeneration() || current.GetDeletionTimestamp() != nil {
@@ -283,12 +600,12 @@ func (w *writer) confirm(ctx context.Context, live client.Object) error {
 	return w.settle(ctx, &e)
 }
 
-// resolve runs before any pass-local edits. Its only Unmanaged write is a CAS
-// on the existing record that held the verified intent, never journal creation.
+// resolve runs before any pass-local edits. Its only Unmanaged write settles a
+// verified intent on the existing checkpoint, never creates a fresh checkpoint.
 func (w *writer) settle(ctx context.Context, entry *model.Entry) error {
 	i := w.State.Pending
-	if i == nil || w.store == nil || !w.store.Exists || w.store.State != w.State || w.recordNamespace != w.Namespace {
-		return errors.New("no matching journal for pending action")
+	if i == nil || !w.pendingStoreReady() {
+		return errors.New("no matching reconciliation state for pending action")
 	}
 	old, tracked := w.State.Inventory[i.Key]
 	if entry == nil {
@@ -309,15 +626,29 @@ func (w *writer) settle(ctx context.Context, entry *model.Entry) error {
 
 func (w *writer) clearPending(ctx context.Context) error {
 	i := w.State.Pending
-	if i == nil || w.store == nil || !w.store.Exists || w.store.State != w.State || w.recordNamespace != w.Namespace {
-		return errors.New("no matching journal for pending action")
+	if i == nil || !w.pendingStoreReady() {
+		return errors.New("no matching reconciliation state for pending action")
 	}
 	w.State.Pending = nil
-	if err := w.store.Save(ctx); err != nil {
+	if err := w.commitStore(ctx); err != nil {
 		w.State.Pending = i
 		return err
 	}
 	return nil
+}
+
+func (w *writer) pendingStoreReady() bool {
+	if w == nil || w.store == nil || !w.store.Exists || w.State == nil || w.store.State != w.State {
+		return false
+	}
+	recorded := w.recordNamespace
+	if recorded == "" {
+		recorded = w.store.Namespace
+	}
+	if recorded == "" || w.Namespace != recorded {
+		return false
+	}
+	return w.store.Namespace == "" || w.store.Namespace == recorded
 }
 
 func (w *writer) Delete(ctx context.Context, e model.Entry) (bool, error) {
@@ -368,7 +699,7 @@ func (w *writer) Ensure(ctx context.Context, desired client.Object) (bool, error
 	e := model.Entry{APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Namespace: desired.GetNamespace(), Name: desired.GetName()}
 	if w.Paused && adopting(w.Pass) {
 		slot := str(w.State.Adoption, "currentMember")
-		if e.Kind != "Deployment" || slot == "" || desired.GetLabels()[model.SlotLabel] != slot || !roundInFlight(w.State.Adoption) {
+		if e.Kind != "Deployment" || slot == "" || desired.GetLabels()[model.SlotLabel] != slot || !model.AdoptionRoundInFlight(w.State.Adoption) {
 			return false, fmt.Errorf("paused adoption does not authorize changing %s %s", e.Kind, e.Name)
 		}
 	}

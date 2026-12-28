@@ -38,11 +38,11 @@ func TestIntentRecordsObservedIdentityBeforeDispatch(t *testing.T) {
 			switch action {
 			case "update":
 				w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-					Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						if obj.GetName() == desired.Name {
 							return context.DeadlineExceeded
 						}
-						return nil
+						return c.Update(ctx, obj, opts...)
 					},
 				})
 				desired.Data["value"] = "new"
@@ -51,18 +51,18 @@ func TestIntentRecordsObservedIdentityBeforeDispatch(t *testing.T) {
 				}
 			case "delete":
 				w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-					Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 						if obj.GetName() == desired.Name {
 							return context.DeadlineExceeded
 						}
-						return nil
+						return c.Delete(ctx, obj, opts...)
 					},
 				})
 				if _, err := w.Delete(ctx, w.State.Inventory[key]); !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("interrupted delete = %v", err)
 				}
 			}
-			next := openPass(t, r, install)
+			next := openPass(t, r, installationFor(t, r.client))
 			pending := next.State.Pending
 			if pending == nil || pending.Action != action {
 				t.Fatalf("pending = %+v, want %s", pending, action)
@@ -95,11 +95,11 @@ func TestResolveClearsUnissuedUpdateAndAppliesLatestTarget(t *testing.T) {
 	}
 	observedRV := live.GetResourceVersion()
 	w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-		Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			if obj.GetName() == desired.Name {
 				return context.DeadlineExceeded
 			}
-			return nil
+			return c.Update(ctx, obj, opts...)
 		},
 	})
 	desired.Data["value"] = "stale"
@@ -113,8 +113,8 @@ func TestResolveClearsUnissuedUpdateAndAppliesLatestTarget(t *testing.T) {
 		t.Fatalf("live changed without dispatch: %v RV %s", live.Data, live.GetResourceVersion())
 	}
 
-	recovered := openPass(t, r, install)
-	stale := openPass(t, r, install)
+	recovered := openPass(t, r, installationFor(t, r.client))
+	stale := openPass(t, r, installationFor(t, r.client))
 	if err := recovered.resolve(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -127,9 +127,9 @@ func TestResolveClearsUnissuedUpdateAndAppliesLatestTarget(t *testing.T) {
 	if err := stale.resolve(ctx); !apierrors.IsConflict(err) || stale.State.Pending == nil {
 		t.Fatalf("concurrent clear did not preserve pending intent: err=%v pending=%+v", err, stale.State.Pending)
 	}
-	persisted := openPass(t, r, install)
+	persisted := openPass(t, r, installationFor(t, r.client))
 	if persisted.State.Pending != nil || !reflect.DeepEqual(persisted.State.Inventory[key], oldEntry) {
-		t.Fatalf("journal CAS did not preserve prior inventory: pending=%+v inventory=%+v", persisted.State.Pending, persisted.State.Inventory)
+		t.Fatalf("status checkpoint CAS did not preserve prior inventory: pending=%+v inventory=%+v", persisted.State.Pending, persisted.State.Inventory)
 	}
 
 	desired.Data["value"] = "latest"
@@ -169,11 +169,11 @@ func TestResolveClearsUnissuedDeleteAndRecomputes(t *testing.T) {
 			}
 			observedRV := live.GetResourceVersion()
 			w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-				Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					if obj.GetName() == desired.Name {
 						return context.DeadlineExceeded
 					}
-					return nil
+					return c.Delete(ctx, obj, opts...)
 				},
 			})
 			if _, err := w.Delete(ctx, oldEntry); !errors.Is(err, context.DeadlineExceeded) {
@@ -186,7 +186,7 @@ func TestResolveClearsUnissuedDeleteAndRecomputes(t *testing.T) {
 				t.Fatalf("live changed without dispatch: RV %s", live.GetResourceVersion())
 			}
 
-			recovered := openPass(t, r, install)
+			recovered := openPass(t, r, installationFor(t, r.client))
 			if err := recovered.resolve(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -194,9 +194,9 @@ func TestResolveClearsUnissuedDeleteAndRecomputes(t *testing.T) {
 				!reflect.DeepEqual(recovered.State.Inventory[key], oldEntry) {
 				t.Fatalf("unissued delete recovery: pending=%+v inventory=%+v", recovered.State.Pending, recovered.State.Inventory)
 			}
-			persisted := openPass(t, r, install)
+			persisted := openPass(t, r, installationFor(t, r.client))
 			if persisted.State.Pending != nil || !reflect.DeepEqual(persisted.State.Inventory[key], oldEntry) {
-				t.Fatalf("journal CAS did not preserve inventory: pending=%+v inventory=%+v", persisted.State.Pending, persisted.State.Inventory)
+				t.Fatalf("status checkpoint CAS did not preserve inventory: pending=%+v inventory=%+v", persisted.State.Pending, persisted.State.Inventory)
 			}
 
 			if keep {
@@ -241,11 +241,11 @@ func TestResolveRetainsIntentWhenLiveVersionChanged(t *testing.T) {
 			switch action {
 			case "update":
 				w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-					Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						if obj.GetName() == desired.Name {
 							return context.DeadlineExceeded
 						}
-						return nil
+						return c.Update(ctx, obj, opts...)
 					},
 				})
 				desired.Data["value"] = "planned"
@@ -254,11 +254,11 @@ func TestResolveRetainsIntentWhenLiveVersionChanged(t *testing.T) {
 				}
 			case "delete":
 				w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-					Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 						if obj.GetName() == desired.Name {
 							return context.DeadlineExceeded
 						}
-						return nil
+						return c.Delete(ctx, obj, opts...)
 					},
 				})
 				if _, err := w.Delete(ctx, entry); !errors.Is(err, context.DeadlineExceeded) {
@@ -277,14 +277,14 @@ func TestResolveRetainsIntentWhenLiveVersionChanged(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			next := openPass(t, r, install)
+			next := openPass(t, r, installationFor(t, r.client))
 			if err := next.resolve(ctx); err == nil {
 				t.Fatal("changed resourceVersion was accepted as unissued")
 			}
 			if next.State.Pending == nil {
 				t.Fatal("changed resourceVersion cleared pending intent")
 			}
-			reopened := openPass(t, r, install)
+			reopened := openPass(t, r, installationFor(t, r.client))
 			if reopened.State.Pending == nil || reopened.State.Pending.Action != action {
 				t.Fatalf("pending intent not retained: %+v", reopened.State.Pending)
 			}
@@ -401,7 +401,7 @@ func TestResolveRetainsIntentWithoutUnambiguousProof(t *testing.T) {
 			}
 			reopened := openPass(t, r, installationFor(t, r.client))
 			if reopened.State.Pending == nil || reopened.State.Pending.ResourceVersion != resourceVersion {
-				t.Fatalf("journal lost protected intent: %+v", reopened.State.Pending)
+				t.Fatalf("status checkpoint lost protected intent: %+v", reopened.State.Pending)
 			}
 			if entry, ok := reopened.State.Inventory[key]; !ok || entry.UID == "" {
 				t.Fatal("inventory lost while protecting intent")
@@ -452,14 +452,14 @@ func TestResolveRetainsIntentWithWrongUID(t *testing.T) {
 	if err := w.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
-	next := openPass(t, r, install)
+	next := openPass(t, r, installationFor(t, r.client))
 	if err := next.resolve(ctx); err == nil {
 		t.Fatal("wrong UID was accepted as unissued")
 	}
 	if next.State.Pending == nil {
 		t.Fatal("wrong UID cleared pending intent")
 	}
-	if reopened := openPass(t, r, install); reopened.State.Pending == nil {
+	if reopened := openPass(t, r, installationFor(t, r.client)); reopened.State.Pending == nil {
 		t.Fatal("wrong UID did not retain persisted pending intent")
 	}
 }
@@ -486,11 +486,11 @@ func TestResolveClearsAdoptedAndRetainedUnissuedUpdates(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-			Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 				if obj.GetName() == source.Name {
 					return context.DeadlineExceeded
 				}
-				return nil
+				return c.Update(ctx, obj, opts...)
 			},
 		})
 		desired := &corev1.ConfigMap{
@@ -530,18 +530,18 @@ func TestResolveClearsAdoptedAndRetainedUnissuedUpdates(t *testing.T) {
 		w := openPass(t, r, install)
 		key := model.Key("Namespace", "", source.Name)
 		w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-			Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 				if obj.GetName() == source.Name {
 					return context.DeadlineExceeded
 				}
-				return nil
+				return c.Update(ctx, obj, opts...)
 			},
 		})
 		desired := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: source.Name, Labels: map[string]string{"managed": "true"}}}
 		if _, err := w.Ensure(ctx, desired); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("interrupted retained update = %v", err)
 		}
-		recovered := openPass(t, r, install)
+		recovered := openPass(t, r, installationFor(t, r.client))
 		pending := recovered.State.Pending
 		if pending == nil || pending.Action != "update" || !pending.Entry.Retain {
 			t.Fatalf("retained pending = %+v", pending)
@@ -585,11 +585,11 @@ func TestResolveRetainsAdoptionIntentWithoutTransferProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
-		Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			if obj.GetName() == source.Name {
 				return context.DeadlineExceeded
 			}
-			return nil
+			return c.Update(ctx, obj, opts...)
 		},
 	})
 	desired := &corev1.ConfigMap{
@@ -599,7 +599,7 @@ func TestResolveRetainsAdoptionIntentWithoutTransferProof(t *testing.T) {
 	if _, err := w.Ensure(ctx, desired); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("interrupted unproven adoption update = %v", err)
 	}
-	next := openPass(t, r, install)
+	next := openPass(t, r, installationFor(t, r.client))
 	if err := next.resolve(ctx); err == nil {
 		t.Fatal("adoption intent without transfer proof was cleared")
 	}

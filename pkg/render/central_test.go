@@ -10,6 +10,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -204,6 +205,87 @@ func TestCentralBoundSeedTemplate(t *testing.T) {
 			c.LivenessProbe.SuccessThreshold != 1 || c.ReadinessProbe.FailureThreshold != 3) {
 			t.Fatalf("%s probe thresholds differ from API defaults", c.Name)
 		}
+	}
+}
+
+func centralResourceTotals(pod corev1.PodSpec) (limits, requests corev1.ResourceList) {
+	limits, requests = corev1.ResourceList{}, corev1.ResourceList{}
+	for _, c := range pod.Containers {
+		for name, quantity := range c.Resources.Limits {
+			total := limits[name]
+			total.Add(quantity)
+			limits[name] = total
+		}
+		for name, quantity := range c.Resources.Requests {
+			total := requests[name]
+			total.Add(quantity)
+			requests[name] = total
+		}
+	}
+	return limits, requests
+}
+
+func TestCentralContainerResources(t *testing.T) {
+	in := centralInput(t, 3)
+	pod := centralDeployment(t, in, 0, 1).Spec.Template.Spec
+	if pod.Resources != nil {
+		t.Fatalf("Central Pod must not set Pod-level resources: %#v", pod.Resources)
+	}
+	limits, requests := centralResourceTotals(pod)
+	for _, tc := range []struct {
+		name string
+		got  corev1.ResourceList
+		want corev1.ResourceList
+	}{
+		{"limits", limits, corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("3"),
+			corev1.ResourceMemory:           resource.MustParse("4Gi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+		}},
+		{"requests", requests, corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("300m"),
+			corev1.ResourceMemory: resource.MustParse("200Mi"),
+		}},
+	} {
+		if len(tc.got) != len(tc.want) {
+			t.Fatalf("%s totals = %v, want %v", tc.name, tc.got, tc.want)
+		}
+		for name, want := range tc.want {
+			got, exists := tc.got[name]
+			if !exists || got.Cmp(want) != 0 {
+				t.Fatalf("%s %s total = %s, want %s", tc.name, name, got.String(), want.String())
+			}
+		}
+	}
+
+	in = centralInput(t, 3)
+	in.Config["central"].(map[string]any)["resources"] = map[string]any{
+		"limits":   map[string]any{"cpu": "2", "memory": "1Gi"},
+		"requests": map[string]any{"cpu": "250m"},
+	}
+	pod = centralDeployment(t, in, 0, 1).Spec.Template.Spec
+	if pod.Resources != nil {
+		t.Fatalf("Central Pod must not set Pod-level resources after override: %#v", pod.Resources)
+	}
+	manager := pod.Containers[0]
+	for _, tc := range []struct {
+		name string
+		got  resource.Quantity
+		want string
+	}{
+		{"limit cpu", manager.Resources.Limits[corev1.ResourceCPU], "2"},
+		{"limit memory", manager.Resources.Limits[corev1.ResourceMemory], "1Gi"},
+		{"limit ephemeral-storage", manager.Resources.Limits[corev1.ResourceEphemeralStorage], "256Mi"},
+		{"request cpu", manager.Resources.Requests[corev1.ResourceCPU], "250m"},
+		{"request memory", manager.Resources.Requests[corev1.ResourceMemory], "32Mi"},
+	} {
+		if got := tc.got; got.Cmp(resource.MustParse(tc.want)) != 0 {
+			t.Fatalf("manager %s = %s, want %s", tc.name, got.String(), tc.want)
+		}
+	}
+	if pod.Containers[1].Resources.Limits.Cpu().Cmp(resource.MustParse("1")) != 0 ||
+		pod.Containers[1].Resources.Limits.Memory().Cmp(resource.MustParse("1536Mi")) != 0 {
+		t.Fatal("manager override changed another Central container")
 	}
 }
 

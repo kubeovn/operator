@@ -3,641 +3,856 @@
 package integration
 
 import (
-	"context"
-	"encoding/base64"
-	"errors"
-	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"reflect"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
-	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
-	"k8s.io/client-go/kubernetes"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	"github.com/kubeovn/kube-ovn-operator/pkg/admission"
-	operatorv1alpha1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
-	"github.com/kubeovn/kube-ovn-operator/pkg/journal"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-const (
-	admissionTestNamespace           = "kube-ovn-system"
-	admissionTestOperatorSA          = "system:serviceaccount:kube-ovn-system:kube-ovn-operator"
-	admissionTestInstallationWebhook = "validate-installation.operator.kubeovn.io"
-	admissionTestMemberWebhook       = "validate-member.operator.kubeovn.io"
-	admissionTestConfigMapWebhook    = "validate-configmap.operator.kubeovn.io"
-	admissionTestNetworkWarning      = "Deleting KubeOVNInstallation/cluster removes the primary CNI and can interrupt Pod networking across the cluster."
-)
-
-type admissionTestFixtures struct {
-	webhooks       *admissionregistrationv1.ValidatingWebhookConfiguration
-	serviceAccount *corev1.ServiceAccount
-	clusterRole    *rbacv1.ClusterRole
-	binding        *rbacv1.ClusterRoleBinding
-}
-
-type admissionTestWarningRecorder struct {
-	mu       sync.Mutex
-	messages []string
-}
-
-func (r *admissionTestWarningRecorder) HandleWarningHeader(_ int, _, text string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.messages = append(r.messages, text)
-}
-
-func (r *admissionTestWarningRecorder) reset() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.messages = nil
-}
-
-func (r *admissionTestWarningRecorder) snapshot() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]string(nil), r.messages...)
-}
-
-func TestAdmissionWebhooksAgainstAPI(t *testing.T) {
-	fixtures := admissionTestRenderChart(t)
-	local := false
-	env := &envtest.Environment{
-		UseExistingCluster:    &local,
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "charts", "kube-ovn-operator", "crds")},
-		ErrorIfCRDPathMissing: true,
-		WebhookInstallOptions: envtest.WebhookInstallOptions{
-			ValidatingWebhooks: []*admissionregistrationv1.ValidatingWebhookConfiguration{fixtures.webhooks},
-		},
-	}
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		env.DownloadBinaryAssets = true
-		env.DownloadBinaryAssetsVersion = "1.34.1"
-		env.BinaryAssetsDirectory = filepath.Join("..", "..", "bin", "envtest")
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-
-	warnings := &admissionTestWarningRecorder{}
-	adminConfig := rest.CopyConfig(cfg)
-	adminConfig.WarningHandler = warnings
-	adminClient, err := client.New(adminConfig, client.Options{Scheme: admissionTestScheme(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	typedAdmin, err := kubernetes.NewForConfig(adminConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestInstallationAdmissionPolicy(t *testing.T) {
+	env := startTestEnvironment(t)
 	ctx := t.Context()
-	admissionTestInstallManagementPlane(ctx, t, adminClient, fixtures)
 
-	token, err := typedAdmin.CoreV1().ServiceAccounts(admissionTestNamespace).CreateToken(ctx, fixtures.serviceAccount.Name,
-		&authenticationv1.TokenRequest{}, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatalf("request ServiceAccount token: %v", err)
-	}
-	operatorConfig := rest.CopyConfig(adminConfig)
-	operatorConfig.BearerToken = token.Status.Token
-	operatorConfig.BearerTokenFile = ""
-	operatorConfig.CertData = nil
-	operatorConfig.CertFile = ""
-	operatorConfig.KeyData = nil
-	operatorConfig.KeyFile = ""
-	operatorConfig.Username = ""
-	operatorConfig.Password = ""
-	operatorConfig.Impersonate = rest.ImpersonationConfig{}
-
-	typedOperator, err := kubernetes.NewForConfig(operatorConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	selfReview, err := typedOperator.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatalf("verify Operator ServiceAccount identity: %v", err)
-	}
-	if got := selfReview.Status.UserInfo.Username; got != admissionTestOperatorSA {
-		t.Fatalf("Operator token username = %q, want %q", got, admissionTestOperatorSA)
-	}
-
-	operatorClient, err := client.New(operatorConfig, client.Options{Scheme: admissionTestScheme(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	admissionTestStartServer(ctx, t, env, operatorClient)
-
-	var installationUID types.UID
-	t.Run("installation create and update admission", func(t *testing.T) {
-		adoptWithConfig := admissionTestAdoptInstallation()
-		adoptWithConfig.Object["spec"].(map[string]any)["config"] = admissionTestConfig()
-		err := adminClient.Create(ctx, adoptWithConfig)
-		requireAdmissionDenied(t, err, admissionTestInstallationWebhook, "ConfigImportRequired")
-
-		adopt := admissionTestAdoptInstallation()
-		if err := adminClient.Create(ctx, adopt); err != nil {
-			t.Fatalf("create Adopt Installation: %v", err)
+	t.Run("adopt config import requires the operator identity", func(t *testing.T) {
+		for _, config := range []map[string]any{testConfig(testNamespace), {}} {
+			obj := adoptInstallation()
+			obj.Object["spec"].(map[string]any)["config"] = config
+			err := env.admin.Create(ctx, obj, client.DryRunAll)
+			requirePolicyDenied(t, err, policyInstallation, "ConfigImportRequired")
 		}
-		liveAdopt := model.Installation()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.Name}, liveAdopt); err != nil {
+
+		adopt := adoptInstallation()
+		if err := env.admin.Create(ctx, adopt); err != nil {
+			t.Fatalf("create Adopt Installation without config: %v", err)
+		}
+		if adopt.GetUID() == "" {
+			t.Fatal("Adopt Installation has no API-assigned UID")
+		}
+
+		live := getTestInstallation(ctx, t, env.admin)
+		config := testConfig(testNamespace)
+		if err := unstructured.SetNestedMap(live.Object, config, "spec", "config"); err != nil {
 			t.Fatal(err)
 		}
-		if err := unstructured.SetNestedMap(liveAdopt.Object, admissionTestConfig(), "spec", "config"); err != nil {
+		err := env.admin.Update(ctx, live.DeepCopy(), client.DryRunAll)
+		requirePolicyDenied(t, err, policyInstallation, "ConfigImportRequired")
+
+		configImport := map[string]any{
+			"phase":        "Pending",
+			"helmRevision": int64(2),
+			"sourceHash":   strings.Repeat("a", 64),
+			"configHash":   strings.Repeat("b", 64),
+		}
+		live = getTestInstallation(ctx, t, env.operator)
+		store := openTestJournal(ctx, t, env.operator, live, testNamespace)
+		store.State.Adoption = map[string]any{"configImport": configImport}
+		if err := store.Save(ctx); err != nil {
+			t.Fatalf("store pending adoption configImport: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.admin)
+		record := requireReconciliationIdentity(t, live, testNamespace)
+		if !reflect.DeepEqual(record["adoption"], map[string]any{"configImport": configImport}) {
+			t.Fatalf("pending status.reconciliation.adoption = %#v", record["adoption"])
+		}
+
+		if err := unstructured.SetNestedMap(live.Object, config, "spec", "config"); err != nil {
 			t.Fatal(err)
 		}
-		err = adminClient.Update(ctx, liveAdopt)
-		requireAdmissionDenied(t, err, admissionTestInstallationWebhook, "ConfigImportRequired")
+		generation := live.GetGeneration()
+		if err := env.operator.Update(ctx, live); err != nil {
+			t.Fatalf("Operator import of Adopt config was rejected: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.admin)
+		if live.GetGeneration() <= generation {
+			t.Fatalf("Operator config import did not advance generation: before=%d after=%d", generation, live.GetGeneration())
+		}
+		gotNamespace, found, err := unstructured.NestedString(live.Object, "spec", "config", "namespace")
+		if err != nil || !found || gotNamespace != testNamespace {
+			t.Fatalf("imported config.namespace = %q found=%v err=%v", gotNamespace, found, err)
+		}
 
-		warnings.reset()
-		err = adminClient.Delete(ctx, liveAdopt, client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
-		if err != nil {
+		store = openTestJournal(ctx, t, env.operator, live, testNamespace)
+		configImport["phase"] = "Succeeded"
+		store.State.Adoption["configImport"] = configImport
+		if err := store.Save(ctx); err != nil {
+			t.Fatalf("store succeeded adoption configImport: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.operator)
+		publicAdoption := map[string]any{
+			"phase":        "Paused",
+			"configImport": configImport,
+		}
+		if err := unstructured.SetNestedMap(live.Object, publicAdoption, "status", "adoption"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.operator.Status().Update(ctx, live); err != nil {
+			t.Fatalf("publish public adoption status: %v", err)
+		}
+
+		live = getTestInstallation(ctx, t, env.admin)
+		record = requireReconciliationIdentity(t, live, testNamespace)
+		if !reflect.DeepEqual(record["adoption"], map[string]any{"configImport": configImport}) {
+			t.Fatalf("succeeded status.reconciliation.adoption = %#v", record["adoption"])
+		}
+		publicReadBack, found, err := unstructured.NestedMap(live.Object, "status", "adoption")
+		if err != nil || !found || !reflect.DeepEqual(publicReadBack, publicAdoption) {
+			t.Fatalf("status.adoption = %#v found=%v err=%v, want %#v", publicReadBack, found, err, publicAdoption)
+		}
+
+		env.warnings.reset()
+		if err := env.admin.Delete(ctx, live,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 			t.Fatalf("delete settled Adopt Installation: %v", err)
 		}
-		requireAdmissionWarning(t, warnings)
-		missing := model.Installation()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.Name}, missing); !apierrors.IsNotFound(err) {
+		requireNetworkWarning(t, env.warnings)
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.Name}, model.Installation()); !apierrors.IsNotFound(err) {
 			t.Fatalf("deleted Adopt Installation Get error = %v, want NotFound", err)
 		}
+	})
+	if t.Failed() {
+		t.FailNow()
+	}
 
-		fresh := admissionTestFreshInstallation(model.Name, admissionTestConfig(), []string{model.Finalizer})
-		if err := adminClient.Create(ctx, fresh); err != nil {
-			t.Fatalf("create fresh Installation: %v", err)
+	t.Run("failed Adopt diagnostic status preserves uninstall safeguards", func(t *testing.T) {
+		failed := adoptInstallation()
+		if err := env.admin.Create(ctx, failed); err != nil {
+			t.Fatalf("create failed Adopt request: %v", err)
 		}
-		if fresh.GetUID() == "" {
-			t.Fatal("fresh Installation has no API-assigned UID")
-		}
-		installationUID = fresh.GetUID()
-
-		protectedDeletes := []struct {
-			name string
-			opts []client.DeleteOption
-		}{
-			{name: "missing explicit uninstall options"},
-			{name: "positive grace", opts: []client.DeleteOption{client.GracePeriodSeconds(1), client.PropagationPolicy(metav1.DeletePropagationBackground)}},
-			{name: "foreground propagation", opts: []client.DeleteOption{client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationForeground)}},
-			{name: "orphan propagation", opts: []client.DeleteOption{client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationOrphan)}},
-		}
-		for _, tt := range protectedDeletes {
-			installation := model.Installation()
-			installation.SetName(model.Name)
-			warnings.reset()
-			err := adminClient.Delete(ctx, installation, tt.opts...)
-			requireAdmissionDenied(t, err, admissionTestInstallationWebhook, "ProtectedNetworkUninstall")
-			requireAdmissionWarning(t, warnings)
-		}
-		stillLive := model.Installation()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.Name}, stillLive); err != nil {
-			t.Fatalf("read Installation after rejected protected deletes: %v", err)
-		}
-		if stillLive.GetDeletionTimestamp() != nil {
-			t.Fatal("rejected protected delete set deletionTimestamp")
-		}
-
-		live := model.Installation()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.Name}, live); err != nil {
+		live := getTestInstallation(ctx, t, env.admin)
+		if err := unstructured.SetNestedMap(live.Object, map[string]any{
+			"phase":  "ImportFailed",
+			"reason": "ConfigImportFailed",
+		}, "status", "adoption"); err != nil {
 			t.Fatal(err)
 		}
+		if err := env.operator.Status().Update(ctx, live); err != nil {
+			t.Fatalf("record diagnostic failed Adopt status: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.admin)
+		if phase, _, _ := unstructured.NestedString(live.Object, "status", "adoption", "phase"); phase != "ImportFailed" {
+			t.Fatalf("diagnostic adoption phase = %q, want ImportFailed", phase)
+		}
+		if reason, _, _ := unstructured.NestedString(live.Object, "status", "adoption", "reason"); reason != "ConfigImportFailed" {
+			t.Fatalf("diagnostic adoption reason = %q, want ConfigImportFailed", reason)
+		}
+		if _, found, _ := unstructured.NestedFieldNoCopy(live.Object, "status", "reconciliation"); found || len(live.GetFinalizers()) != 0 {
+			t.Fatalf("failed Adopt request is not read-only diagnostic state: finalizers=%v status=%#v", live.GetFinalizers(), live.Object["status"])
+		}
+
+		env.warnings.reset()
+		err := env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll)
+		requirePolicyDenied(t, err, policyInstallation, "ProtectedNetworkUninstall")
+		requireNetworkWarning(t, env.warnings)
+
+		env.warnings.reset()
+		if err := env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+			t.Fatalf("authorized delete of diagnostic failed Adopt request was rejected: %v", err)
+		}
+		requireNetworkWarning(t, env.warnings)
+		if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+			t.Fatal("dry-run authorized delete changed the diagnostic failed Adopt request")
+		}
+
+		live = getTestInstallation(ctx, t, env.operator)
+		store := openTestJournal(ctx, t, env.operator, live, testNamespace)
+		store.State.Pending = &model.Intent{
+			Key:    "Deployment/" + testNamespace + "/ovn-central1",
+			Action: "update",
+		}
+		if err := store.Save(ctx); err != nil {
+			t.Fatalf("save pending intent with diagnostic status: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.admin)
+		requirePending(t, requireReconciliationIdentity(t, live, testNamespace))
+		if phase, _, _ := unstructured.NestedString(live.Object, "status", "adoption", "phase"); phase != "ImportFailed" {
+			t.Fatalf("pending status save lost diagnostic adoption phase: %q", phase)
+		}
+
+		env.warnings.reset()
+		err = env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
+		requirePolicyDenied(t, err, policyInstallation, "PendingNetworkAction")
+		requireNetworkWarning(t, env.warnings)
+		if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+			t.Fatal("rejected pending deletion set deletionTimestamp")
+		}
+
+		live = getTestInstallation(ctx, t, env.operator)
+		clearStore := openTestJournal(ctx, t, env.operator, live, testNamespace)
+		clearStore.State.Pending = nil
+		if err := clearStore.Save(ctx); err != nil {
+			t.Fatalf("clear pending intent with diagnostic status: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.admin)
+		requireNoPending(t, requireReconciliationIdentity(t, live, testNamespace))
+		env.warnings.reset()
+		if err := env.admin.Delete(ctx, live,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+			t.Fatalf("delete failed Adopt request after clearing pending: %v", err)
+		}
+		requireNetworkWarning(t, env.warnings)
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.Name}, model.Installation()); !apierrors.IsNotFound(err) {
+			t.Fatalf("deleted failed Adopt request Get error = %v, want NotFound", err)
+		}
+	})
+	if t.Failed() {
+		t.FailNow()
+	}
+
+	installation := freshInstallation(model.Name, testConfig(testNamespace), []string{model.Finalizer})
+	if err := env.admin.Create(ctx, installation); err != nil {
+		t.Fatalf("create fresh Installation: %v", err)
+	}
+	if installation.GetUID() == "" {
+		t.Fatal("fresh Installation has no API-assigned UID")
+	}
+
+	t.Run("ordinary administration update is allowed", func(t *testing.T) {
+		live := getTestInstallation(ctx, t, env.admin)
 		if err := unstructured.SetNestedField(live.Object, int64(4), "spec", "config", "global", "logging", "level"); err != nil {
 			t.Fatal(err)
 		}
 		generation := live.GetGeneration()
-		if err := adminClient.Update(ctx, live); err != nil {
+		if err := env.admin.Update(ctx, live); err != nil {
 			t.Fatalf("ordinary administration update was rejected: %v", err)
 		}
 		if live.GetGeneration() <= generation {
-			t.Fatalf("accepted configuration update did not advance generation: before=%d after=%d", generation, live.GetGeneration())
+			t.Fatalf("accepted update did not advance generation: before=%d after=%d", generation, live.GetGeneration())
 		}
+	})
 
+	t.Run("protected uninstall options without operator", func(t *testing.T) {
+		live := getTestInstallation(ctx, t, env.admin)
+		deletes := []struct {
+			name string
+			opts []client.DeleteOption
+		}{
+			{name: "missing explicit options", opts: []client.DeleteOption{client.DryRunAll}},
+			{name: "zero grace without propagation", opts: []client.DeleteOption{client.DryRunAll, client.GracePeriodSeconds(0)}},
+			{name: "positive grace", opts: []client.DeleteOption{
+				client.DryRunAll, client.GracePeriodSeconds(1), client.PropagationPolicy(metav1.DeletePropagationBackground),
+			}},
+			{name: "foreground propagation", opts: []client.DeleteOption{
+				client.DryRunAll, client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationForeground),
+			}},
+			{name: "orphan propagation", opts: []client.DeleteOption{
+				client.DryRunAll, client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationOrphan),
+			}},
+		}
+		for _, tc := range deletes {
+			t.Run(tc.name, func(t *testing.T) {
+				env.warnings.reset()
+				err := env.admin.Delete(ctx, live.DeepCopy(), tc.opts...)
+				requirePolicyDenied(t, err, policyInstallation, "ProtectedNetworkUninstall")
+				requireNetworkWarning(t, env.warnings)
+			})
+		}
+		stillLive := getTestInstallation(ctx, t, env.admin)
+		if stillLive.GetDeletionTimestamp() != nil {
+			t.Fatal("rejected protected delete set deletionTimestamp")
+		}
+	})
+
+	t.Run("unmanaged is denied while managed authorized delete is allowed", func(t *testing.T) {
+		live := getTestInstallation(ctx, t, env.admin)
 		if err := unstructured.SetNestedField(live.Object, "Unmanaged", "spec", "managementState"); err != nil {
 			t.Fatal(err)
 		}
-		if err := adminClient.Update(ctx, live); err != nil {
+		if err := env.admin.Update(ctx, live); err != nil {
 			t.Fatalf("switch Installation to Unmanaged: %v", err)
 		}
-		warnings.reset()
-		err = adminClient.Delete(ctx, live, client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
-		requireAdmissionDenied(t, err, admissionTestInstallationWebhook, "ManagementStateUnmanaged")
-		requireAdmissionWarning(t, warnings)
+		live = getTestInstallation(ctx, t, env.admin)
+		env.warnings.reset()
+		err := env.admin.Delete(ctx, live, client.DryRunAll,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
+		requirePolicyDenied(t, err, policyInstallation, "ManagementStateUnmanaged")
+		requireNetworkWarning(t, env.warnings)
 
+		live = getTestInstallation(ctx, t, env.admin)
 		if err := unstructured.SetNestedField(live.Object, "Managed", "spec", "managementState"); err != nil {
 			t.Fatal(err)
 		}
-		if err := adminClient.Update(ctx, live); err != nil {
+		if err := env.admin.Update(ctx, live); err != nil {
 			t.Fatalf("switch Installation back to Managed: %v", err)
 		}
+		live = getTestInstallation(ctx, t, env.admin)
+		env.warnings.reset()
+		if err := env.admin.Delete(ctx, live, client.DryRunAll,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+			t.Fatalf("authorized zero-grace background delete dry-run was rejected: %v", err)
+		}
+		requireNetworkWarning(t, env.warnings)
+		if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+			t.Fatal("dry-run delete set deletionTimestamp")
+		}
 	})
-	if t.Failed() {
-		t.FailNow()
+}
+
+func TestPendingActionBlocksInstallationDeletion(t *testing.T) {
+	env := startTestEnvironment(t)
+	ctx := t.Context()
+	installation := freshInstallation(model.Name, testConfig(testNamespace), []string{model.Finalizer})
+	if err := env.admin.Create(ctx, installation); err != nil {
+		t.Fatalf("create Installation: %v", err)
 	}
 
-	t.Run("central member administration boundaries", func(t *testing.T) {
-		member := admissionTestMember(model.SlotName(0), installationUID, "node-a")
-		err := adminClient.Create(ctx, member)
-		requireAdmissionDenied(t, err, admissionTestMemberWebhook, "MemberManagedByOperator")
-
-		if err := operatorClient.Create(ctx, member); err != nil {
-			t.Fatalf("Operator create OVNCentralMember: %v", err)
+	t.Run("invalid or missing operator journal blocks uninstall", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, reason string
+			status       map[string]any
+		}{
+			{
+				name:   "wrong reconciliation UID",
+				reason: "InvalidOperatorJournal",
+				status: map[string]any{"reconciliation": map[string]any{
+					"installationUID": "wrong-uid",
+					"namespace":       testNamespace,
+				}},
+			},
+			{
+				name:   "network evidence without reconciliation",
+				reason: "InvalidOperatorJournal",
+				status: map[string]any{"appliedRevision": int64(1)},
+			},
+			{
+				name:   "wrong reconciliation UID with adoptionPending",
+				reason: "PendingNetworkAction",
+				status: map[string]any{"reconciliation": map[string]any{
+					"installationUID": "wrong-uid",
+					"namespace":       testNamespace,
+					"adoptionPending": true,
+				}},
+			},
+			{
+				name:   "wrong reconciliation UID with pending action",
+				reason: "PendingNetworkAction",
+				status: map[string]any{"reconciliation": map[string]any{
+					"installationUID": "wrong-uid",
+					"namespace":       testNamespace,
+					"pending": map[string]any{
+						"key":    "Service/" + testNamespace + "/probe",
+						"action": "update",
+					},
+				}},
+			},
+		} {
+			live := getTestInstallation(ctx, t, env.operator)
+			if err := unstructured.SetNestedMap(live.Object, tc.status, "status"); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.operator.Status().Update(ctx, live); err != nil {
+				t.Fatalf("%s: set status: %v", tc.name, err)
+			}
+			live = getTestInstallation(ctx, t, env.admin)
+			env.warnings.reset()
+			err := env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll,
+				client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
+			requirePolicyDenied(t, err, policyInstallation, tc.reason)
+			requireNetworkWarning(t, env.warnings)
+			if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+				t.Fatalf("%s: rejected deletion set deletionTimestamp", tc.name)
+			}
 		}
-		if member.GetUID() == "" {
-			t.Fatal("OVNCentralMember has no API-assigned UID")
-		}
-
-		live := model.Member()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, live); err != nil {
+		live := getTestInstallation(ctx, t, env.operator)
+		if err := unstructured.SetNestedMap(live.Object, map[string]any{}, "status"); err != nil {
 			t.Fatal(err)
 		}
-		if err := unstructured.SetNestedField(live.Object, "node-b", "spec", "nodeName"); err != nil {
+		if err := env.operator.Status().Update(ctx, live); err != nil {
+			t.Fatalf("restore empty status: %v", err)
+		}
+	})
+
+	live := getTestInstallation(ctx, t, env.operator)
+	store := openTestJournal(ctx, t, env.operator, live, testNamespace)
+	if store.Exists {
+		t.Fatal("fresh Installation unexpectedly has a reconciliation checkpoint")
+	}
+	store.State.Inputs = map[string]any{"evidence": "original"}
+	store.State.Pending = &model.Intent{
+		Key:    "Deployment/" + testNamespace + "/ovn-central1",
+		Action: "update",
+	}
+	if err := store.Save(ctx); err != nil {
+		t.Fatalf("save pending reconciliation state: %v", err)
+	}
+
+	live = getTestInstallation(ctx, t, env.admin)
+	record := requireReconciliationIdentity(t, live, testNamespace)
+	requirePending(t, record)
+	pending, _, err := unstructured.NestedMap(record, "pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending["key"] != "Deployment/"+testNamespace+"/ovn-central1" || pending["action"] != "update" {
+		t.Fatalf("status.reconciliation.pending = %#v", pending)
+	}
+
+	env.warnings.reset()
+	err = env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll,
+		client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
+	requirePolicyDenied(t, err, policyInstallation, "PendingNetworkAction")
+	requireNetworkWarning(t, env.warnings)
+	if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+		t.Fatal("rejected deletion set deletionTimestamp")
+	}
+
+	live = getTestInstallation(ctx, t, env.operator)
+	clearStore := openTestJournal(ctx, t, env.operator, live, testNamespace)
+	if clearStore.State.Pending == nil {
+		t.Fatalf("opened reconciliation state lost pending intent: %#v", clearStore.State.Pending)
+	}
+	clearStore.State.Pending = nil
+	if err := clearStore.Save(ctx); err != nil {
+		t.Fatalf("clear pending reconciliation state: %v", err)
+	}
+	live = getTestInstallation(ctx, t, env.admin)
+	record = requireReconciliationIdentity(t, live, testNamespace)
+	requireNoPending(t, record)
+	if inputs, ok := record["inputs"].(map[string]any); !ok || inputs["evidence"] != "original" {
+		t.Fatalf("status.reconciliation.inputs = %#v, want preserved evidence", record["inputs"])
+	}
+
+	env.warnings.reset()
+	if err := env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll,
+		client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+		t.Fatalf("delete after clearing pending action failed: %v", err)
+	}
+	requireNetworkWarning(t, env.warnings)
+	if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+		t.Fatal("dry-run delete set deletionTimestamp")
+	}
+
+	t.Run("derived adoptionPending blocks authorized delete until checkpoint settles", func(t *testing.T) {
+		live := getTestInstallation(ctx, t, env.operator)
+		store := openTestJournal(ctx, t, env.operator, live, testNamespace)
+		store.State.Pending = nil
+		store.State.Adoption = map[string]any{
+			"lastCheckpoint":       "ScalePending",
+			"sharedReplicasTarget": int64(2),
+			"scaleWriteStarted":    true,
+			"transferStarted":      true,
+			"networkWriteStarted":  true,
+		}
+		if err := store.Save(ctx); err != nil {
+			t.Fatalf("save unsettled adoption checkpoint: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.admin)
+		record := requireReconciliationIdentity(t, live, testNamespace)
+		requireNoPending(t, record)
+		if adoptionPending, found, err := unstructured.NestedBool(record, "adoptionPending"); err != nil || !found || !adoptionPending {
+			t.Fatalf("status.reconciliation.adoptionPending = %v found=%v err=%v, want true", adoptionPending, found, err)
+		}
+		adoption, found, err := unstructured.NestedMap(record, "adoption")
+		if err != nil || !found || adoption["lastCheckpoint"] != "ScalePending" ||
+			adoption["sharedReplicasTarget"] != int64(2) || adoption["scaleWriteStarted"] != true ||
+			adoption["transferStarted"] != true || adoption["networkWriteStarted"] != true {
+			t.Fatalf("status.reconciliation.adoption = %#v found=%v err=%v", adoption, found, err)
+		}
+
+		env.warnings.reset()
+		err = env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
+		requirePolicyDenied(t, err, policyInstallation, "PendingNetworkAction")
+		requireNetworkWarning(t, env.warnings)
+		if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+			t.Fatal("rejected adoptionPending deletion set deletionTimestamp")
+		}
+
+		live = getTestInstallation(ctx, t, env.operator)
+		store = openTestJournal(ctx, t, env.operator, live, testNamespace)
+		store.State.Adoption = map[string]any{
+			"lastCheckpoint":       "ComponentsReady",
+			"sharedReplicasTarget": int64(2),
+			"transferStarted":      true,
+			"networkWriteStarted":  true,
+		}
+		if err := store.Save(ctx); err != nil {
+			t.Fatalf("save settled adoption checkpoint: %v", err)
+		}
+		live = getTestInstallation(ctx, t, env.admin)
+		record = requireReconciliationIdentity(t, live, testNamespace)
+		requireNoPending(t, record)
+		if value, found, err := unstructured.NestedBool(record, "adoptionPending"); err != nil || found {
+			t.Fatalf("settled status.reconciliation.adoptionPending = %v found=%v err=%v, want absent", value, found, err)
+		}
+		adoption, found, err = unstructured.NestedMap(record, "adoption")
+		if err != nil || !found || adoption["lastCheckpoint"] != "ComponentsReady" {
+			t.Fatalf("settled status.reconciliation.adoption = %#v found=%v err=%v", adoption, found, err)
+		}
+		if _, found := adoption["scaleWriteStarted"]; found {
+			t.Fatalf("settled status.reconciliation.adoption retained scaleWriteStarted: %#v", adoption)
+		}
+
+		env.warnings.reset()
+		if err := env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll,
+			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+			t.Fatalf("authorized delete after adoption checkpoint settled failed: %v", err)
+		}
+		requireNetworkWarning(t, env.warnings)
+		if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+			t.Fatal("settled dry-run delete set deletionTimestamp")
+		}
+	})
+}
+
+func TestCollectionDeletionDeniedWithoutOperatorRunning(t *testing.T) {
+	env := startTestEnvironment(t)
+	ctx := t.Context()
+	installation := freshInstallation(model.Name, testConfig(testNamespace), []string{model.Finalizer})
+	if err := env.admin.Create(ctx, installation); err != nil {
+		t.Fatalf("create Installation: %v", err)
+	}
+	pods := &corev1.PodList{}
+	if err := env.admin.List(ctx, pods, client.InNamespace(testNamespace)); err != nil {
+		t.Fatalf("list operator namespace Pods: %v", err)
+	}
+	if len(pods.Items) != 0 {
+		t.Fatalf("unexpected Pods in operator namespace without a running Operator: %#v", pods.Items)
+	}
+
+	// No Operator process is running: native admission rejects both collection
+	// and ordinary named delete requests with the apiserver alone.
+	t.Run("collection delete", func(t *testing.T) {
+		env.warnings.reset()
+		err := env.admin.DeleteAllOf(ctx, model.Installation(), client.DryRunAll)
+		requirePolicyDenied(t, err, policyInstallation, "ProtectedNetworkUninstall")
+		requireNetworkWarning(t, env.warnings)
+	})
+	t.Run("ordinary named delete", func(t *testing.T) {
+		live := getTestInstallation(ctx, t, env.admin)
+		env.warnings.reset()
+		err := env.admin.Delete(ctx, live.DeepCopy(), client.DryRunAll)
+		requirePolicyDenied(t, err, policyInstallation, "ProtectedNetworkUninstall")
+		requireNetworkWarning(t, env.warnings)
+	})
+	if current := getTestInstallation(ctx, t, env.admin); current.GetDeletionTimestamp() != nil {
+		t.Fatal("rejected collection or ordinary delete set deletionTimestamp")
+	}
+}
+
+func TestUnrelatedConfigMapWritesAllowed(t *testing.T) {
+	env := startTestEnvironment(t)
+	ctx := t.Context()
+	for _, name := range []string{"unrelated-config", legacyRecordName} {
+		t.Run(name, func(t *testing.T) {
+			configMap := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+				Data:       map[string]string{"purpose": "operator-state-removed"},
+			}
+			if err := env.admin.Create(ctx, configMap); err != nil {
+				t.Fatalf("create ConfigMap %s: %v", name, err)
+			}
+			configMap.Data["updated"] = "true"
+			if err := env.admin.Update(ctx, configMap); err != nil {
+				t.Fatalf("update ConfigMap %s: %v", name, err)
+			}
+
+			env.warnings.reset()
+			if err := env.admin.Delete(ctx, configMap.DeepCopy(), client.DryRunAll); err != nil {
+				t.Fatalf("dry-run delete ConfigMap %s: %v", name, err)
+			}
+			if hasNetworkWarning(env.warnings) {
+				t.Fatalf("ConfigMap delete emitted network warning: %v", env.warnings.snapshot())
+			}
+			live := &corev1.ConfigMap{}
+			if err := env.admin.Get(ctx, client.ObjectKeyFromObject(configMap), live); err != nil {
+				t.Fatalf("dry-run delete removed ConfigMap %s: %v", name, err)
+			}
+			if err := env.admin.Delete(ctx, live); err != nil {
+				t.Fatalf("delete ConfigMap %s: %v", name, err)
+			}
+			if err := env.admin.Get(ctx, client.ObjectKeyFromObject(configMap), live); !apierrors.IsNotFound(err) {
+				t.Fatalf("deleted ConfigMap %s Get error = %v, want NotFound", name, err)
+			}
+		})
+	}
+}
+
+func TestMemberAdmissionPolicy(t *testing.T) {
+	env := startTestEnvironment(t)
+	ctx := t.Context()
+	installation := freshInstallation(model.Name, testConfig(testNamespace), []string{model.Finalizer})
+	if err := env.admin.Create(ctx, installation); err != nil {
+		t.Fatalf("create Installation: %v", err)
+	}
+	installationUID := installation.GetUID()
+
+	member := testMember(model.SlotName(0), installationUID, "node-a")
+	err := env.admin.Create(ctx, member, client.DryRunAll)
+	requirePolicyDenied(t, err, policyMember, "MemberManagedByOperator")
+	if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, model.Member()); !apierrors.IsNotFound(err) {
+		t.Fatalf("rejected Member create persisted: %v", err)
+	}
+
+	orphan := testMember(model.SlotName(1), installationUID, "node-a")
+	if err := env.operator.Create(ctx, orphan); err != nil {
+		t.Fatalf("Operator create Central Member: %v", err)
+	}
+
+	if err := env.operator.Create(ctx, member); err != nil {
+		t.Fatalf("Operator create Central Member: %v", err)
+	}
+	liveMember := model.Member()
+	if err := env.admin.Get(ctx, client.ObjectKey{Name: member.GetName()}, liveMember); err != nil {
+		t.Fatal(err)
+	}
+	if !metav1.IsControlledBy(liveMember, getTestInstallation(ctx, t, env.admin)) {
+		t.Fatal("Operator-created Member is not controlled by the Installation")
+	}
+
+	t.Run("member ownership and UID must match the parent", func(t *testing.T) {
+		wrongRef := testMember(model.SlotName(2), installationUID, "node-a")
+		if err := unstructured.SetNestedField(wrongRef.Object, "stale-uid", "spec", "installationRef", "uid"); err != nil {
 			t.Fatal(err)
 		}
-		if err := adminClient.Update(ctx, live); err != nil {
+		err := env.operator.Create(ctx, wrongRef, client.DryRunAll)
+		requirePolicyDenied(t, err, policyMember, "InvalidCentralMember")
+	})
+
+	t.Run("administrator may change only nodeName", func(t *testing.T) {
+		if err := unstructured.SetNestedField(liveMember.Object, "node-b", "spec", "nodeName"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.admin.Update(ctx, liveMember); err != nil {
 			t.Fatalf("administrator nodeName-only Member update was rejected: %v", err)
 		}
-		if got, _, err := unstructured.NestedString(live.Object, "spec", "nodeName"); err != nil || got != "node-b" {
-			t.Fatalf("Member nodeName = %q, err=%v, want node-b", got, err)
-		}
-
-		tampered := model.Member()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, tampered); err != nil {
+		liveMember = model.Member()
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, liveMember); err != nil {
 			t.Fatal(err)
 		}
-		tampered.SetOwnerReferences(nil)
-		err = adminClient.Update(ctx, tampered)
-		requireAdmissionDenied(t, err, admissionTestMemberWebhook, "InvalidCentralMember")
 
-		liveDelete := model.Member()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, liveDelete); err != nil {
+		noOwner := liveMember.DeepCopy()
+		noOwner.SetOwnerReferences(nil)
+		err := env.admin.Update(ctx, noOwner, client.DryRunAll)
+		requirePolicyDenied(t, err, policyMember, "InvalidCentralMember")
+
+		extraFinalizer := liveMember.DeepCopy()
+		extraFinalizer.SetFinalizers([]string{"example.test/hold"})
+		err = env.admin.Update(ctx, extraFinalizer, client.DryRunAll)
+		requirePolicyDenied(t, err, policyMember, "InvalidCentralMember")
+
+		wrongRef := liveMember.DeepCopy()
+		if err := unstructured.SetNestedField(wrongRef.Object, "foreign", "spec", "installationRef", "uid"); err != nil {
 			t.Fatal(err)
 		}
-		err = adminClient.Delete(ctx, liveDelete)
-		requireAdmissionDenied(t, err, admissionTestMemberWebhook, "MemberManagedByOperator")
+		err = env.admin.Update(ctx, wrongRef, client.DryRunAll)
+		requireAPIRejected(t, err, "installationRef is immutable")
 	})
-	if t.Failed() {
-		t.FailNow()
-	}
 
-	t.Run("operator journal write boundaries", func(t *testing.T) {
-		record := admissionTestRecord(t, installationUID, nil)
-		err := adminClient.Create(ctx, record)
-		requireAdmissionDenied(t, err, admissionTestConfigMapWebhook, "ProtectedOperatorRecord")
+	t.Run("only the operator may delete members", func(t *testing.T) {
+		env.warnings.reset()
+		err := env.admin.DeleteAllOf(ctx, model.Member(), client.DryRunAll)
+		requirePolicyDenied(t, err, policyMemberDelete, "MemberProtected")
 
-		if err := operatorClient.Create(ctx, record); err != nil {
-			t.Fatalf("Operator create protected journal: %v", err)
+		env.warnings.reset()
+		err = env.admin.Delete(ctx, liveMember.DeepCopy(), client.DryRunAll)
+		requirePolicyDeniedAny(t, err, []string{policyMember, policyMemberDelete}, "MemberManagedByOperator")
+		if hasNetworkWarning(env.warnings) {
+			t.Fatalf("Member delete emitted network warning: %v", env.warnings.snapshot())
 		}
-		unrelated := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Namespace: admissionTestNamespace, Name: "unrelated"},
-			Data:       map[string]string{"value": "allowed"},
+		if err := env.operator.Delete(ctx, liveMember.DeepCopy(), client.DryRunAll); err != nil {
+			t.Fatalf("Operator Member delete dry-run was rejected: %v", err)
 		}
-		if err := adminClient.Create(ctx, unrelated); err != nil {
-			t.Fatalf("unrelated ConfigMap was rejected: %v", err)
-		}
-
-		live := &corev1.ConfigMap{}
-		if err := adminClient.Get(ctx, client.ObjectKey{Namespace: admissionTestNamespace, Name: model.RecordName}, live); err != nil {
-			t.Fatal(err)
-		}
-		if live.Data == nil {
-			live.Data = map[string]string{}
-		}
-		live.Data["note"] = "tampered"
-		err = adminClient.Update(ctx, live)
-		requireAdmissionDenied(t, err, admissionTestConfigMapWebhook, "ProtectedOperatorRecord")
-
-		liveDelete := &corev1.ConfigMap{}
-		if err := adminClient.Get(ctx, client.ObjectKey{Namespace: admissionTestNamespace, Name: model.RecordName}, liveDelete); err != nil {
-			t.Fatal(err)
-		}
-		err = adminClient.Delete(ctx, liveDelete)
-		requireAdmissionDenied(t, err, admissionTestConfigMapWebhook, "ProtectedOperatorRecord")
-
-		pending := admissionTestRecord(t, installationUID, &model.Intent{Key: "Deployment/kube-ovn-system/ovn-central1", Action: "update"})
-		pending.ResourceVersion = liveDelete.ResourceVersion
-		if err := operatorClient.Update(ctx, pending); err != nil {
-			t.Fatalf("Operator write pending intent to journal: %v", err)
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, model.Member()); err != nil {
+			t.Fatalf("dry-run Member delete removed object: %v", err)
 		}
 	})
-	if t.Failed() {
-		t.FailNow()
-	}
 
-	t.Run("authorized uninstall waits for journal and keeps finalizer", func(t *testing.T) {
-		installation := model.Installation()
-		installation.SetName(model.Name)
-		warnings.reset()
-		err := adminClient.Delete(ctx, installation,
-			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground))
-		requireAdmissionDenied(t, err, admissionTestInstallationWebhook, "PendingNetworkAction")
-		requireAdmissionWarning(t, warnings)
-
-		live := model.Installation()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.Name}, live); err != nil {
-			t.Fatalf("Installation changed after rejected delete: %v", err)
-		}
-		if live.GetDeletionTimestamp() != nil {
-			t.Fatal("rejected deletion set deletionTimestamp")
-		}
-
-		record := &corev1.ConfigMap{}
-		if err := adminClient.Get(ctx, client.ObjectKey{Namespace: admissionTestNamespace, Name: model.RecordName}, record); err != nil {
-			t.Fatal(err)
-		}
-		cleared := admissionTestRecord(t, installationUID, nil)
-		cleared.ResourceVersion = record.ResourceVersion
-		if err := operatorClient.Update(ctx, cleared); err != nil {
-			t.Fatalf("Operator clear pending intent: %v", err)
-		}
-
-		liveInstallation := model.Installation()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.Name}, liveInstallation); err != nil {
-			t.Fatal(err)
-		}
-		warnings.reset()
-		if err := adminClient.Delete(ctx, liveInstallation,
+	t.Run("member placement is frozen while the Installation is deleting", func(t *testing.T) {
+		live := getTestInstallation(ctx, t, env.admin)
+		env.warnings.reset()
+		if err := env.admin.Delete(ctx, live,
 			client.GracePeriodSeconds(0), client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 			t.Fatalf("authorized Installation delete: %v", err)
 		}
-		requireAdmissionWarning(t, warnings)
-
-		deleting := model.Installation()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.Name}, deleting); err != nil {
-			t.Fatalf("read terminating Installation: %v", err)
-		}
-		if deleting.GetDeletionTimestamp() == nil {
-			t.Fatal("authorized delete did not set deletionTimestamp")
-		}
-		if len(deleting.GetFinalizers()) != 1 || deleting.GetFinalizers()[0] != model.Finalizer {
-			t.Fatalf("terminating Installation finalizers = %#v, want %q", deleting.GetFinalizers(), model.Finalizer)
-		}
-
-		blockedNewMember := admissionTestMember(model.SlotName(1), installationUID, "node-c")
-		err = operatorClient.Create(ctx, blockedNewMember)
-		requireAdmissionDenied(t, err, admissionTestMemberWebhook, "InvalidCentralMember")
+		requireNetworkWarning(t, env.warnings)
 
 		member := model.Member()
-		if err := adminClient.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, member); err != nil {
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, member); err != nil {
 			t.Fatal(err)
 		}
 		if err := unstructured.SetNestedField(member.Object, "node-c", "spec", "nodeName"); err != nil {
 			t.Fatal(err)
 		}
-		err = adminClient.Update(ctx, member)
-		requireAdmissionDenied(t, err, admissionTestMemberWebhook, "InstallationDeleting")
+		err := env.admin.Update(ctx, member, client.DryRunAll)
+		requirePolicyDenied(t, err, policyMember, "")
+	})
 
-		if err := operatorClient.Delete(ctx, member); err != nil {
-			t.Fatalf("Operator delete member during uninstall: %v", err)
+	t.Run("member deletion does not depend on parent parameters", func(t *testing.T) {
+		if err := env.operator.Delete(ctx, liveMember); err != nil {
+			t.Fatalf("Operator delete Member during uninstall: %v", err)
 		}
-		if err := operatorClient.Delete(ctx, cleared); err != nil {
-			t.Fatalf("Operator delete journal during uninstall: %v", err)
+		parent := getTestInstallation(ctx, t, env.operator)
+		parent.SetFinalizers(nil)
+		if err := env.operator.Update(ctx, parent); err != nil {
+			t.Fatalf("clear test Installation finalizer: %v", err)
+		}
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.Name}, model.Installation()); !apierrors.IsNotFound(err) {
+			t.Fatalf("Installation after finalizer removal: %v", err)
+		}
+
+		liveOrphan := model.Member()
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(1)}, liveOrphan); err != nil {
+			t.Fatal(err)
+		}
+		err := env.admin.Delete(ctx, liveOrphan.DeepCopy(), client.DryRunAll)
+		requirePolicyDeniedAny(t, err, []string{policyMember, policyMemberDelete}, "MemberManagedByOperator")
+		if err := env.operator.Delete(ctx, liveOrphan.DeepCopy(), client.DryRunAll); err != nil {
+			t.Fatalf("Operator delete Member without parent dry-run: %v", err)
+		}
+		if err := env.operator.Delete(ctx, liveOrphan); err != nil {
+			t.Fatalf("Operator delete Member without parent: %v", err)
+		}
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(1)}, model.Member()); !apierrors.IsNotFound(err) {
+			t.Fatalf("orphan Member delete Get error = %v, want NotFound", err)
 		}
 	})
 }
 
-func admissionTestRenderChart(t *testing.T) admissionTestFixtures {
-	t.Helper()
+func TestStatusAdmissionPolicy(t *testing.T) {
+	env := startTestEnvironment(t)
 	ctx := t.Context()
-	out, err := exec.CommandContext(ctx, "helm", "template", "kube-ovn-operator",
-		filepath.Join("..", "..", "charts", "kube-ovn-operator"), "--namespace", admissionTestNamespace).CombinedOutput()
-	if err != nil {
-		t.Fatalf("helm template failed: %v\n%s", err, out)
+	installation := freshInstallation(model.Name, testConfig(testNamespace), nil)
+	if err := env.admin.Create(ctx, installation); err != nil {
+		t.Fatalf("create Installation: %v", err)
 	}
 
-	var fixtures admissionTestFixtures
-	decoder := k8syaml.NewYAMLOrJSONDecoder(strings.NewReader(string(out)), 64*1024)
-	for {
-		raw := map[string]any{}
-		err := decoder.Decode(&raw)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("decode rendered Chart YAML: %v", err)
-		}
-		if len(raw) == 0 {
-			continue
-		}
-		object := &unstructured.Unstructured{Object: raw}
-		switch {
-		case object.GetAPIVersion() == admissionregistrationv1.SchemeGroupVersion.String() && object.GetKind() == "ValidatingWebhookConfiguration":
-			var webhookConfig admissionregistrationv1.ValidatingWebhookConfiguration
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &webhookConfig); err != nil {
-				t.Fatalf("decode rendered ValidatingWebhookConfiguration: %v", err)
-			}
-			fixtures.webhooks = &webhookConfig
-		case object.GetAPIVersion() == "v1" && object.GetKind() == "ServiceAccount" && object.GetName() == "kube-ovn-operator":
-			var account corev1.ServiceAccount
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &account); err != nil {
-				t.Fatalf("decode rendered ServiceAccount: %v", err)
-			}
-			fixtures.serviceAccount = &account
-		case object.GetAPIVersion() == rbacv1.SchemeGroupVersion.String() && object.GetKind() == "ClusterRole" && object.GetName() == "kube-ovn-operator":
-			var role rbacv1.ClusterRole
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &role); err != nil {
-				t.Fatalf("decode rendered ClusterRole: %v", err)
-			}
-			fixtures.clusterRole = &role
-		case object.GetAPIVersion() == rbacv1.SchemeGroupVersion.String() && object.GetKind() == "ClusterRoleBinding" && object.GetName() == "kube-ovn-operator":
-			var binding rbacv1.ClusterRoleBinding
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &binding); err != nil {
-				t.Fatalf("decode rendered ClusterRoleBinding: %v", err)
-			}
-			fixtures.binding = &binding
-		}
+	live := getTestInstallation(ctx, t, env.operator)
+	store := openTestJournal(ctx, t, env.operator, live, testNamespace)
+	store.State.Inputs = map[string]any{"evidence": "status-test"}
+	if err := store.Save(ctx); err != nil {
+		t.Fatalf("Operator save reconciliation status: %v", err)
 	}
-	if fixtures.webhooks == nil || len(fixtures.webhooks.Webhooks) != 3 {
-		t.Fatalf("rendered ValidatingWebhookConfiguration = %#v, want three webhooks", fixtures.webhooks)
-	}
-	if fixtures.serviceAccount == nil || fixtures.clusterRole == nil || fixtures.binding == nil {
-		t.Fatalf("rendered Operator RBAC/service account missing: %#v", fixtures)
-	}
-	return fixtures
-}
+	live = getTestInstallation(ctx, t, env.admin)
+	record := requireReconciliationIdentity(t, live, testNamespace)
+	requireNoPending(t, record)
 
-func admissionTestInstallManagementPlane(ctx context.Context, t *testing.T, c client.Client, fixtures admissionTestFixtures) {
-	t.Helper()
-	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: admissionTestNamespace}}
-	if err := c.Create(ctx, namespace); err != nil {
-		t.Fatalf("create admission namespace: %v", err)
-	}
-	if err := c.Create(ctx, fixtures.serviceAccount); err != nil {
-		t.Fatalf("create Operator ServiceAccount: %v", err)
-	}
-	if err := c.Create(ctx, fixtures.clusterRole); err != nil {
-		t.Fatalf("create Operator ClusterRole: %v", err)
-	}
-	if err := c.Create(ctx, fixtures.binding); err != nil {
-		t.Fatalf("create Operator ClusterRoleBinding: %v", err)
-	}
-}
-
-func admissionTestStartServer(ctx context.Context, t *testing.T, env *envtest.Environment, reader client.Reader) {
-	t.Helper()
-	server := webhook.NewServer(webhook.Options{
-		Host:    env.WebhookInstallOptions.LocalServingHost,
-		Port:    env.WebhookInstallOptions.LocalServingPort,
-		CertDir: env.WebhookInstallOptions.LocalServingCertDir,
-	})
-	admission.Register(server, reader, admissionTestOperatorSA)
-	serverCtx, cancel := context.WithCancel(ctx)
-	started := make(chan struct{})
-	var startErr error
-	go func() {
-		startErr = server.Start(serverCtx)
-		close(started)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-started:
-			if startErr != nil {
-				t.Errorf("webhook server stopped with error: %v", startErr)
+	t.Run("slot and move reference schema constraints", func(t *testing.T) {
+		for _, tc := range []struct{ slot, refName, reject string }{
+			{"", "", ""},
+			{"central-2", "central-2", ""},
+			{"central-3", "", "reconciliation.activeSlot"},
+			{"central-0", "central-3", "reconciliation.moveRef.name"},
+		} {
+			obj := live.DeepCopy()
+			reconciliation := map[string]any{
+				"installationUID": string(live.GetUID()),
+				"namespace":       testNamespace,
+				"activeSlot":      tc.slot,
 			}
-		case <-time.After(10 * time.Second):
-			t.Error("webhook server did not stop")
+			if tc.refName != "" {
+				reconciliation["moveRef"] = map[string]any{
+					"name": tc.refName, "uid": "slot-uid", "digest": strings.Repeat("a", 64),
+				}
+			}
+			if err := unstructured.SetNestedMap(obj.Object, reconciliation, "status", "reconciliation"); err != nil {
+				t.Fatal(err)
+			}
+			err := env.operator.Status().Update(ctx, obj, client.DryRunAll)
+			if tc.reject == "" {
+				if err != nil {
+					t.Fatalf("slot %q ref %q: %v", tc.slot, tc.refName, err)
+				}
+				continue
+			}
+			requireAPIRejected(t, err, tc.reject)
 		}
 	})
 
-	check := server.StartedChecker()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		select {
-		case <-started:
-			t.Fatalf("webhook server exited before becoming ready: %v", startErr)
-		default:
+	t.Run("administrator cannot tamper Installation status", func(t *testing.T) {
+		tampered := live.DeepCopy()
+		if err := unstructured.SetNestedField(tampered.Object, "tampered", "status", "operatorVersion"); err != nil {
+			t.Fatal(err)
 		}
-		if err := check(nil); err == nil {
-			return
+		err := env.admin.Status().Update(ctx, tampered, client.DryRunAll)
+		requirePolicyDenied(t, err, policyStatus, "")
+		current := getTestInstallation(ctx, t, env.admin)
+		if got, _, _ := unstructured.NestedString(current.Object, "status", "operatorVersion"); got != "" {
+			t.Fatalf("admin status tampering persisted operatorVersion %q", got)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("webhook server did not become ready within 10s")
+		if !reflect.DeepEqual(installationReconciliation(t, current), record) {
+			t.Fatal("admin status tampering changed status.reconciliation")
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-}
+	})
 
-func admissionTestScheme(t *testing.T) *runtime.Scheme {
-	t.Helper()
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := operatorv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	return scheme
-}
-
-func admissionTestFreshInstallation(name string, config map[string]any, finalizers []string) *unstructured.Unstructured {
-	obj := model.Installation()
-	obj.SetName(name)
-	spec := map[string]any{"managementState": "Managed"}
-	if config != nil {
-		spec["config"] = config
-	}
-	obj.Object["spec"] = spec
-	if len(finalizers) > 0 {
-		obj.SetFinalizers(finalizers)
-	}
-	return obj
-}
-
-func admissionTestAdoptInstallation() *unstructured.Unstructured {
-	obj := model.Installation()
-	obj.SetName(model.Name)
-	obj.Object["spec"] = map[string]any{
-		"managementState": "Managed",
-		"adoption": map[string]any{
-			"mode":             "Adopt",
-			"releaseName":      "kube-ovn",
-			"releaseNamespace": "kube-system",
-		},
-	}
-	return obj
-}
-
-func admissionTestConfig() map[string]any {
-	return map[string]any{
-		"namespace":  admissionTestNamespace,
-		"central":    map[string]any{"replicas": int64(3)},
-		"networking": map[string]any{"stack": "IPv4"},
-	}
-}
-
-func admissionTestMember(name string, installationUID types.UID, nodeName string) *unstructured.Unstructured {
-	obj := model.Member()
-	obj.SetName(name)
-	obj.SetOwnerReferences([]metav1.OwnerReference{model.Owner(installationUID)})
-	obj.Object["spec"] = map[string]any{
-		"installationRef": map[string]any{"name": model.Name, "uid": string(installationUID)},
-		"nodeName":        nodeName,
-	}
-	return obj
-}
-
-func admissionTestRecord(t *testing.T, installationUID types.UID, pending *model.Intent) *corev1.ConfigMap {
-	t.Helper()
-	state := model.NewState(installationUID)
-	state.Pending = pending
-	packed, err := journal.Pack(state)
-	if err != nil {
-		t.Fatalf("pack journal state: %v", err)
-	}
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: admissionTestNamespace,
-			Name:      model.RecordName,
-			Labels:    map[string]string{journal.InstallationUIDLabel: string(installationUID)},
-		},
-		Data: map[string]string{journal.StateKey: base64.StdEncoding.EncodeToString(packed)},
-	}
-}
-
-func requireAdmissionDenied(t *testing.T, err error, webhookName, code string) {
-	t.Helper()
-	if err == nil {
-		t.Fatalf("admission request succeeded, want %s denial from %s", code, webhookName)
-	}
-	if !apierrors.IsForbidden(err) {
-		t.Fatalf("admission error = %v, want Forbidden from validating webhook %s", err, webhookName)
-	}
-	message := err.Error()
-	if !strings.Contains(message, `admission webhook "`+webhookName+`" denied the request`) {
-		t.Fatalf("error = %q, want denial from webhook %s", message, webhookName)
-	}
-	if !strings.Contains(message, code) {
-		t.Fatalf("error = %q, want reason code %s", message, code)
-	}
-}
-
-func requireAdmissionWarning(t *testing.T, recorder *admissionTestWarningRecorder) {
-	t.Helper()
-	messages := recorder.snapshot()
-	for _, message := range messages {
-		if strings.Contains(message, admissionTestNetworkWarning) {
-			return
+	t.Run("spec update preserves status", func(t *testing.T) {
+		current := getTestInstallation(ctx, t, env.admin)
+		if err := unstructured.SetNestedField(current.Object, int64(4), "spec", "config", "global", "logging", "level"); err != nil {
+			t.Fatal(err)
 		}
-	}
-	t.Fatalf("network disruption warning missing; received %#v", messages)
+		generation := current.GetGeneration()
+		if err := env.admin.Update(ctx, current); err != nil {
+			t.Fatalf("ordinary spec update was rejected: %v", err)
+		}
+		current = getTestInstallation(ctx, t, env.admin)
+		if current.GetGeneration() <= generation {
+			t.Fatalf("spec update did not advance generation: before=%d after=%d", generation, current.GetGeneration())
+		}
+		if !reflect.DeepEqual(installationReconciliation(t, current), record) {
+			t.Fatal("spec update changed status.reconciliation")
+		}
+	})
+
+	t.Run("Member status is protected as well", func(t *testing.T) {
+		member := testMember(model.SlotName(0), live.GetUID(), "node-a")
+		if err := env.operator.Create(ctx, member); err != nil {
+			t.Fatalf("Operator create Member: %v", err)
+		}
+		liveMember := model.Member()
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, liveMember); err != nil {
+			t.Fatal(err)
+		}
+		tampered := liveMember.DeepCopy()
+		if err := unstructured.SetNestedField(tampered.Object, "Ready", "status", "phase"); err != nil {
+			t.Fatal(err)
+		}
+		err := env.admin.Status().Update(ctx, tampered, client.DryRunAll)
+		requirePolicyDenied(t, err, policyStatus, "")
+		current := model.Member()
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, current); err != nil {
+			t.Fatal(err)
+		}
+		if phase, _, _ := unstructured.NestedString(current.Object, "status", "phase"); phase != "" {
+			t.Fatalf("admin Member status tampering persisted phase %q", phase)
+		}
+
+		if err := unstructured.SetNestedField(current.Object, "Pending", "status", "phase"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.operator.Status().Update(ctx, current); err != nil {
+			t.Fatalf("Operator Member status update was rejected: %v", err)
+		}
+		if err := env.admin.Get(ctx, client.ObjectKey{Name: model.SlotName(0)}, current); err != nil {
+			t.Fatal(err)
+		}
+		if phase, _, _ := unstructured.NestedString(current.Object, "status", "phase"); phase != "Pending" {
+			t.Fatalf("Operator Member status phase = %q, want Pending", phase)
+		}
+	})
+
+	t.Run("operator status updates still succeed after rejected tampering", func(t *testing.T) {
+		fresh := getTestInstallation(ctx, t, env.operator)
+		next := openTestJournal(ctx, t, env.operator, fresh, testNamespace)
+		if next.State.Inputs == nil {
+			next.State.Inputs = map[string]any{}
+		}
+		next.State.Inputs["afterRejectedTamper"] = "allowed"
+		if err := next.Save(ctx); err != nil {
+			t.Fatalf("Operator status update after rejected tampering: %v", err)
+		}
+		fresh = getTestInstallation(ctx, t, env.admin)
+		record = requireReconciliationIdentity(t, fresh, testNamespace)
+		inputs, ok := record["inputs"].(map[string]any)
+		if !ok || inputs["afterRejectedTamper"] != "allowed" {
+			t.Fatalf("status.reconciliation.inputs = %#v", record["inputs"])
+		}
+	})
 }

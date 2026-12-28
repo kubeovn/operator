@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
 )
 
 var managementCRDNames = []string{
@@ -19,30 +19,43 @@ var managementCRDNames = []string{
 	"ovncentralmembers.operator.kubeovn.io",
 }
 
+// admissionPolicyNames lists the stable native ValidatingAdmissionPolicy and
+// identically named ValidatingAdmissionPolicyBinding pairs required before the
+// Operator reports ready.
+var admissionPolicyNames = []string{
+	"kube-ovn-operator-installation",
+	"kube-ovn-operator-member",
+	"kube-ovn-operator-member-delete",
+	"kube-ovn-operator-status",
+	"kube-ovn-operator-network-warning",
+}
+
 type readinessCheck struct {
-	webhook healthz.Checker
 	reader  client.Reader
 	timeout time.Duration
 }
 
 func (r readinessCheck) Check(req *http.Request) error {
-	if r.webhook == nil {
-		return errors.New("admission webhook checker is not configured")
-	}
-	if err := r.webhook(req); err != nil {
-		return fmt.Errorf("admission webhook is not ready: %w", err)
-	}
 	ctx := context.Background()
 	if req != nil {
 		ctx = req.Context()
 	}
+	return r.Verify(ctx)
+}
+
+// Verify checks the management CRDs and native admission policy pairs. Run
+// calls it before starting reconciliation, and /readyz checks it continuously.
+func (r readinessCheck) Verify(ctx context.Context) error {
 	timeout := r.timeout
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return ensureManagementCRDs(ctx, r.reader)
+	if err := ensureManagementCRDs(ctx, r.reader); err != nil {
+		return err
+	}
+	return ensureAdmissionPolicies(ctx, r.reader)
 }
 
 func ensureManagementCRDs(ctx context.Context, reader client.Reader) error {
@@ -68,32 +81,33 @@ func ensureManagementCRDs(ctx context.Context, reader client.Reader) error {
 	return nil
 }
 
-// waitForManagementCRDs lets the one-shot installer wait for the API server to
-// finish establishing the CRDs before it submits the singleton request.
-func waitForManagementCRDs(ctx context.Context, reader client.Reader) error {
-	const retry = 250 * time.Millisecond
-	ticker := time.NewTicker(retry)
-	defer ticker.Stop()
-
-	var lastMessage string
-	for {
-		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := ensureManagementCRDs(attemptCtx, reader)
-		cancel()
-		if err == nil {
-			return nil
+func ensureAdmissionPolicies(ctx context.Context, reader client.Reader) error {
+	if reader == nil {
+		return errors.New("admission policy reader is not configured")
+	}
+	for _, name := range admissionPolicyNames {
+		policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		if err := reader.Get(ctx, types.NamespacedName{Name: name}, policy); err != nil {
+			return fmt.Errorf("read ValidatingAdmissionPolicy %s: %w", name, err)
 		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("wait for management CRDs: %w", ctx.Err())
+		binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+		if err := reader.Get(ctx, types.NamespacedName{Name: name}, binding); err != nil {
+			return fmt.Errorf("read ValidatingAdmissionPolicyBinding %s: %w", name, err)
 		}
-		if err.Error() != lastMessage {
-			klog.V(2).Info("waiting for management CRDs", "reason", err)
-			lastMessage = err.Error()
+		if binding.Spec.PolicyName != name {
+			return fmt.Errorf("ValidatingAdmissionPolicyBinding %s spec.policyName is %q, want %q", name, binding.Spec.PolicyName, name)
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("wait for management CRDs: %w", ctx.Err())
-		case <-ticker.C:
+		action := expectedAdmissionPolicyAction(name)
+		if !slices.Contains(binding.Spec.ValidationActions, action) {
+			return fmt.Errorf("ValidatingAdmissionPolicyBinding %s validationActions %v do not include required action %q", name, binding.Spec.ValidationActions, action)
 		}
 	}
+	return nil
+}
+
+func expectedAdmissionPolicyAction(name string) admissionregistrationv1.ValidationAction {
+	if name == "kube-ovn-operator-network-warning" {
+		return admissionregistrationv1.Warn
+	}
+	return admissionregistrationv1.Deny
 }

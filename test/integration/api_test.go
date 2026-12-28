@@ -3,103 +3,176 @@
 package integration
 
 import (
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	operatorv1alpha1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-// The API server installs the very same CRDs that ship with the Operator chart.
-// Keep the API boundary test isolated from local kubeconfig and any live cluster.
+// TestInstallationAndMemberAPI verifies the frozen CRDs and defaulting through
+// the API server with the native admission policies active.
 func TestInstallationAndMemberAPI(t *testing.T) {
-	local := false
-	env := &envtest.Environment{
-		UseExistingCluster:    &local,
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "charts", "kube-ovn-operator", "crds")},
-		ErrorIfCRDPathMissing: true,
-	}
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		env.DownloadBinaryAssets = true
-		env.DownloadBinaryAssetsVersion = "1.34.1"
-		env.BinaryAssetsDirectory = filepath.Join("..", "..", "bin", "envtest")
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Error(err)
+	env := startTestEnvironment(t)
+	ctx := t.Context()
+
+	wrong := freshInstallation("wrong", testConfig(testNamespace), nil)
+	err := env.admin.Create(ctx, wrong, client.DryRunAll)
+	requireAPIRejected(t, err, "NonSingletonInstallation")
+
+	t.Run("config workload guards match runtime validation", func(t *testing.T) {
+		for _, tc := range []struct {
+			path  string
+			value any
+		}{
+			{"controller.startupProbe.successThreshold", int64(2)},
+			{"agent.livenessProbe.successThreshold", int64(2)},
+			{"ovsOvn.updateStrategy.rollingUpdate.maxUnavailable", int64(-1)},
+			{"agent.updateStrategy.rollingUpdate.maxSurge", "101%"},
+			{"pinger.updateStrategy.rollingUpdate.maxUnavailable", int64(2147483648)},
+		} {
+			t.Run(tc.path, func(t *testing.T) {
+				config := testConfig(testNamespace)
+				if err := unstructured.SetNestedField(config, tc.value, strings.Split(tc.path, ".")...); err != nil {
+					t.Fatal(err)
+				}
+				err := env.admin.Create(ctx, freshInstallation(model.Name, config, nil), client.DryRunAll)
+				requireAPIRejected(t, err, tc.path)
+			})
+		}
+		config := testConfig(testNamespace)
+		if err := unstructured.SetNestedField(config, int64(2), "controller", "readinessProbe", "successThreshold"); err != nil {
+			t.Fatal(err)
+		}
+		if err := unstructured.SetNestedField(config, map[string]any{
+			"maxUnavailable": "0100%", "maxSurge": int64(0),
+		}, "ovsOvn", "updateStrategy", "rollingUpdate"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.admin.Create(ctx, freshInstallation(model.Name, config, nil), client.DryRunAll); err != nil {
+			t.Fatal(err)
 		}
 	})
-	scheme := runtime.NewScheme()
-	if err = operatorv1alpha1.AddToScheme(scheme); err != nil {
+
+	installation := freshInstallation(model.Name, testConfig(testNamespace), nil)
+	if err := env.admin.Create(ctx, installation); err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := t.Context()
-	installation := model.Installation()
-	installation.SetName("wrong")
-	installation.Object["spec"] = map[string]any{"config": map[string]any{"central": map[string]any{"replicas": int64(3)}}}
-	if err := c.Create(ctx, installation); !apierrors.IsInvalid(err) {
-		t.Fatalf("wrong Installation name accepted or unexpected error: %v", err)
-	}
-	installation.SetName(model.Name)
-	if err := c.Create(ctx, installation); err != nil {
-		t.Fatal(err)
+	if installation.GetUID() == "" {
+		t.Fatal("Installation has no API-assigned UID")
 	}
 	var typed operatorv1alpha1.KubeOVNInstallation
-	if err := c.Get(ctx, client.ObjectKey{Name: model.Name}, &typed); err != nil {
+	if err := env.admin.Get(ctx, client.ObjectKey{Name: model.Name}, &typed); err != nil {
 		t.Fatal(err)
 	}
 	if typed.UID == "" || typed.Spec.ManagementState == nil || *typed.Spec.ManagementState != "Managed" {
-		t.Fatal("expected API-assigned UID and Managed default")
+		t.Fatalf("typed Installation defaulting = UID %q managementState %v", typed.UID, typed.Spec.ManagementState)
 	}
 	if typed.Spec.Config == nil || typed.Spec.Config.Central == nil {
 		t.Fatal("typed API lost Central configuration")
 	}
-	generation := installation.GetGeneration()
-	installation.Object["status"] = map[string]any{"observedGeneration": generation, "operatorVersion": "v0.1.0"}
-	if err := c.Status().Update(ctx, installation); err != nil {
+
+	live := getTestInstallation(ctx, t, env.admin)
+	generation := live.GetGeneration()
+	if err := unstructured.SetNestedField(live.Object, "v0.1.0", "status", "operatorVersion"); err != nil {
 		t.Fatal(err)
 	}
-	if installation.GetGeneration() != generation {
-		t.Fatal("status write changed generation")
+	if err := env.operator.Status().Update(ctx, live); err != nil {
+		t.Fatalf("Operator ServiceAccount status update was rejected: %v", err)
 	}
-	if err := unstructured.SetNestedField(installation.Object, int64(2), "spec", "config", "central", "replicas"); err != nil {
-		t.Fatal(err)
+	live = getTestInstallation(ctx, t, env.admin)
+	if live.GetGeneration() != generation {
+		t.Fatalf("status write changed generation from %d to %d", generation, live.GetGeneration())
 	}
-	if err := c.Update(ctx, installation); !apierrors.IsInvalid(err) {
-		t.Fatalf("invalid voter count: %v", err)
+	if got, _, _ := unstructured.NestedString(live.Object, "status", "operatorVersion"); got != "v0.1.0" {
+		t.Fatalf("status.operatorVersion = %q, want v0.1.0", got)
 	}
 
-	member := model.Member()
-	member.SetName(model.SlotName(0))
-	member.Object["spec"] = map[string]any{"nodeName": "node-a", "installationRef": map[string]any{"name": model.Name, "uid": string(typed.UID)}}
-	if err := c.Create(ctx, member); err != nil {
+	t.Run("Installation status rejects zero observedGeneration", func(t *testing.T) {
+		invalid := live.DeepCopy()
+		if err := unstructured.SetNestedField(invalid.Object, int64(0), "status", "observedGeneration"); err != nil {
+			t.Fatal(err)
+		}
+		err := env.operator.Status().Update(ctx, invalid, client.DryRunAll)
+		requireAPIRejected(t, err, "observedGeneration")
+	})
+
+	if err := unstructured.SetNestedField(live.Object, int64(2), "spec", "config", "central", "replicas"); err != nil {
 		t.Fatal(err)
 	}
-	if err := unstructured.SetNestedField(member.Object, "node-b", "spec", "nodeName"); err != nil {
+	err = env.admin.Update(ctx, live)
+	requireAPIRejected(t, err, "central.replicas")
+
+	member := testMember(model.SlotName(0), live.GetUID(), "node-a")
+	if err := env.operator.Create(ctx, member); err != nil {
+		t.Fatalf("Operator create OVNCentralMember: %v", err)
+	}
+	if member.GetUID() == "" {
+		t.Fatal("OVNCentralMember has no API-assigned UID")
+	}
+	liveMember := model.Member()
+	if err := env.admin.Get(ctx, client.ObjectKey{Name: member.GetName()}, liveMember); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Update(ctx, member); err != nil {
+	t.Run("Member replacement checkpoint boundary values", func(t *testing.T) {
+		checkpoint := map[string]any{"current": map[string]any{
+			"digest": strings.Repeat("a", 64),
+			"move": map[string]any{
+				"replacement":         map[string]any{"targetGeneration": int64(1)},
+				"joinNorthboundIndex": int64(0),
+			},
+		}}
+		valid := liveMember.DeepCopy()
+		if err := unstructured.SetNestedMap(valid.Object, checkpoint, "status", "replacementCheckpoint"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.operator.Status().Update(ctx, valid, client.DryRunAll); err != nil {
+			t.Fatalf("valid replacement checkpoint rejected: %v", err)
+		}
+		for _, tc := range []struct {
+			path  string
+			value int64
+		}{
+			{"status.replacementCheckpoint.current.move.replacement.targetGeneration", 0},
+			{"status.replacementCheckpoint.current.move.joinNorthboundIndex", -1},
+		} {
+			invalid := liveMember.DeepCopy()
+			if err := unstructured.SetNestedMap(invalid.Object, checkpoint, "status", "replacementCheckpoint"); err != nil {
+				t.Fatal(err)
+			}
+			if err := unstructured.SetNestedField(invalid.Object, tc.value, strings.Split(tc.path, ".")...); err != nil {
+				t.Fatal(err)
+			}
+			err := env.operator.Status().Update(ctx, invalid, client.DryRunAll)
+			requireAPIRejected(t, err, strings.TrimPrefix(tc.path, "status."))
+		}
+	})
+	if err := unstructured.SetNestedField(liveMember.Object, "node-b", "spec", "nodeName"); err != nil {
 		t.Fatal(err)
 	}
-	if err := unstructured.SetNestedField(member.Object, "foreign", "spec", "installationRef", "uid"); err != nil {
+	if err := env.admin.Update(ctx, liveMember); err != nil {
+		t.Fatalf("administrator nodeName-only Member update was rejected: %v", err)
+	}
+	if got, _, _ := unstructured.NestedString(liveMember.Object, "spec", "nodeName"); got != "node-b" {
+		t.Fatalf("Member nodeName = %q, want node-b", got)
+	}
+	liveMember = model.Member()
+	if err := env.admin.Get(ctx, client.ObjectKey{Name: member.GetName()}, liveMember); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Update(ctx, member); !apierrors.IsInvalid(err) {
-		t.Fatalf("immutable Installation UID: %v", err)
+	if err := unstructured.SetNestedField(liveMember.Object, "foreign", "spec", "installationRef", "uid"); err != nil {
+		t.Fatal(err)
+	}
+	err = env.admin.Update(ctx, liveMember, client.DryRunAll)
+	requireAPIRejected(t, err, "installationRef is immutable")
+
+	if err := env.operator.Delete(ctx, member, client.DryRunAll); err != nil {
+		t.Fatalf("Operator Member delete dry-run was rejected: %v", err)
+	}
+	if err := env.admin.Get(ctx, client.ObjectKey{Name: member.GetName()}, model.Member()); err != nil {
+		t.Fatalf("operator dry-run delete removed the live member: %v", err)
 	}
 }

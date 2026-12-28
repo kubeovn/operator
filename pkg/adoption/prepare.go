@@ -28,9 +28,10 @@ var importRelease = helmimport.Import
 var resolveConfig = config.Resolve
 
 // Prepare imports the deployed Helm configuration into the Installation and
-// publishes an immutable preview. Import and preview are management records,
-// so they remain available while upgrade.paused is true. Network resources are
-// not changed until transfer starts.
+// stores a single sanitized preview in reconciliation state. Import and
+// preview are management records, so they remain available while
+// upgrade.paused is true. Network resources are not changed until transfer
+// starts.
 func Prepare(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if p == nil || p.State == nil || p.Installation == nil || p.Client == nil || p.Writer == nil {
 		return model.Result{}, errors.New("adoption pass is incomplete")
@@ -118,8 +119,8 @@ func installImportedSource(ctx context.Context, p *model.Pass, source *helmimpor
 	state[adoptionOriginalCount] = int64(len(bindings))
 	state["sharedUID"] = string(source.Shared.UID)
 	for _, key := range []string{
-		"planHash",
-		"planRef",
+		adoptionPlan,
+		adoptionPlanHash,
 		"lastCheckpoint",
 		"currentMember",
 		adoptionCurrentPodUID,
@@ -398,7 +399,11 @@ func verifyExistingImport(
 ) (model.Result, error) {
 	resolved, err := resolveConfig(deepCopyMap(liveConfig))
 	if err != nil {
-		return configImportRequired(p, fmt.Sprintf("live imported configuration is invalid: %v", err)), nil
+		message := fmt.Sprintf("live imported configuration is invalid: %v", err)
+		if mapString(importState, "phase") != "Succeeded" {
+			return configImportRequired(p, message), nil
+		}
+		return invalidImportedTarget(p, message), nil
 	}
 	hash, err := canonicalHash(resolved)
 	if err != nil {
@@ -406,6 +411,10 @@ func verifyExistingImport(
 	}
 	if mapString(importState, "phase") != "Succeeded" && hash != mapString(importState, "configHash") {
 		return configImportRequired(p, "spec.config does not match the recorded Helm import"), nil
+	}
+	if mapString(importState, "phase") == "Succeeded" && mapString(adoptionState(p), "reason") == "InvalidConfiguration" {
+		delete(adoptionState(p), "reason")
+		delete(adoptionState(p), "message")
 	}
 	if err := verifySourceBeforeTransfer(ctx, p); err != nil {
 		return recoveryFailure(p, err), nil
@@ -422,6 +431,20 @@ func verifyExistingImport(
 		}
 	}
 	return model.Result{Done: true}, nil
+}
+
+// invalidImportedTarget reports an invalid edit to an already verified import
+// without discarding immutable import evidence. Before transfer starts the
+// stale preview is hidden so a corrected target rebuilds it automatically; an
+// actual transfer keeps its frozen preview.
+func invalidImportedTarget(p *model.Pass, message string) model.Result {
+	state := adoptionState(p)
+	if !transferStarted(p) {
+		delete(state, adoptionPlan)
+		delete(state, adoptionPlanHash)
+	}
+	setPhase(p, checkpointState{reason: "InvalidConfiguration", message: message})
+	return model.Result{Reason: "InvalidConfiguration", Message: message}
 }
 
 func writeImportedConfig(ctx context.Context, p *model.Pass, live *unstructured.Unstructured) (model.Result, error) {

@@ -1,29 +1,30 @@
 # Kube-OVN Operator end-to-end tests
 
-These Ginkgo v2 suites exercise the installed Operator through Kubernetes APIs. They check the Installation and Member status against workloads, Service endpoints and live Pod traffic. See the [scenario matrix](scenarios.md) for the separate fixtures and failure cases.
+These Ginkgo v2 suites exercise the installed Operator through Kubernetes APIs. They check the Installation and Member status, including the authoritative `status.reconciliation` record and `replacementCheckpoint`, against workloads, Service endpoints and live Pod traffic. Adoption previews are sanitized structured status, not ConfigMaps or `plan.json`. Admission checks use the native ValidatingAdmissionPolicy objects and identically named bindings and CRD CEL rules; there is no admission webhook server in the test fixture. See the [scenario matrix](scenarios.md) for the separate fixtures and failure cases. A passing run covers only its fixture and build and does not claim that every scenario is tested. These Kind fixtures use the Helm management plane. OLM Classic is an independent management-plane alternative with the same Operator image, equivalent CRDs and guard semantics, and five native policy and binding pairs. Installer RBAC scope differs, including OLM AllNamespaces namespaced event permissions. See the [OLM guide](../../docs/olm.md) for the standalone OLM administrator procedure.
 
 ## Run on Kind
 
-Run from the repository root on a Linux Docker host with Kind, kubectl, Helm, Python 3, Make and Go. The host must support privileged Kind nodes and the OVS kernel datapath for network tests. The runner uses a private kubeconfig and creates a cluster with kube-proxy enabled and the default CNI disabled. It waits for Node registration before installing the Operator. Nodes can remain NotReady until Kube-OVN starts.
+Run from the repository root on a Linux Docker host with Kind, kubectl, Helm, Python 3, Make and Go. Kubernetes `1.30` or later is required; the default Kind node image is `kindest/node:v1.34.3`. The host must support privileged Kind nodes and the OVS kernel datapath for network tests. The runner uses a private kubeconfig and creates a cluster with kube-proxy enabled and the default CNI disabled. It waits for Node registration before installing the Operator. Nodes can remain NotReady until Kube-OVN starts.
 
 Build the image with a [qualified release bundle](../../README.md#release-bundle-and-image) or use an existing local image by setting `OPERATOR_IMAGE=registry.example.com/kubeovn/kube-ovn-operator:v0.1.0`. Set the same image variables for the build and the test.
 
 ```sh
 export VERSION=v0.1.0
 make image
-make e2e-management
 make e2e
 ```
 
 Kind loads the tagged Operator image from Docker. Nodes must be able to pull the bundle's exact Kube-OVN image digests. Set `E2E_IMAGE_REGISTRY` for a fresh installation from a mirror. Use `KIND_LOAD_IMAGES` for additional whitespace-separated local image references. A cached tag alone cannot satisfy a different digest. For traffic checks, a locally cached `E2E_NETWORK_IMAGE` is also loaded.
 
+The management bootstrap uses Helm with `cluster.create=false`. It waits only for both CRDs to be established and all five native policy and binding pairs to exist. It then proves enforcement with a server-side dry-run request that the installation policy must deny. No object is created or deleted by that check. It does not wait for Operator readiness or leader election before tests submit an Installation. The runner does not wait for a webhook endpoint, an admission certificate, or an init Job. Native admission runs in the API server, so protection remains active while the Operator is stopped. Operator readiness remains later health verification.
+
 Each invocation creates its own cluster unless you have explicitly kept or staged one. Use a different `KIND_CLUSTER_NAME` per parallel job. The default is `kube-ovn-operator-e2e`. A cluster with the same name and no matching local ownership record will be left alone.
 
 | Target | Default fixture and sequence |
 |---|---|
-| `make e2e` or `make e2e-install` | Three nodes and three voters. Run management, fresh installation, smoke, admission and traffic checks in order. |
-| `make e2e-management` | One node. Run management and blocked bootstrap cases without a running primary network. `make e2e-blocked` runs the latter alone. |
-| `make e2e-chart`, `make e2e-placement` | Let the selected suite create the Installation, then run smoke. Placement defaults to six nodes and accepts a minimum of five. |
+| `make e2e` or `make e2e-install` | Three nodes and three voters. Run fresh installation, smoke, admission and traffic checks in order. |
+| `make e2e-management` | One node on its own empty fixture. Run management and blocked bootstrap cases without a running primary network. `make e2e-blocked` runs the latter alone. This flow is not a precursor for `install`. |
+| `make e2e-chart`, `make e2e-placement` | Let the selected suite create the Installation, then run smoke. `chart` uses `cluster.create=true` and the direct post-install Installation hook while holding the Operator Deployment at zero Ready for install, then upgrades with the original values to release the selector and verify the same UID converges before the strategy-only upgrade. `placement` defaults to six nodes and accepts a minimum of five. |
 | `make e2e-adopt`, `make e2e-adopt-edit`, `make e2e-adopt-failure` | Install the legacy Helm source first, then the management Chart. Start from a paused Adopt request. Successful conversion runs smoke, and ordinary adoption also checks traffic. |
 | `make e2e-single`, `make e2e-replace` | Install one voter on two nodes or three voters on four nodes. The runner selects an unbound node for the move. |
 | `make e2e-upgrade` | Install the baseline `OPERATOR_IMAGE`. Provide a locally available `E2E_UPGRADE_IMAGE` and the expected Kube-OVN `E2E_TARGET_VERSION`. |
@@ -41,9 +42,9 @@ For adoption, supply the actual source Chart and values for the version under te
 
 ### Inspect and debug
 
-`make kind-config` only writes the generated JSON files under `dist/kind/<name>/`. `make test-kind` verifies the runner, fixtures and E2E helpers offline. Use `make test-e2e-list` with `E2E_SUITE` unset for offline case discovery and `make lint-e2e` to lint the tagged code.
+`make kind-config` only writes the generated JSON files under `dist/kind/<name>/`. `make test-kind` verifies the runner, fixtures and E2E helpers offline, including the no-wait management bootstrap regression and native admission dry-run enforcement test. Use `make test-e2e-list` with `E2E_SUITE` unset for offline case discovery and `make lint-e2e` to lint the tagged code.
 
-A one-shot run collects diagnostics on failure before deleting its cluster. JUnit reports for each executed suite and diagnostics are under the printed run directory in `dist/e2e/` (override with `ARTIFACTS`). Use `KIND_KEEP=true` to retain the cluster for inspection. For a staged run, use the same environment throughout.
+A one-shot run collects diagnostics on failure before deleting its cluster. JUnit reports for each executed suite, status dumps and admission policy state are under the printed run directory in `dist/e2e/` (override with `ARTIFACTS`). Use `KIND_KEEP=true` to retain the cluster for inspection. For a staged run, use the same environment throughout.
 
 ```sh
 export KIND_SUITE=management
@@ -62,7 +63,7 @@ If creation succeeds but recording ownership fails, automatic cleanup first chec
 
 ## Run on an existing cluster
 
-The Installation is cluster-scoped. Use a separate disposable cluster per lifecycle with no other writer. `make test-e2e` uses the specified existing environment and does not create or delete a Kind cluster.
+The Installation is cluster-scoped. Use a separate disposable cluster per lifecycle with no other writer and Kubernetes `1.30` or later. The cluster must have the management CRDs and all five native ValidatingAdmissionPolicy and identically named binding pairs already installed and active through either the Helm Chart or OLM Classic. Never run both Kube-OVN Operator managers in one cluster. Installing Helm and OLM tooling together is not itself a conflict. The Operator `/readyz` check is later health verification, not a creation gate. It reads required objects and does not evaluate full CEL at startup. There is no webhook endpoint readiness check. Once those CRDs and native safeguards are active, submit a valid Installation even if the Operator manager is Pending. Status may be absent until startup, and the same UID is reconciled after leader election and cache sync. `make test-e2e` uses the specified existing environment and does not create or delete a Kind cluster.
 
 For a running, managed network, start with the read-only suite:
 
@@ -74,7 +75,7 @@ kubectl --context "$E2E_CONTEXT" get nodes -o wide
 E2E_SUITE=smoke make test-e2e
 ```
 
-The context must match the current context in that single file. Set `E2E_OPERATOR_NAMESPACE` and `E2E_OPERATOR_NAME` if the Operator Deployment differs from `kube-ovn-system/kube-ovn-operator`. Use absolute paths for input files because `go test` runs from the package directory.
+The context must match the current context in that single file. Set `E2E_OPERATOR_NAMESPACE` and `E2E_OPERATOR_NAME` if the Operator Deployment differs from `kube-ovn-system/kube-ovn-operator`. The installation namespace is also the namespace of the `kube-ovn-operator` ServiceAccount named by the native admission bindings; do not change it without updating those cluster-scoped policies and bindings. Use absolute paths for input files because `go test` runs from the package directory.
 
 ### Select a lifecycle
 
@@ -82,11 +83,10 @@ The following examples change the primary network. Confirm the context and use a
 
 ### Fresh installation
 
-Start with Kubernetes, kube-proxy or equivalent Service forwarding from host-network Pods, and no primary CNI. Ensure the Operator image includes a qualified release bundle and the nodes can pull the required images. Provide one or three distinct Central hosts, plus a spare for replacement. Install the [management Chart](../../charts/kube-ovn-operator) with `cluster.create=false` before this sequence. On a CNI-less node include tolerations for its NotReady taints. Prepare the operand namespace, selector, interface, Pod, Service and join ranges in a copy of [fresh-install.yaml](../../examples/fresh-install.yaml).
+Start with Kubernetes, kube-proxy or equivalent Service forwarding from host-network Pods, and no primary CNI. Ensure the Operator image includes a qualified release bundle and the nodes can pull the required images. Provide one or three distinct Central hosts, plus a spare for replacement. Install the management plane through either the [Helm Chart](../../charts/kube-ovn-operator) with `cluster.create=false` or OLM Classic with its separately applied prerequisites. Helm remains the default path for a CNI-less primary network bootstrap. Its default manager tolerates only `node.kubernetes.io/not-ready:NoSchedule` and allows replacing the list for custom placement. OLM Classic requires a working cluster CNI for OLM and the unpacked operator Pods. Confirm both CRDs are established and all five native ValidatingAdmissionPolicies and identically named bindings exist. The Operator Deployment need not be Ready before submitting the Installation. Status may be absent while the manager is Pending, and the same UID is reconciled after leader election and cache sync. Use rollout status as later health verification. There is no admission webhook, certificate Secret, init Job, or init command. Prepare the operand namespace, selector, interface, Pod, Service and join ranges in a copy of [fresh-install.yaml](../../examples/fresh-install.yaml).
 
 ```sh
 export E2E_INSTALLATION=/absolute/path/to/fresh.yaml
-E2E_DISPOSABLE=true E2E_SUITE=management make test-e2e
 E2E_DISPOSABLE=true E2E_SUITE=install make test-e2e
 E2E_SUITE=smoke make test-e2e
 E2E_DISPOSABLE=true E2E_SUITE=network make test-e2e
@@ -98,14 +98,24 @@ For the alternative creation path, start a **different empty cluster** without t
 E2E_CHART_VALUES=/absolute/path/to/values.yaml E2E_DISPOSABLE=true E2E_SUITE=chart make test-e2e
 ```
 
+With `cluster.create=true`, the Chart renders the first `KubeOVNInstallation/cluster` directly as a one-shot `post-install` hook outside Helm release ownership, after ordinary resources are submitted and not after Pod readiness. The hook does not wait for policy propagation or check enforcement. The explicit path can verify enforcement with a server-side dry-run. It creates no Job, init ConfigMap, or other install artifact. The Installation is kept on Chart removal, is not recreated on upgrade, and an existing request is not overwritten.
+
+The `chart` suite deliberately holds the Operator Deployment at zero Ready with an unmatched `operator.nodeSelector` only for the install, observes exactly one hook-created Installation while the manager is Pending, and then upgrades with the original values to release the selector. It verifies the Deployment becomes Ready and the same Installation UID converges without resubmission, then performs the later strategy-only upgrade.
+
 Two other suites start with the management plane alone.
 
 - `blocked` requires a registered Linux node with an InternalIP and an empty network fixture. It tests missing Helm history, an unmatched Central selector across restart and suspension, and a foreign `kube-system/ovn-nb` Service. Test requests and the temporary Service are removed by UID.
 - `placement` needs at least five Linux nodes with distinct InternalIPs. It uses `E2E_INSTALLATION`, temporarily labels nodes, omits the replica count and releases five candidates. After binding, it adds an earlier-sorting candidate or, on five nodes, removes a selected node's test label. Both cases check that the committed bindings stay stable. Run it on a separate fixture in place of `install`.
 
+### Network Policy APIs (ANP)
+
+Fresh fixtures default to `spec.config.features.enableAnp: false`, matching upstream [kubeovn/kube-ovn release-1.17](https://github.com/kubeovn/kube-ovn/tree/release-1.17): the upstream Kube-OVN Chart uses `func.ENABLE_ANP=false`, the Controller keeps `--enable-anp` false, and no Network Policy API CRDs or API dependency are needed. Normal Kubernetes `1.30`-or-later fixtures run without ANP.
+
+To exercise an explicitly enabled fresh configuration, or to enable ANP later on a non-adopted Installation, preinstall the three Network Policy API CRDs externally before creating or updating the Installation: `AdminNetworkPolicy` and `BaselineAdminNetworkPolicy` `v1alpha1`, plus `ClusterNetworkPolicy` `v1beta1` in `policy.networking.k8s.io`, all Established and served/discoverable. Offline manifests are already under `pkg/render/assets/crds/`: ANP/BANP use upstream v0.1.7 and CNP uses the packaged v0.3.1 manifest (serving `v1alpha2` and `v1beta1`, storing `v1beta1`). Verify that the target API Server accepts the manifests (for example with a server-side dry-run) before enabling the feature; CEL support varies by Kubernetes version. Kubernetes 1.30.3 rejects the upstream ANP/BANP v0.1.7 CEL `isCIDR()` and Kubernetes 1.31.0 rejects the packaged CNP manifest's CEL budget, while ANP-disabled fixtures still work on both. For fresh and non-adopted enabling, the Operator never creates, overwrites, replaces, takes ownership of, or deletes externally supplied policy CRDs or policy instances, and no test script should apply these manifests over in-use policy CRDs. It does not hardcode a Kubernetes version check, remove upstream CIDR validations, or silently disable ANP. When enabled and a required API is missing or unsupported, status reports `PolicyAPIsUnavailable` with the API name and version before network writes or consumer rollout; supply the API and let reconciliation recover.
+
 ### Helm adoption
 
-Start with a healthy Helm-managed network, the management Chart only, and no Installation. Stop external writers. Configure the release name and namespace in [adopt-helm.yaml](../../examples/adopt-helm.yaml). Use a paused request without `spec.config`. The source must be admitted by the target Operator bundle.
+Start with a healthy Helm-managed network, the management Chart only (with all five native admission policy and binding pairs active), and no Installation. Stop external writers. Configure the release name and namespace in [adopt-helm.yaml](../../examples/adopt-helm.yaml). Use a paused request without `spec.config`. The source must be admitted by the target Operator bundle. Import evidence is persisted in structured status (`status.reconciliation` and `status.adoption`); there is no Operator ConfigMap journal. A supported preview stores the single sanitized plan at `status.reconciliation.adoption.plan`, identified publicly by `status.adoption.planHash`. Verified Helm import evidence is retained even when the pre-transfer target is invalid or unsupported. Before transfer starts, an invalid or unsupported target hides public `planHash` until a valid preview or transfer starts. There is no preview ConfigMap or `plan.json`. Adoption retains the imported Helm `features.enableAnp` setting and reuses the existing ANP/BANP and CNP APIs; a missing API while enabled reports `PolicyAPIsUnavailable` rather than disabling ANP.
 
 ```sh
 export E2E_INSTALLATION=/absolute/path/to/adopt.yaml
@@ -116,13 +126,13 @@ E2E_DISPOSABLE=true E2E_SUITE=network make test-e2e
 
 Use independent source clusters to exercise same-version conversion and a qualified forward transition. The source requires a shared `ovn-central`, Helm-owned Controller and shared NB, SB and northd Services. The runner needs permission to read Helm metadata and execute OVN status commands in Central Pods.
 
-- `adopt` imports and previews the unchanged target, interrupts conversion after a scale-down, and verifies the final topology against the original voters.
-- `adopt-edit` additionally changes the Controller worker count and delays its readiness probe by 60 seconds during preview. It checks that the preview changes while the original import evidence remains stable. It requires observing a Central reduction while the Controller rollout is incomplete. The new settings remain on the adopted cluster.
-- `adopt-failure` exercises an unresolved source and withdrawal of a valid paused request. Both cases check that the existing network and Helm records remain intact.
+- `adopt` imports and previews the unchanged target, checks `status.adoption.planHash` with the sanitized plan at `status.reconciliation.adoption.plan`, interrupts conversion after a scale-down, and verifies the final topology against the original voters.
+- `adopt-edit` additionally changes the Controller worker count and delays its readiness probe by 60 seconds during preview. It checks that `status.adoption.planHash` and the sanitized preview change while the original import evidence remains stable. It requires observing a Central reduction while the Controller rollout is incomplete. The new settings remain on the adopted cluster.
+- `adopt-failure` exercises an unresolved source (including an invalid or unsupported pre-transfer target that retains verified import evidence and hides public `planHash`) and withdrawal of a valid paused request. Both cases check that the existing network and Helm records remain intact and that no Operator state or preview ConfigMap exists.
 
 For the v1.16.23 to v1.18.0 regression, use a matching source Chart and running v1.16.23 images. Check `global.images.kubeovn.tag` in the source values and verify the deployed images. Changing the Chart's `appVersion` alone is insufficient. The current bundle baseline sets `minimumAdoptVersion` to `v1.16.23`. Use older sources such as v1.16.21 only to test rejection with `UnsupportedReleaseProfile`.
 
-Enable ANP and Pinger, use RollingUpdate DaemonSets, and start with the ClusterNetworkPolicy CRD serving and storing only `v1alpha2` and no policies. Run `adopt` once with `E2E_CNP_MODE=empty` and again on a fresh source with `E2E_CNP_MODE=policy`. The second run provisions a scoped policy and checks traffic before and after conversion. Do not manually add `v1beta1` during the test. Before updating the Controller, the Operator must keep `v1alpha2` served, make `v1beta1` available and switch storage to `v1beta1`. A pass with no stored policies does not establish compatibility of existing rules.
+Enable ANP and Pinger, use RollingUpdate DaemonSets, and start with the ClusterNetworkPolicy CRD serving and storing only `v1alpha2` and no policies. Upstream release-1.17's Kind test harness pins ANP/BANP v0.1.7 and CNP v0.3.0; the target release package uses CNP v0.3.1 for this legacy upgrade. Run `adopt` once with `E2E_CNP_MODE=empty` and again on a fresh source with `E2E_CNP_MODE=policy`. The second run provisions a scoped policy and checks traffic before and after conversion. Do not manually add `v1beta1` during the test. Before updating the Controller, the Operator must update the existing ClusterNetworkPolicy CRD in place to keep `v1alpha2` served, make `v1beta1` available and switch storage to `v1beta1`, preserving the CRD UID and existing policy instances without implicit instance migration. A pass with no stored policies does not establish compatibility of existing rules.
 
 ### Reconciliation and disruption
 
@@ -130,34 +140,41 @@ Start each suite with a healthy managed network. Ordinary restarts delete only P
 
 | `E2E_SUITE` | What the test changes or observes |
 |---|---|
-| `admission` | Dry-run API requests exercise validation and protection of management records. |
+| `admission` | Dry-run API requests exercise native ValidatingAdmissionPolicy and CRD CEL admission, singleton and immutable checks, `/status` and Member ownership protection, and the absence of Operator state or preview ConfigMaps while unrelated ConfigMaps remain allowed. Safe server-side dry-run probes verify denial before creating the first or only CR; no real deletion is performed by these probes. |
 | `network` | Pod and Service reachability, DNS, NetworkPolicy and Operator restart. Set `E2E_NETWORK_IMAGE` to a BusyBox image with httpd, wget, ping and nslookup in offline labs. Cross-node checks require two schedulable nodes. |
-| `reconcile` | Configuration edits, reserved environment variables, CPU requests, management suspension, drift and restart. Enable the Controller and Monitor. |
+| `reconcile` | Configuration edits, reserved environment variables, CPU requests, management suspension, drift and restart. Status checkpoints and previews live in structured status, not a ConfigMap journal or preview ConfigMap. Enable the Controller and Monitor. |
 | `rollout` | Native DaemonSet updates, manual replacement and workload recovery. The test injects a low memory limit and an unavailable container image. Start with Pinger enabled and using RollingUpdate. |
 | `tls` | Failure and repair of existing OVN TLS material on a TLS-enabled fixture. |
 | `central` | Restart and update Central in place. Recovery cases also delete one Pod, Member Service and dedicated Deployment in separate steps. A single voter loses control-plane availability during restart. |
 | `single` | Use a single voter and a different `E2E_REPLACEMENT_NODE`. Verify that an unsupported move preserves the only voter. |
-| `replace` | Set `E2E_REPLACEMENT_NODE` to a different eligible host with clean storage. Use a disposable cluster with permission to patch the Operator Deployment and read the journal. The test scales the Operator to zero, checks the uncommitted move, then restores the original replica count. The admission webhook is unavailable during this interval. After a failure, check that the original replicas are Ready. A successful move changes cluster placement. |
+| `replace` | Set `E2E_REPLACEMENT_NODE` to a different eligible host with clean storage. Use a disposable cluster with permission to patch the Operator Deployment. The test scales the Operator to zero, checks the uncommitted move and restart checkpoint by re-reading the live Installation `status.reconciliation.moveRef` and the corresponding Member `status.replacementCheckpoint`, then restores the original replica count. Native admission policies remain enforced while the Operator is stopped; there is no webhook availability interval. After a failure, check that the original replicas are Ready. A successful move changes cluster placement. |
 | `upgrade` | Set `E2E_UPGRADE_IMAGE` to the target Operator image and `E2E_TARGET_VERSION` to the expected Kube-OVN version. Use a managed, unpaused source cluster with RollingUpdate DaemonSets and the same traffic image as `network`. The suite checks that existing Pod and Service addresses, TCP, ICMP and DNS still work after the upgrade and Operator restart. During a Pinger image rollout, it verifies that retired Pods release their IPs and their replacements receive matching allocations on the same nodes and Subnets. The release-change case temporarily removes the Subnet CRD short name and checks its restoration. A forward transition also tests rejection of the earlier bundle. A failed rollout leaves the target Operator image and pause state in place. |
 
 ### Uninstall
 
-Run last. This removes the primary CNI. Keep the Operator and admission webhook available. Inspect the Installation and pass its UID explicitly.
+Run last. This removes the primary CNI. Keep the active management plane, whether Helm Chart or OLM Classic, the Operator, and the native ValidatingAdmissionPolicies and bindings available; admission is enforced by the API server and remains active even if the Operator is stopped. Inspect the Installation and pass its UID explicitly. Native admission rejects deletion with `PendingNetworkAction` while a generic pending intent exists or derived `status.reconciliation.adoptionPending` is true.
 
 ```sh
 kubectl --context "$E2E_CONTEXT" get kubeovninstallation cluster -o custom-columns=NAME:.metadata.name,UID:.metadata.uid
 E2E_SUITE=uninstall E2E_DISPOSABLE=true E2E_UNINSTALL_UID='<verified UID>' make test-e2e
 ```
 
-The uninstall suite leaves the management plane and retained data for inspection. Destroy the disposable cluster after collecting results. Never assume a failed migration, a deleted Installation or an uninstalled release leaves clean hosts for another fresh installation.
+The uninstall suite leaves the management plane, retained admission policies and bindings, CRDs and data for inspection. The finalizer refuses cleanup with `RecoveryRequired` while real adoption state is unsettled or a committed record is missing `status.reconciliation.applied` while outer `status.appliedRevision` remains. Destroy the disposable cluster after collecting results. Never assume a failed migration, a deleted Installation or an uninstalled release leaves clean hosts for another fresh installation.
+
+## Management lifecycle and data boundaries
+
+Management-plane upgrade, reinstall and removal are distinct from network uninstall and apply to either management-plane alternative. Never run both Kube-OVN Operator managers in one cluster. A Helm Chart upgrade changes the Operator Deployment, RBAC and admission policy objects, and never deletes `KubeOVNInstallation/cluster` or operands. Helm does not upgrade the CRDs under `charts/kube-ovn-operator/crds/` on upgrade; apply updated CRD manifests explicitly before the management update. Upgrade or reinstall the management Chart in the same namespace because the policy bindings authorize `system:serviceaccount:<operator-namespace>:kube-ovn-operator`. `helm uninstall` leaves the CRDs and the `helm.sh/resource-policy: keep` policies and bindings behind. OLM updates use a new bundle and manual InstallPlan; preapply matching updated VAP prerequisites before approval. OLM removal leaves the two management CRDs and the separately applied five policy and binding pairs in place. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Remove retained policies and CRDs explicitly only after authorized network cleanup. There is no implicit network uninstall. See the [OLM guide](../../docs/olm.md) for standalone OLM procedures.
+
+Operator state is stored only in structured CR status, never in an Operator state or preview ConfigMap, `plan.json`, or Secret fallback. During a supported adoption preview, `status.adoption.planHash` identifies the single sanitized preview at `status.reconciliation.adoption.plan`; after commit that plan is retained once at `status.reconciliation.lastAdoption.plan`. Verified Helm import evidence is retained even when the pre-transfer target is invalid or unsupported. Before transfer starts, an invalid or unsupported target hides public `planHash` until a valid preview or transfer starts. `status.reconciliation.pending` records only an unresolved generic writer intent. `status.reconciliation.adoptionPending` is a read-only derived boolean present only when true from real unsettled adoption state, while workflow-specific target and checkpoint fields stay in `status.reconciliation.adoption`. Delete admission returns `PendingNetworkAction` when either is present. A populated CR missing required state is not treated as fresh. A committed record that loses `status.reconciliation.applied` while outer `status.appliedRevision` remains stops with `RecoveryRequired` before dispatch or cleanup and never overwrites committed evidence with a new baseline. Pre-commit fresh installation and adoption requests remain valid. Earlier development runtime and preview ConfigMaps are not imported automatically. Do not claim an automatic safe transition for an already populated cluster; preserve evidence and recover deliberately. Status writes are not atomic across the Installation and Member resources: the Member checkpoint is persisted before the Installation references its digest, and the single global commit uses Installation `/status` with UID and resourceVersion preconditions. See the [root README](../../README.md#status-and-recovery) for the protocol and recovery procedure.
 
 ## Interpreting a run
 
-Check the selected suite and the Ginkgo pass, fail and skip counts. A suite can share a workflow with another suite. Run the whole ordered workflow together. After a failure, inspect the live Installation, Members and workload events before retrying.
+Check the selected suite and the Ginkgo pass, fail and skip counts. A suite can share a workflow with another suite. Run the whole ordered workflow together. After a failure, inspect the live Installation `status.reconciliation` and conditions, Member status and `replacementCheckpoint`, admission policy objects, and workload events before retrying.
 
 ```sh
 kubectl --context "$E2E_CONTEXT" get kubeovninstallation cluster -o yaml
 kubectl --context "$E2E_CONTEXT" get ovncentralmembers -o wide
+kubectl --context "$E2E_CONTEXT" get validatingadmissionpolicies,validatingadmissionpolicybindings
 kubectl --context "$E2E_CONTEXT" get events -A --sort-by=.lastTimestamp
 ```
 
