@@ -173,7 +173,9 @@ For the Operator, `spec.config` and its bundled component release are both desir
 
 The controller never waits forever on a vanished previous Pod. It verifies issued writes and applies the latest compatible target. Central updates remain serial. A new target must be admitted by the running bundle. Incompatible downgrades and unqualified transitions are rejected instead of being guessed.
 
-If a workload remains unavailable, inspect `status.components`, `status.upgrade`, Pod events, and logs. Fix the configuration, scheduling, image availability, or cluster prerequisite and let reconciliation continue. `RolloutHung` and `CentralMigrationTimedOut` are warnings for Deployments and conversion steps. They do not apply to DaemonSets or force an action.
+If a workload remains unavailable, inspect `status.components`, `status.upgrade`, Pod events, and logs. Fix the configuration, scheduling, image availability, or cluster prerequisite and let reconciliation continue.
+
+The Operator can report `RolloutHung` as soon as a managed Pod enters `CrashLoopBackOff`. This includes DaemonSet Pods. A Deployment can also trigger `RolloutHung` if its active rollout makes no progress for `spec.rolloutProgressTimeoutSeconds`. This timer does not apply to DaemonSets. `CentralMigrationTimedOut` warns about a stalled Central conversion step. Neither warning forces a restart or rollback.
 
 ## Replace a Central member
 
@@ -219,6 +221,8 @@ kubectl get pods -n kube-ovn -o wide
 ```
 
 Important conditions are `Available`, `Progressing`, `Degraded`, `Upgradeable`, `ReconciliationPaused`, and `CentralTopologyConsistent`. `status.operatorVersion`, `desiredVersion`, and `desiredTemplateRevision` describe the running Operator bundle. `status.currentVersion`, `appliedRevision`, `appliedConfigHash`, `templateRevision`, and `imageDigest` change only after verified commit.
+
+If you see `CentralQuorumLost`, check `status.central`, the conditions on each `OVNCentralMember`, and the live NB and SB Raft groups. A connected voter with uncommitted or unapplied log entries is excluded from the healthy member count. During a rollout, recheck whether both groups have a majority and a single leader before deciding on manual recovery.
 
 The Operator records durable checkpoints in a protected ConfigMap journal. Reconciliation resumes from those checkpoints after Operator restart. Status and journals never store Secret material. Admission protects the journal from manual edits or deletion.
 
