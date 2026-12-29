@@ -6,7 +6,7 @@ name="${E2E_OPERATOR_NAME:?}"
 timeout="${E2E_TIMEOUT:?}"
 kube=(kubectl --kubeconfig "${KUBECONFIG:?}" --context "${E2E_CONTEXT:?}")
 
-# Ginkgo submits the first Installation after this script verifies both CRDs,
+# The test fixture submits the Installation after this script verifies both CRDs,
 # all five native admission policies/bindings, and a server-side dry-run denial.
 # Operator Pod/Deployment readiness, /readyz, and leader election are not
 # creation gates and are not waited for here. Fresh Helm installs omit --wait.

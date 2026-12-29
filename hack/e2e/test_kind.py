@@ -56,6 +56,10 @@ class KindWorkflow(unittest.TestCase):
             return self.identity
         elif program == "kubectl":
             self.assertEqual(params[3], "kind-" + name)
+            if params[4:6] == ["create", "-f"]:
+                self.assertEqual(params[6], str(self.base / name / "installation.json"))
+                self.events.append("create baseline")
+                return
             if params[4:6] == ["config", "view"]:
                 if params[1] == "/dev/stdin":
                     return stdin_text
@@ -134,7 +138,8 @@ class KindWorkflow(unittest.TestCase):
         self.assertFalse(self.suites)
         with patch.dict(os.environ, {"ARTIFACTS": str(self.base), "E2E_TARGET_VERSION": "v1.18.0"}, clear=True):
             kind.main("run")
-            self.assertEqual(self.suites, ["install", "upgrade"])
+            self.assertEqual(self.events[-3:], ["install.sh", "create baseline", "upgrade"])
+            self.assertEqual(self.suites, ["upgrade"])
             self.assertEqual(self.events.count("load-images.sh"), 1)
             for key, value in fixture.items():
                 self.assertEqual(os.environ[key], value)

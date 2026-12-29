@@ -66,7 +66,11 @@ when starting a container. Use immutable tags for reproducible deployments.
 1. Edit `release.json` on the target branch. Set the Operator and Kube-OVN
    versions independently and list the supported node architectures.
 2. Confirm the required tags are available for every intended platform.
-   Review the adoption range and each managed upgrade source independently.
+   Check that the component templates use the startup scripts and flags
+   provided by those images. For example, the v1.18 Central template uses
+   separate containers and startup scripts that v1.17.5 does not ship.
+   Use the source branch's Operator as the upgrade baseline. Review the
+   adoption range and each managed upgrade source independently.
 3. Run the checks below and the applicable [E2E scenarios](../../test/e2e/scenarios.md)
    with the intended images before publishing. Commit the manifest with the
    corresponding code and build the Operator image from that revision.

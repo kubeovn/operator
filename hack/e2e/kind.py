@@ -16,19 +16,19 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / "dist" / "kind"
 SCRIPTS = ROOT / "hack" / "e2e"
 
-# The tests own creation of the Installation. Never seed a network before
-# chart, placement or adoption, even if another suite uses the same topology.
+# Chart, placement and adoption each create their own Installation.
 FLOWS = {
     "management": ["management", "blocked"],
     "blocked": ["blocked"],
     "install": ["install", "smoke", "admission", "network"],
+    "upgrade": ["upgrade"],
     "placement": ["placement", "smoke"],
     "chart": ["chart", "smoke"],
     "adopt": ["adopt", "smoke", "network"],
     "adopt-edit": ["adopt-edit", "smoke"],
     "adopt-failure": ["adopt-failure"],
 }
-for _suite in ("smoke", "admission", "network", "reconcile", "upgrade",
+for _suite in ("smoke", "admission", "network", "reconcile",
                "rollout", "central", "single", "replace", "uninstall", "tls"):
     FLOWS[_suite] = ["install", _suite]
 
@@ -218,6 +218,10 @@ class Cluster:
         binary = Path(os.getenv("E2E_BIN", ROOT / "bin/e2e.test")).resolve()
         for suite in suites:
             env = dict(os.environ, E2E_DISPOSABLE="true", E2E_SUITE=suite)
+            if suite == "upgrade":
+                # The source release can have a different Central template.
+                # The upgrade suite verifies its readiness before changing it.
+                run(*self.kubectl, "create", "-f", env["E2E_INSTALLATION"])
             if suite in ("replace", "single"):
                 nodes = run(*self.kubectl, "get", "nodes", "-o", "json", capture=True)
                 members = run(*self.kubectl, "get", "ovncentralmembers", "-o", "json", capture=True)
