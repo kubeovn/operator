@@ -25,11 +25,12 @@ import (
 func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
 	for _, tc := range []struct {
 		version, reason string
-		paused          bool
+		paused, resume  bool
 	}{
-		{"v1.17.10", "DowngradeNotSupported", false},
-		{"v1.18.0-rc.2", "DowngradeNotSupported", true},
-		{"v1.19.0", "UnsupportedReleaseProfile", false},
+		{"v1.17.10", "DowngradeNotSupported", false, false},
+		{"v1.18.0-rc.2", "DowngradeNotSupported", true, false},
+		{"v1.19.0", "UnsupportedReleaseProfile", false, false},
+		{"v1.19.0", "UnsupportedReleaseProfile", true, true},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			ctx := t.Context()
@@ -63,6 +64,24 @@ func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 			next := openPass(t, r, installationFor(t, r.client))
+			if tc.resume {
+				if str(next.Status, "upgrade", "phase") != "Paused" {
+					t.Fatalf("expected staged upgrade before resume: %v", next.Status["upgrade"])
+				}
+				install = installationFor(t, r.client)
+				section(install.Object, "spec")["upgrade"] = map[string]any{"paused": false}
+				install.SetGeneration(install.GetGeneration() + 1)
+				if err := r.client.Update(ctx, install); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				next = openPass(t, r, installationFor(t, r.client))
+				if str(next.Status, "upgrade", "phase") != "Idle" {
+					t.Fatalf("unsupported target retained a pause after resume: %v", next.Status["upgrade"])
+				}
+			}
 			if next.Status["currentVersion"] != "v1.18.0" || next.Status["desiredVersion"] != tc.version || next.State.Release != nil || next.State.Pending != nil || len(next.State.Inventory) > 0 {
 				t.Fatalf("unexpected release result: %v", next.Status)
 			}
@@ -83,8 +102,8 @@ func TestSameReleaseConfigurationSkipsVersionPin(t *testing.T) {
 	if result, err := beginTransition(ctx, w.Pass); err != nil || !result.Done || w.State.Release != nil || w.store.Exists {
 		t.Fatalf("configuration change prepared version controls: %v %v", result, err)
 	}
-	if str(w.Status, "upgrade", "phase") != "Rendering" {
-		t.Fatal(w.Status)
+	if str(w.Status, "upgrade", "phase") != "" || w.State.Upgrade["versionPin"] != nil {
+		t.Fatalf("configuration triggered an upgrade: %v", w.Status)
 	}
 }
 
@@ -120,6 +139,18 @@ func TestReleasePauseCompletesOnlySubmittedWork(t *testing.T) {
 	if err != nil || res.Reason != "UpgradePausePending" {
 		t.Fatalf("unready submitted Deployment: %+v %v", res, err)
 	}
+	completeDeploymentRollout(t, r, d)
+	res, err = prepare(ctx, w.Pass)
+	if err != nil || res.Reason != "UpgradePaused" || str(w.Status, "upgrade", "phase") != "Paused" || str(w.Status, "upgrade", "checkpoint", "target") != "central-0" || w.State.Release == nil {
+		t.Fatalf("pause lost its checkpoint: %v %v %v", res, err, w.Status)
+	}
+	report(w.Pass, res, nil)
+	checkCondition(t, w.Status, "Progressing", "False", "UpgradePaused")
+}
+
+func completeDeploymentRollout(t *testing.T, r *Reconciler, d *appsv1.Deployment) {
+	t.Helper()
+	ctx := t.Context()
 	if err := r.client.Get(ctx, client.ObjectKeyFromObject(d), d); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +160,7 @@ func TestReleasePauseCompletesOnlySubmittedWork(t *testing.T) {
 	}
 	rs := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "monitor-rs", Namespace: w.Namespace,
+			Name: d.Name + "-rs", Namespace: d.Namespace,
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
 		},
 		Spec: appsv1.ReplicaSetSpec{Template: d.Spec.Template},
@@ -139,7 +170,7 @@ func TestReleasePauseCompletesOnlySubmittedWork(t *testing.T) {
 	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "monitor-pod", Namespace: w.Namespace,
+			Name: d.Name + "-pod", Namespace: d.Namespace,
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))},
 		},
 		Spec: rs.Spec.Template.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
@@ -147,26 +178,238 @@ func TestReleasePauseCompletesOnlySubmittedWork(t *testing.T) {
 	if err := r.client.Create(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
-	res, err = prepare(ctx, w.Pass)
-	if err != nil || res.Reason != "UpgradePaused" || str(w.Status, "upgrade", "phase") != "Paused" || str(w.Status, "upgrade", "checkpoint", "target") != "central-0" || w.State.Release == nil {
-		t.Fatalf("pause lost its checkpoint: %v %v %v", res, err, w.Status)
-	}
-	report(w.Pass, res, nil)
-	checkCondition(t, w.Status, "Progressing", "False", "UpgradePaused")
 }
 
-func TestPausedIncompatibleProfileDefersConfig(t *testing.T) {
+func TestUnmanagedWaitsForSameVersionRollout(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	r.bundle = contractBundle()
+	w := openPass(t, r, install)
+	binding := statusOnlyPass().Bindings[0]
+	r.db = &installedObservationDB{binding: binding}
+	w.State.Bindings = []model.Binding{binding}
+	w.State.Applied = &model.Snapshot{Revision: 1, Bundle: w.Bundle, Config: w.Config, Bindings: w.State.Bindings}
+	createHealthyCentral(t, r, w, binding)
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "kube-ovn-monitor", Namespace: w.Namespace, Generation: 1}}
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "monitor", Image: "example.test/kube-ovn:" + w.Bundle.Version}}
+	if _, err := w.Ensure(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	// A quiet retry before pausing must retain the accepted generation.
+	if changed, err := w.Ensure(ctx, d); err != nil || changed {
+		t.Fatalf("repeat Ensure: %v, %v", changed, err)
+	}
+	if err := w.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	install = installationFor(t, r.client)
+	section(install.Object, "spec")["managementState"] = "Unmanaged"
+	install.SetGeneration(install.GetGeneration() + 1)
+	if err := r.client.Update(ctx, install); err != nil {
+		t.Fatal(err)
+	}
+	checkPause := func(status, reason string) {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}); err != nil {
+			t.Fatal(err)
+		}
+		next := openPass(t, r, installationFor(t, r.client))
+		checkCondition(t, next.Status, "ReconciliationPaused", status, reason)
+		if next.State.Release != nil || updating(next.Pass) || next.State.Inventory[model.Key("Deployment", d.Namespace, d.Name)].RolloutGeneration != 1 {
+			t.Fatal("Unmanaged changed the recorded configuration rollout")
+		}
+	}
+	checkPause("False", "ReconciliationPausePending")
+	completeDeploymentRollout(t, r, d)
+	checkPause("True", "ReconciliationPaused")
+	// A later manual change is not a rollout submitted by the Operator.
+	d.Generation++
+	d.Spec.Template.Spec.Containers[0].Image = "example.test/manual:tag"
+	if err := r.client.Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	checkPause("True", "ReconciliationPaused")
+}
+
+func TestUnmanagedVerifiesTransferredBindingsBeforeAdoptionCommit(t *testing.T) {
+	for _, checkpoint := range []string{"VerifyingLayout", "RetiringSharedDeployment", "FinalVerification"} {
+		t.Run(checkpoint, func(t *testing.T) {
+			r, install := writerFixture(t)
+			w := openPass(t, r, install)
+			binding := statusOnlyPass().Bindings[0]
+			db := &installedObservationDB{binding: binding}
+			w.DB, w.Managed = db, false
+			w.State.Bindings = []model.Binding{binding}
+			w.Bindings = w.State.Bindings
+			w.State.ActiveSlot = model.SlotName(0)
+			w.State.Adoption = map[string]any{"phase": "Verifying", "lastCheckpoint": checkpoint, "transferStarted": true}
+			createHealthyCentral(t, r, w, binding)
+
+			checkPause := func(status string) {
+				t.Helper()
+				res, err := observePaused(t.Context(), w.Pass)
+				if err != nil {
+					t.Fatal(err)
+				}
+				report(w.Pass, res, nil)
+				checkCondition(t, w.Status, "ReconciliationPaused", status, "")
+				if w.State.ActiveSlot != model.SlotName(0) || w.State.Applied != nil || str(w.State.Adoption, "lastCheckpoint") != checkpoint {
+					t.Fatal("Unmanaged advanced the adoption checkpoint")
+				}
+			}
+			db.binding.StorageID = "other-disk"
+			checkPause("False")
+			db.binding = binding
+			checkPause("True")
+			checkPause("True")
+		})
+	}
+}
+
+func TestAdoptionPausesWaitForClientRollout(t *testing.T) {
+	for _, mode := range []string{"Unmanaged", "UpgradePaused"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			r, install := writerFixture(t)
+			r.bundle = contractBundle()
+			binding := statusOnlyPass().Bindings[0]
+			r.db = &installedObservationDB{binding: binding}
+			w := openPass(t, r, install)
+			w.State.Bindings = []model.Binding{binding}
+			w.State.Adoption = map[string]any{
+				"phase": "Verifying", "lastCheckpoint": "FinalVerification", "transferStarted": true,
+				"detectedVersion": w.Bundle.Version, "targetVersion": w.Bundle.Version,
+			}
+			createHealthyCentral(t, r, w, binding)
+			d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "kube-ovn-monitor", Namespace: w.Namespace, Generation: 1}}
+			d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "monitor", Image: "example.test/kube-ovn:" + w.Bundle.Version}}
+			if _, err := w.Ensure(ctx, d); err != nil {
+				t.Fatal(err)
+			}
+			install = installationFor(t, r.client)
+			if mode == "Unmanaged" {
+				section(install.Object, "spec")["managementState"] = mode
+			} else {
+				section(install.Object, "spec")["upgrade"] = map[string]any{"paused": true}
+			}
+			install.SetGeneration(install.GetGeneration() + 1)
+			if err := r.client.Update(ctx, install); err != nil {
+				t.Fatal(err)
+			}
+
+			checkPause := func(status, reason, phase, adoptionReason string) {
+				t.Helper()
+				if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}); err != nil {
+					t.Fatal(err)
+				}
+				next := openPass(t, r, installationFor(t, r.client))
+				if next.State.Applied != nil || next.State.ActiveSlot != "" || str(next.State.Adoption, "lastCheckpoint") != "FinalVerification" {
+					t.Fatal("pause advanced the adoption checkpoint")
+				}
+				if mode == "Unmanaged" {
+					checkCondition(t, next.Status, "ReconciliationPaused", status, reason)
+				} else if str(next.Status, "adoption", "phase") != phase || str(next.Status, "adoption", "reason") != adoptionReason {
+					t.Fatalf("got adoption status %v, want %s %s", next.Status["adoption"], phase, adoptionReason)
+				}
+			}
+			checkPause("False", "ReconciliationPausePending", "Verifying", "UpgradePausePending")
+			if err := r.client.Get(ctx, client.ObjectKeyFromObject(d), d); err != nil {
+				t.Fatal(err)
+			}
+			d.Status.ObservedGeneration = d.Generation
+			d.Status.Conditions = []appsv1.DeploymentCondition{{
+				Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded",
+			}}
+			if err := r.client.Status().Update(ctx, d); err != nil {
+				t.Fatal(err)
+			}
+			checkPause("False", "UpgradeFailed", "Verifying", "UpgradePausePending")
+			completeDeploymentRollout(t, r, d)
+			checkPause("True", "ReconciliationPaused", "Paused", "UpgradePaused")
+		})
+	}
+}
+
+func TestAdoptionPauseWaitsForFinalCentralRollout(t *testing.T) {
+	r, install := writerFixture(t)
+	w := openPass(t, r, install)
+	w.State.Adoption = map[string]any{"phase": "Verifying", "lastCheckpoint": "FinalVerification", "transferStarted": true}
+	w.State.ActiveSlot = model.SlotName(0)
+	target := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: model.CentralName(0), Namespace: w.Namespace, Generation: 1}}
+	target.Spec.Template.Spec.Containers = []corev1.Container{{Name: "ovn-central", Image: "example.test/kube-ovn:v1.18.0"}}
+	if _, err := w.Ensure(t.Context(), target); err != nil {
+		t.Fatal(err)
+	}
+	w.Paused = true
+	res, err := pauseAdoption(t.Context(), w.Pass)
+	if err != nil || res.Reason != "UpgradePausePending" || w.State.ActiveSlot != model.SlotName(0) || w.State.Adoption["phase"] == "Paused" {
+		t.Fatalf("paused before the issued Central rollout was ready: %+v, %v", res, err)
+	}
+}
+
+func TestPausedVersionUpgradeDefersConfig(t *testing.T) {
 	r, install := writerFixture(t)
 	r.bundle = contractBundle()
 	w := openPass(t, r, install)
 	w.State.Applied = &model.Snapshot{Bundle: w.Bundle, Config: map[string]any{"namespace": w.Namespace}, ConfigHash: "applied"}
 	w.Paused = true
 	w.Bundle.Version = "v2.0.0"
-	w.Bundle.ProfileID = "other"
 	w.Config["monitor"] = map[string]any{"enabled": true}
 	res, err := prepare(t.Context(), w.Pass)
 	if err != nil || res.Reason != "UpgradePaused" || !strings.Contains(str(w.Status, "upgrade", "message"), "spec.config") || w.Config["monitor"] != nil || w.State.Release != nil || w.store.Exists {
 		t.Fatalf("unsafe edit during pause: %+v %v", res, err)
+	}
+}
+
+func TestWithdrawPausedVersionUpgrade(t *testing.T) {
+	for _, phase := range []string{"Idle", "Completed"} {
+		t.Run(phase, func(t *testing.T) {
+			r, install := writerFixture(t)
+			r.bundle = contractBundle()
+			w := openPass(t, r, install)
+			w.State.Applied = &model.Snapshot{Bundle: w.Bundle}
+			w.Paused = true
+			want := map[string]any{"phase": phase}
+			if phase == "Completed" {
+				want["fromVersion"], want["toVersion"] = "v1.17.5", w.Bundle.Version
+				want["completedTime"] = "2026-01-02T03:04:05Z"
+				want["attemptId"] = "previous"
+				w.State.Upgrade["completed"] = want
+			}
+			projectSnapshot(w.Pass)
+			w.Bundle.Version = "v1.19.0"
+			res, err := prepare(t.Context(), w.Pass)
+			if err != nil || res.Reason != "UpgradePaused" {
+				t.Fatalf("stage paused upgrade: %+v %v", res, err)
+			}
+			u := section(w.Status, "upgrade")
+			if u["fromVersion"] != r.bundle.Version || u["toVersion"] != w.Bundle.Version || u["attemptId"] != nil || u["completedTime"] != nil {
+				t.Fatalf("paused target inherited another attempt: %v", u)
+			}
+			w.Bundle = r.bundle
+			w.Installation.SetGeneration(w.Installation.GetGeneration() + 1)
+			projectSnapshot(w.Pass)
+			if !reflect.DeepEqual(w.Status["upgrade"], want) || w.ReleasePaused() {
+				t.Fatalf("withdrawing target left a stale pause: %v", w.Status["upgrade"])
+			}
+		})
+	}
+}
+
+func TestVersionUpgradeKeepsAttemptAcrossConfigurationChanges(t *testing.T) {
+	r, install := writerFixture(t)
+	r.bundle = contractBundle()
+	w := openPass(t, r, install)
+	w.State.Applied = &model.Snapshot{Bundle: w.Bundle}
+	w.Bundle.Version = "v1.19.0"
+	startUpgrade(w.Pass)
+	id := str(w.Status, "upgrade", "attemptId")
+	w.Config["monitor"] = map[string]any{"enabled": true}
+	w.Installation.SetGeneration(w.Installation.GetGeneration() + 1)
+	startUpgrade(w.Pass)
+	u := section(w.Status, "upgrade")
+	if id == "" || u["attemptId"] != id || u["observedGeneration"] != w.Installation.GetGeneration() {
+		t.Fatalf("configuration edit restarted the version upgrade or left stale progress: %v", u)
 	}
 }
 
@@ -183,7 +426,7 @@ func TestAdoptionTransferPrecedesNativeWrites(t *testing.T) {
 	a["importedConfig"] = w.Config
 	a["releaseName"], a["releaseNamespace"] = "network", "store"
 	a["detectedVersion"] = w.Bundle.Version
-	a["targetVersion"], a["targetImageDigest"] = w.Bundle.Version, w.Bundle.Digests["kubeovn"]
+	a["targetVersion"] = w.Bundle.Version
 	a["configImport"] = map[string]any{"phase": "Succeeded"}
 	w.Status["adoption"] = map[string]any{"detectedVersion": "untrusted"}
 	for _, name := range []string{"ovn-central", "kube-ovn-controller"} {
@@ -231,9 +474,14 @@ func TestAdoptionTransferPrecedesNativeWrites(t *testing.T) {
 		}
 	}
 
-	// Resume after the durable version-protection marker while the original
-	// Helm ownership metadata is still present.
+	// Version protection alone does not waive source verification.
 	a["networkWriteStarted"] = true
+	res, err = r.network(ctx, w.Pass)
+	if err != nil || res.Reason != "RecoveryRequired" || !strings.Contains(res.Message, "no stable deployed Helm release") || a["transferStarted"] == true {
+		t.Fatalf("unverified source transferred after version protection: %+v %v", res, err)
+	}
+	// After takeover starts, resume metadata transfer from the verified inventory.
+	a["transferStarted"] = true
 	res, err = r.network(ctx, w.Pass)
 	if err != nil || !res.Changed || a["metadataTransferDone"] != true || str(a, "lastCheckpoint") != "ApplyPending" || len(w.State.Inventory) != 0 {
 		t.Fatalf("transfer order: %+v %v %v", res, err, a["lastCheckpoint"])
@@ -299,7 +547,8 @@ func TestTopologyIdentityAndQuorumDuringTransition(t *testing.T) {
 	checkCondition(t, w.Status, "ReconciliationPaused", "False", "")
 }
 
-func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
+func stagedAdoptionActivation(t *testing.T) (*Reconciler, *bootstrapDB, *appsv1.Deployment) {
+	t.Helper()
 	ctx := t.Context()
 	r, install := writerFixture(t)
 	db := &bootstrapDB{}
@@ -326,7 +575,7 @@ func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
 	w.State.Source[model.Key("Deployment", w.Namespace, "ovn-central")] = "source"
 	w.State.Adoption = map[string]any{
 		"sourceHash": "sourcehash", "importedConfig": w.Config, "configImport": map[string]any{"phase": "Succeeded"},
-		"detectedVersion": w.Bundle.Version, "targetVersion": w.Bundle.Version, "targetImageDigest": w.Bundle.Digests["kubeovn"],
+		"detectedVersion": w.Bundle.Version, "targetVersion": w.Bundle.Version,
 		"transferStarted": true, "networkWriteStarted": true, "metadataTransferDone": true, "scaleWriteStarted": true,
 		"currentMember": "central-0", "lastCheckpoint": "StartPending", "phase": "MigratingCentral", "sharedReplicasTarget": int64(0),
 	}
@@ -348,6 +597,12 @@ func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
 	if _, err := w.Ensure(ctx, d); err != nil {
 		t.Fatal(err)
 	}
+	return r, db, d
+}
+
+func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
+	ctx := t.Context()
+	r, db, _ := stagedAdoptionActivation(t)
 	request := installationFor(t, r.client)
 	section(request.Object, "spec")["upgrade"] = map[string]any{"paused": true}
 	request.SetGeneration(2)
@@ -355,7 +610,6 @@ func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.bundle.Version = "v1.19.0"
-	r.bundle.Digests["kubeovn"] = "sha256:" + strings.Repeat("d", 64)
 	updates := 0
 	r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {

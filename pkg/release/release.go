@@ -8,15 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
 	yamlv3 "go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"sigs.k8s.io/yaml"
 
@@ -30,16 +30,17 @@ const (
 	ComponentNatGateway = "natGw"
 	// ComponentDPDK identifies the hybrid DPDK datapath image.
 	ComponentDPDK = "dpdk"
+
+	// DPDKTagSuffix selects the upstream amd64 DPDK image in the Kube-OVN repository.
+	DPDKTagSuffix = "-dpdk-x86"
 )
 
-var (
-	// ErrUnsupportedReleaseProfile marks a bundle or transition that has not
-	// been explicitly qualified for this Operator build.
-	ErrUnsupportedReleaseProfile = errors.New("unsupported release profile")
+// ErrUnsupportedReleaseProfile marks a bundle or transition that has not
+// been explicitly qualified for this Operator build.
+var ErrUnsupportedReleaseProfile = errors.New("unsupported release profile")
 
-	requiredDigests = []string{ComponentKubeOVN, ComponentNatGateway, ComponentDPDK}
-	digestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-)
+// ErrDowngradeNotSupported identifies a lower target without administrator approval.
+var ErrDowngradeNotSupported = errors.New("component downgrade requires spec.upgrade.allowDowngrade=true")
 
 // ProfileError identifies the conflicting release input without exposing any
 // secret material.
@@ -73,8 +74,7 @@ func Load(path string) (model.Bundle, error) {
 	return Decode(raw)
 }
 
-// Decode parses and normalizes one release bundle. Unknown fields are rejected
-// so a misspelled digest or compatibility entry cannot silently disappear.
+// Decode parses and normalizes one release manifest, rejecting unknown fields.
 func Decode(raw []byte) (model.Bundle, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return model.Bundle{}, errors.New("decode release bundle: content is empty")
@@ -184,29 +184,18 @@ func normalize(bundle model.Bundle, source string) (model.Bundle, error) {
 	out := model.Bundle{
 		OperatorVersion:     strings.TrimSpace(bundle.OperatorVersion),
 		Version:             strings.TrimSpace(bundle.Version),
-		TemplateRevision:    strings.TrimSpace(bundle.TemplateRevision),
-		ProfileID:           strings.TrimSpace(bundle.ProfileID),
 		MinimumAdoptVersion: strings.TrimSpace(bundle.MinimumAdoptVersion),
-		Digests:             maps.Clone(bundle.Digests),
 	}
-	for _, field := range []struct {
-		path  string
-		value string
-	}{
-		{"operatorVersion", out.OperatorVersion},
-		{"version", out.Version},
-		{"templateRevision", out.TemplateRevision},
-		{"profileID", out.ProfileID},
-	} {
-		if field.value == "" {
-			return model.Bundle{}, profileError(field.path, "", "must not be empty")
-		}
-		if hasControlOrSpace(field.value) {
-			return model.Bundle{}, profileError(field.path, field.value, "must not contain whitespace or control characters")
-		}
+	if out.OperatorVersion == "" || hasControlOrSpace(out.OperatorVersion) {
+		return model.Bundle{}, profileError("operatorVersion", out.OperatorVersion, "must be nonempty and contain no whitespace or control characters")
 	}
-	if err := normalizeDigests(&out); err != nil {
-		return model.Bundle{}, err
+	// A nonempty Kubernetes label value also fits the image tag syntax and
+	// leaves room for the DPDK suffix within the 128-character tag limit.
+	if out.Version == "" {
+		return model.Bundle{}, profileError("version", "", "must be a nonempty image tag")
+	}
+	if issues := content.IsLabelValue(out.Version); len(issues) != 0 {
+		return model.Bundle{}, profileError("version", out.Version, "invalid app.kubernetes.io/version label: "+strings.Join(issues, ", "))
 	}
 	var err error
 	if out.Architectures, err = cleanValues("architectures", bundle.Architectures, true); err != nil {
@@ -262,28 +251,6 @@ func validateAdoption(bundle model.Bundle, source string) error {
 	return nil
 }
 
-func normalizeDigests(bundle *model.Bundle) error {
-	if len(bundle.Digests) == 0 {
-		return profileError("digests", "", "immutable component digests are required")
-	}
-	for key := range bundle.Digests {
-		if !slices.Contains(requiredDigests, key) {
-			return profileError("digests."+key, "", "unknown component digest")
-		}
-	}
-	for _, key := range requiredDigests {
-		value := strings.TrimSpace(bundle.Digests[key])
-		if value == "" {
-			return profileError("digests."+key, "", "digest is required")
-		}
-		if !digestPattern.MatchString(value) {
-			return profileError("digests."+key, value, "must be a lowercase sha256 digest")
-		}
-		bundle.Digests[key] = value
-	}
-	return nil
-}
-
 func cleanValues(path string, values []string, lower bool) ([]string, error) {
 	if len(values) == 0 {
 		return nil, nil
@@ -313,8 +280,8 @@ func hasControlOrSpace(value string) bool {
 	}) >= 0
 }
 
-// Images resolves every component image from the configured locations and the
-// immutable bundle digests. It never contacts a registry.
+// Images combines the configured repositories with the Kube-OVN version tag.
+// It never contacts a registry.
 func Images(bundle model.Bundle, cfg map[string]any) (map[string]string, error) {
 	normalized, err := Normalize(bundle)
 	if err != nil {
@@ -327,7 +294,7 @@ func Images(bundle model.Bundle, cfg map[string]any) (map[string]string, error) 
 	if err := validateRegistry("spec.config.image.registry", registry); err != nil {
 		return nil, err
 	}
-	repositories := map[string]string{}
+	images := make(map[string]string, 3)
 	for _, component := range []string{ComponentKubeOVN, ComponentNatGateway} {
 		path, getErr := nestedString(cfg, "image", "repositories", component)
 		if getErr != nil {
@@ -339,15 +306,9 @@ func Images(bundle model.Bundle, cfg map[string]any) (map[string]string, error) 
 		if err := validateRepository("spec.config.image.repositories."+component, path); err != nil {
 			return nil, err
 		}
-		repositories[component] = path
+		images[component] = registry + "/" + path + ":" + normalized.Version
 	}
-	// The DPDK datapath uses the main Kube-OVN repository with its own
-	// qualified digest; the public configuration has no separate repository.
-	repositories[ComponentDPDK] = repositories[ComponentKubeOVN]
-	images := make(map[string]string, len(requiredDigests))
-	for _, component := range requiredDigests {
-		images[component] = joinImageReference(registry, repositories[component], normalized.Digests[component])
-	}
+	images[ComponentDPDK] = images[ComponentKubeOVN] + DPDKTagSuffix
 	return images, nil
 }
 
@@ -413,45 +374,48 @@ func validateRepository(field, value string) error {
 	return nil
 }
 
-func joinImageReference(registry, repository, digest string) string {
-	return registry + "/" + repository + "@" + digest
-}
-
 func imageError(field, value, message string) error {
 	return &ProfileError{Field: field, Value: value, Message: message}
 }
 
-// Validate checks the release profile against all supplied Nodes, the last
-// committed snapshot and, during adoption, the detected source version.
-func Validate(bundle model.Bundle, previous *model.Snapshot, source string, nodes []corev1.Node) error {
+// Validate checks the release profile against all supplied Nodes and, during
+// adoption, the detected Helm source version.
+func Validate(bundle model.Bundle, source string, nodes []corev1.Node) error {
 	source = strings.TrimSpace(source)
 	current, err := normalize(bundle, source)
 	if err != nil {
 		return err
 	}
-	if err := validateNodeArchitectures(current, nodes); err != nil {
-		return err
-	}
-	if previous != nil {
-		if err := validatePreviousBundle(previous.Bundle); err != nil {
-			return err
-		}
-		if source == "" {
-			return validateTransition(previous.Bundle, current)
-		}
-	}
-	return nil
+	return validateNodeArchitectures(current, nodes)
 }
 
-func validatePreviousBundle(previous model.Bundle) error {
-	if strings.TrimSpace(previous.Version) == "" {
-		return profileError("previous.version", "", "committed release has no component version")
+// ValidateDPDK checks the resolved OVS selector and userspace nodes against
+// the architecture of the upstream DPDK image.
+func ValidateDPDK(cfg map[string]any, nodes []corev1.Node) error {
+	enabled, _, err := unstructured.NestedBool(cfg, "ovsOvn", "dpdkHybrid", "enabled")
+	if err != nil || !enabled {
+		return err
 	}
-	if strings.TrimSpace(previous.TemplateRevision) == "" {
-		return profileError("previous.templateRevision", "", "committed release has no template revision")
+	arch, selected, err := unstructured.NestedString(cfg, "ovsOvn", "nodeSelector", corev1.LabelArchStable)
+	if err != nil {
+		return err
 	}
-	if len(previous.Digests) == 0 {
-		return profileError("previous.digests", "", "committed release has no digest evidence")
+	if selected && arch != "amd64" {
+		return profileError("spec.config.ovsOvn.nodeSelector."+corev1.LabelArchStable, arch, "the DPDK image requires amd64")
+	}
+	// The common selector applies to both DaemonSets. Fixing the datapath
+	// here would exclude either the kernel or the userspace workload.
+	const datapath = "ovn.kubernetes.io/ovs_dp_type"
+	if value, set, err := unstructured.NestedString(cfg, "ovsOvn", "nodeSelector", datapath); err != nil {
+		return err
+	} else if set {
+		return profileError("spec.config.ovsOvn.nodeSelector."+datapath, value, "hybrid mode selects the datapath separately for each DaemonSet")
+	}
+	for i := range nodes {
+		node := &nodes[i]
+		if node.Labels[datapath] == "userspace" && node.Status.NodeInfo.Architecture != "amd64" {
+			return profileError("spec.config.ovsOvn.dpdkHybrid.enabled", node.Name, "the DPDK image requires amd64 userspace nodes")
+		}
 	}
 	return nil
 }
@@ -474,38 +438,31 @@ func validateNodeArchitectures(bundle model.Bundle, nodes []corev1.Node) error {
 	return nil
 }
 
-func validateTransition(previous, current model.Bundle) error {
-	if sameAppliedRelease(previous, current) {
+// ValidateTransition compares a managed target with the last committed version.
+// upgradeFrom only describes forward paths. A lower target requires explicit consent.
+func ValidateTransition(previous string, target model.Bundle, allowDowngrade bool) error {
+	if strings.TrimSpace(previous) == "" {
+		return profileError("previous.version", "", "committed release has no component version")
+	}
+	if previous == target.Version {
 		return nil
 	}
-	if previous.Version != current.Version {
-		if err := ensureForwardVersion("upgradeFrom", previous.Version, current.Version); err != nil {
-			return err
+	from, err := utilversion.ParseSemantic(previous)
+	if err != nil {
+		return profileError("previous.version", previous, "source version is not semantic")
+	}
+	to, err := utilversion.ParseSemantic(target.Version)
+	if err != nil {
+		return profileError("version", target.Version, "target version is not semantic")
+	}
+	if to.LessThan(from) {
+		if !allowDowngrade {
+			return fmt.Errorf("%w (committed %s, target %s)", ErrDowngradeNotSupported, previous, target.Version)
 		}
+		return nil
 	}
-	if !slices.Contains(current.UpgradeFrom, previous.Version) {
-		return profileError("upgradeFrom", previous.Version, "transition from the committed release is not qualified")
-	}
-	return nil
-}
-
-func sameAppliedRelease(previous, current model.Bundle) bool {
-	return previous.Version == current.Version &&
-		previous.TemplateRevision == current.TemplateRevision &&
-		maps.Equal(previous.Digests, current.Digests)
-}
-
-func ensureForwardVersion(field, from, to string) error {
-	fromVersion, err := utilversion.ParseSemantic(from)
-	if err != nil {
-		return profileError(field, from, "source version is not semantic")
-	}
-	toVersion, err := utilversion.ParseSemantic(to)
-	if err != nil {
-		return profileError(field, to, "target version is not semantic")
-	}
-	if toVersion.LessThan(fromVersion) {
-		return profileError(field, from+" -> "+to, "component downgrade is not allowed")
+	if !slices.Contains(target.UpgradeFrom, previous) {
+		return profileError("upgradeFrom", previous, "transition from the committed release is not qualified")
 	}
 	return nil
 }

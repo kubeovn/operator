@@ -110,7 +110,7 @@ func architectureProblem(p *model.Pass, node *corev1.Node) string {
 			return ""
 		}
 	}
-	return fmt.Sprintf("target Node %s architecture %q is not in release profile %s", node.Name, arch, p.Bundle.ProfileID)
+	return fmt.Sprintf("target Node %s architecture %q is unsupported by Kube-OVN %s", node.Name, arch, p.Bundle.Version)
 }
 
 func bindingOccupies(p *model.Pass, exclude int, node string, nodeUID types.UID, address string) string {

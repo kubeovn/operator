@@ -114,7 +114,7 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("register readiness check: %w", err)
 	}
 	klog.InfoS("starting kube-ovn operator", "operatorVersion", bundle.OperatorVersion,
-		"componentVersion", bundle.Version, "profile", bundle.ProfileID)
+		"componentVersion", bundle.Version)
 	if err := mgr.Start(ctx); err != nil {
 		return fmt.Errorf("run controller manager: %w", err)
 	}

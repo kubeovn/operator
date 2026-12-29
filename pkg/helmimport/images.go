@@ -174,6 +174,12 @@ func (s *snapshot) sourceImages() error {
 			}
 		}
 	}
+	architectures := make(map[string]string, len(s.nodes))
+	for i := range s.nodes {
+		node := &s.nodes[i]
+		architectures[node.Name] = node.Status.NodeInfo.Architecture
+	}
+	byArch := map[string]string{}
 	for _, p := range s.pods {
 		for _, c := range p.Spec.Containers {
 			if c.Image != main {
@@ -191,19 +197,34 @@ func (s *snapshot) sourceImages() error {
 				return errors.New("invalid Central imageID digest")
 			}
 			s.images["node/"+p.Spec.NodeName+"/"+status.Name] = id
-			if digest == "" {
-				digest = id
-			} else if digest != id && !strings.Contains(main, "@") {
-				// A pinned multi-architecture index can legitimately resolve
-				// to a different per-platform manifest.
-				return errors.New("central Pods report different digests for the same image tag")
+			if digest != "" {
+				// Preserve an explicitly pinned index even if the runtime
+				// reports its platform-specific child manifest.
+				continue
 			}
+			arch := architectures[p.Spec.NodeName]
+			if previous := byArch[arch]; previous != "" && previous != id {
+				return errors.New("central Pods report different digests for the same image tag and architecture")
+			}
+			byArch[arch] = id
 		}
 	}
-	s.ImageDigest = digest
-	if digest == "" {
+	if digest == "" && len(byArch) == 0 {
 		s.Drift = append(s.Drift, "Central image has no verifiable registry digest")
 	}
+	// Different platforms can resolve the same tag to distinct manifests.
+	// Keep those IDs in the source hash without choosing one for all nodes.
+	for _, id := range byArch {
+		if digest != "" && digest != id {
+			if byArch[""] != "" {
+				return errors.New("central Pods report different digests for the same image tag with unknown architecture")
+			}
+			digest = ""
+			break
+		}
+		digest = id
+	}
+	s.ImageDigest = digest
 	if s.natImage != "" {
 		loc, _, _, err := parseImage(s.natImage)
 		if err != nil || !strings.HasPrefix(loc, registry+"/") {

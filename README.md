@@ -2,7 +2,7 @@
 
 `kube-ovn-operator` manages the primary Kube-OVN network directly through Kubernetes APIs. It renders and reconciles Kube-OVN components from its own templates and observes their state from live resources. The Operator management plane is installed by either the Helm Chart or OLM Classic. These are independent alternatives for installing, upgrading, removing and packaging this Operator. Never run the Helm-installed and OLM-installed Kube-OVN Operator managers in the same cluster. Installing Helm tooling and OLM Classic tooling together is not itself a conflict. Helm is also used during phase-one adoption to read an existing Kube-OVN operand release. Operand release import is independent of the management-plane installer. Helm is not part of ongoing component reconciliation.
 
-See [`config/kube-ovn/release.json`](config/kube-ovn/release.json) for the Kube-OVN version and image digests on this branch. The [Kube-OVN release guide](config/kube-ovn/README.md) explains each field and how to update it.
+See [`config/kube-ovn/release.json`](config/kube-ovn/release.json) for the Kube-OVN version and supported architectures on this branch. The [Kube-OVN release guide](config/kube-ovn/README.md) explains each field and how to update it.
 
 Kube-OVN Operator is licensed under the [Apache License, Version 2.0](LICENSE).
 
@@ -33,7 +33,7 @@ The main workflows are:
 - three-voter Central member replacement
 - protected network uninstall
 
-There is no built-in rollback token or automatic rollback to an earlier deployment. Reconciliation always converges toward the latest valid desired state and the running Operator's admitted component bundle.
+There is no built-in rollback token or automatic rollback to an earlier deployment. Reconciliation always converges toward the latest valid desired state and the Kube-OVN version specified by the running Operator.
 
 ## Network Policy APIs (ANP)
 
@@ -131,7 +131,7 @@ A passing suite covers only its fixture and build. The [scenario matrix](test/e2
 
 ## Kube-OVN release manifest and Operator image
 
-Each branch carries its own [`config/kube-ovn/release.json`](config/kube-ovn/release.json). Both Helm and OLM use the Operator image built with that manifest. See the [Kube-OVN release guide](config/kube-ovn/README.md) for field definitions, image digests, adoption and upgrade rules, and the optional OVN schema check.
+Each branch carries its own [`config/kube-ovn/release.json`](config/kube-ovn/release.json). Both Helm and OLM use the Operator image built with that manifest. See the [Kube-OVN release guide](config/kube-ovn/README.md) for field definitions, component image tags, adoption and upgrade rules, and the optional OVN schema check.
 
 ```sh
 make verify-release
@@ -280,7 +280,7 @@ Fresh installation applies only to an empty primary-network install. Existing Ku
 
 The Operator selects the first matching Nodes in ascending name order. An omitted or null `spec.config.central.nodeSelector` inherits `spec.config.global.nodeSelector`. If neither selector is set, Central requires `kube-ovn/role=master`. Set `central.nodeSelector: {}` to allow any eligible Node, even when a global selector is set. Immediately after fresh binding, `replicas`, `nodeSelector`, network stack, network identity, MTU, and TLS trust mode become fixed by the safe-change rules.
 
-The Operator uses the upstream Kube-OVN image pinned in [`config/kube-ovn/release.json`](config/kube-ovn/release.json). The standard Central entrypoint initializes empty hostPath storage according to `spec.config.central.replicas`.
+The Operator uses `version` from [`config/kube-ovn/release.json`](config/kube-ovn/release.json) as the Kube-OVN image tag. The standard Central entrypoint initializes empty hostPath storage according to `spec.config.central.replicas`.
 
 | Replicas | Fresh NB and SB databases | `status.central.mode` |
 | --- | --- | --- |
@@ -309,6 +309,8 @@ Adoption uses `spec.adoption.mode: Adopt` and supplies `releaseName` and `releas
 
 Set `spec.upgrade.paused: true` to complete import and preview without starting the component conversion. Inspect `status.reconciliation`, `spec.config`, `status.adoption.planHash`, `status.reconciliation.adoption.plan`, and Central bindings before clearing the pause.
 
+The Operator records `status.adoption.sourceImageDigest` when a single digest identifies the Helm source. On mixed architectures, a tag can resolve to different platform manifests. In that case the Operator includes the observed image IDs in the source evidence hashed by `status.adoption.configImport.sourceHash` and omits the shared digest.
+
 After `status.adoption.configImport.phase` reaches `Succeeded` and before editing the target, run the [network settings check](#check-stored-network-settings-before-upgrading). For example, if the source Controller uses `--pod-nic-type=offload-port` and `--np-enforcement=lax`, expect `nicType="offload-port" enforcement="lax"`. If the values differ, keep takeover paused and compare the original Helm values, live arguments and imported configuration. Resolve the discrepancy before continuing.
 
 Once the preview matches the intended target and the live compatibility checks pass, resume takeover with `spec.managementState: Managed`.
@@ -322,15 +324,51 @@ Moving a single replica from the shared Deployment to its dedicated Deployment i
 
 ## Reconcile configuration and component versions
 
-For the Operator, `spec.config` and its bundled component release are both desired state. A configuration edit, a newly deployed Operator image, or both enter the same managed update path. A configuration-only change can retain the applied component version. A manifest change to the template revision, image digests, or component version creates a component release transition.
+On an existing managed installation, the Operator compares the Kube-OVN version in its [release manifest](config/kube-ovn/README.md) with the last verified version in `status.reconciliation.applied.bundle.version`. It publishes these versions as `status.desiredVersion` and `status.currentVersion`, respectively.
 
-`spec.upgrade.paused: true` holds an eligible component release transition at its next verified safe checkpoint. It does not stop observation or a compatible configuration change that the installed renderer can apply. To suspend all managed writes, set `spec.managementState: Unmanaged` and wait for `ReconciliationPaused=True`. The next reconciliation pass samples the state before writing, stops managed changes, and continues status observation. Return to `Managed` to resume from durable checkpoints stored in structured status.
+- **Version upgrade.** A higher target requires the exact applied version in `upgradeFrom`. Downgrade permission does not relax this check.
+- **Version downgrade.** A lower target reports `DowngradeNotSupported` unless `spec.upgrade.allowDowngrade` is true. Returning to the last committed version during an unfinished upgrade requires no downgrade permission.
+- **Same-version reconciliation.** The Operator compares rendered resources with live state after configuration edits, template changes or drift. It updates only the differences without starting a version upgrade, pinning the OVN version or creating an upgrade history entry. A changed Pod template can still cause a rollout. Equivalent resources leave running Pods untouched.
 
-The controller never waits forever on a vanished previous Pod. It verifies issued writes and applies the latest compatible target. Central updates remain serial. The running Operator checks each transition against its release manifest. Incompatible downgrades and unqualified transitions are rejected instead of being guessed.
+Confirm the required [component image tags](config/kube-ovn/README.md#component-image-tags) are present in your registry before updating the Operator. Repushing an existing tag does not trigger a rollout.
+
+During a version change, the Operator checks `ovn-match-northd-version` on `openvswitch` containers that are running and ready. A missing or unready OVS Pod does not block the rollout. If a Pod cannot pull its image or be scheduled, correct `spec.config`. The Operator applies the latest valid configuration to the affected workloads and checks new OVS instances as they start. Components can be temporarily unavailable.
+
+After the workloads and network pass their health checks, the Operator restores the OVS settings it changed on the current target nodes and commits the version. If a node leaves the OVS scheduling scope before restoration, `Progressing=False` with reason `VersionUnpinDeferred` identifies the deferred cleanup. The Operator retains the original value in `status.reconciliation.upgrade.versionPin` and restores it when OVS runs on that node again. Deleting the node clears its record.
+
+For an adopted ServiceAccount with managed image pull credentials, the Operator records a digest of the pull secret names on the Pod template. Changing the names triggers the workload's configured update strategy so new Pods inherit the current references. The first reconciliation after metadata transfer can also trigger a rollout. DaemonSets using `OnDelete` still require manual Pod replacement.
+
+With `spec.upgrade.paused: true`, a pending Kube-OVN version change stops at the next verified safe checkpoint. The Operator continues observing the network and defers applying changes to `spec.config` until the transition resumes. When no version change is pending, normal reconciliation continues. [Helm adoption](#adopt-an-existing-helm-cluster) retains its separate pause and preview behavior.
+
+To suspend all managed writes, set `spec.managementState: Unmanaged` and wait for `ReconciliationPaused=True`. The next reconciliation pass samples the state before writing, stops managed changes, and continues status observation. Return to `Managed` to resume from durable checkpoints stored in structured status.
+
+The controller never waits forever on a vanished previous Pod. It verifies issued writes and applies the latest compatible target. Central updates remain serial in both paths.
 
 If a workload remains unavailable, inspect `status.reconciliation`, `status.components`, `status.upgrade`, Pod events, and logs. Fix the configuration, scheduling, image availability, or cluster prerequisite and let reconciliation continue.
 
 The Operator can report `RolloutHung` as soon as a managed Pod enters `CrashLoopBackOff`. This includes DaemonSet Pods. A Deployment can also trigger `RolloutHung` if its active rollout makes no progress for `spec.rolloutProgressTimeoutSeconds`. This timer does not apply to DaemonSets. `CentralMigrationTimedOut` warns about a stalled Central conversion step. Neither warning forces a restart or rollback.
+
+### Authorize a Kube-OVN downgrade
+
+The switch defaults to false. While enabled, it permits any lower semantic version packaged by the running Operator on a managed installation. Verify that the target Operator and installed CRD support the switch and that the target components can use the current configuration, CRDs and OVN database formats. The Operator does not restore earlier configuration or database files. Helm adoption keeps its own version limits.
+
+1. Stage the change before switching Operator images.
+
+   ```sh
+   kubectl patch kubeovninstallation cluster --type=merge -p '{"spec":{"upgrade":{"paused":true,"allowDowngrade":true}}}'
+   ```
+
+2. Deploy the Operator that packages the intended lower version. Check `status.desiredVersion` and wait for `status.upgrade.phase: Paused`. Resume to run the normal version protection, rollout and health checks.
+
+   ```sh
+   kubectl patch kubeovninstallation cluster --type=merge -p '{"spec":{"upgrade":{"paused":false}}}'
+   ```
+
+3. Confirm `status.currentVersion` matches the target, `status.upgrade.phase` is `Completed` and the network is healthy. Disable permission so a later Operator change cannot trigger another downgrade.
+
+   ```sh
+   kubectl patch kubeovninstallation cluster --type=merge -p '{"spec":{"upgrade":{"allowDowngrade":false}}}'
+   ```
 
 ## Replace a Central member
 
@@ -385,7 +423,7 @@ kubectl get ovncentralmember central-0 -o jsonpath='{.status.replacementCheckpoi
 kubectl get pods -n kube-ovn -o wide
 ```
 
-Important conditions are `Available`, `Progressing`, `Degraded`, `Upgradeable`, `ReconciliationPaused`, and `CentralTopologyConsistent`. `status.operatorVersion`, `desiredVersion`, and `desiredTemplateRevision` describe the running Operator bundle. `status.currentVersion`, `appliedRevision`, `appliedConfigHash`, `templateRevision`, and `imageDigest` change only after verified commit. Use `status.reconciliation` to inspect the authoritative structured record: `installationUID` and `namespace`, `applied`, `bindings`, `inventory`, `cleanup`, `activeSlot`, `moveRef`, `pending` only for an unresolved generic writer intent, and `adoptionPending` only when true. Inspect workflow-specific adoption target and checkpoint fields in `status.reconciliation.adoption`. Use `status.replacementCheckpoint` on each Member to inspect the slot move entries.
+Important conditions are `Available`, `Progressing`, `Degraded`, `Upgradeable`, `ReconciliationPaused`, and `CentralTopologyConsistent`. `status.operatorVersion` identifies the running Operator and `status.desiredVersion` identifies its target Kube-OVN version. `status.currentVersion`, `status.appliedRevision` and `status.appliedConfigHash` change only after a verified commit. Use `status.reconciliation` to inspect the authoritative structured record: `installationUID` and `namespace`, `applied`, `bindings`, `inventory`, `cleanup`, `activeSlot`, `moveRef`, `pending` only for an unresolved generic writer intent, and `adoptionPending` only when true. Inspect workflow-specific adoption target and checkpoint fields in `status.reconciliation.adoption`. Use `status.replacementCheckpoint` on each Member to inspect the slot move entries.
 
 During a supported adoption preview, `status.adoption.planHash` identifies the single sanitized preview at `status.reconciliation.adoption.plan`; after commit that plan is retained once at `status.reconciliation.lastAdoption.plan`. Verified Helm import evidence is retained even when the pre-transfer target is invalid or unsupported. Before transfer starts, an invalid or unsupported target hides the public `planHash` until a valid preview or transfer starts. There is no `plan.json`, preview ConfigMap, or Operator-owned state ConfigMap.
 

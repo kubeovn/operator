@@ -23,8 +23,6 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/render"
 )
 
-var renderCentral = render.Central
-
 var (
 	errProcessRunning = errors.New("waiting for the previous Central database processes to exit")
 	errOVSRollout     = errors.New("waiting for host inspection during the OVS rollout")
@@ -66,9 +64,6 @@ func Migrate(ctx context.Context, p *model.Pass) (result model.Result, err error
 		return res, nil
 	}
 	checkpoint := currentCheckpoint(p)
-	if checkpoint == checkpointCommitted {
-		return model.Result{Done: true}, nil
-	}
 	if updated, message := reconcileTargetState(p); updated {
 		if err := p.Writer.Save(ctx); err != nil {
 			return model.Result{}, err
@@ -118,22 +113,20 @@ func configImportSucceeded(p *model.Pass) bool {
 }
 
 func reconcileTargetState(p *model.Pass) (bool, string) {
+	// A paused pass uses the authorized bundle only to finish an issued
+	// step. Keep the current target visible until the transfer resumes.
+	if p.Paused {
+		return false, ""
+	}
 	state := adoptionState(p)
-	changed := false
-	if p.Bundle.Version != "" && mapString(state, "targetVersion") != p.Bundle.Version {
-		state["targetVersion"] = p.Bundle.Version
-		changed = true
+	if p.Bundle.Version == "" || mapString(state, "targetVersion") == p.Bundle.Version {
+		return false, ""
 	}
-	if digest := p.Bundle.Digests["kubeovn"]; digest != "" && mapString(state, "targetImageDigest") != digest {
-		state["targetImageDigest"] = digest
-		changed = true
-	}
-	if changed {
-		state["message"] = fmt.Sprintf("Re-evaluating adoption against target %s", p.Bundle.Version)
-		syncAdoptionStatus(p)
-		return true, state["message"].(string)
-	}
-	return false, ""
+	state["targetVersion"] = p.Bundle.Version
+	message := fmt.Sprintf("Re-evaluating adoption against target %s", p.Bundle.Version)
+	state["message"] = message
+	syncAdoptionStatus(p)
+	return true, message
 }
 
 func prepareMigrationPass(p *model.Pass) error {
@@ -338,9 +331,8 @@ func applyPending(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if res, err := verifyPreparation(ctx, p); err != nil || !res.Done {
 		return res, err
 	}
-	// checkpointComponentsReady is retained for journal compatibility. It records
-	// that non-Central resources were applied and source Central state was verified,
-	// not that client workloads are ready; layout verification gates retirement.
+	// Clients may require the new Central schema. Check their readiness at
+	// layout verification before retiring the shared Deployment.
 	setPhase(p, checkpointState{
 		phase:      phaseApplyingComponents,
 		checkpoint: checkpointComponentsReady,
@@ -760,13 +752,13 @@ func retiringShared(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if err != nil {
 		return recoveryFailure(p, err), nil
 	}
-	if found && p.Paused {
-		return pauseAtBoundary(ctx, p)
-	}
-	if res, err := verifyLayout(ctx, p); err != nil || !res.Done {
-		return res, err
-	}
 	if found {
+		if p.Paused {
+			return pauseAtBoundary(ctx, p)
+		}
+		if res, err := verifyLayout(ctx, p); err != nil || !res.Done {
+			return res, err
+		}
 		empty, err := sharedIsEmpty(ctx, p, shared)
 		if err != nil {
 			return recoveryFailure(p, err), nil
@@ -827,37 +819,36 @@ func finalVerification(ctx context.Context, p *model.Pass) (model.Result, error)
 	} else if found {
 		return waitResult("WaitingForSourceRetirement", "shared ovn-central Deployment is still present"), nil
 	}
-	if res, err := verifyLayout(ctx, p); err != nil || !res.Done {
-		return res, err
-	}
 	if gone, err := sourceDescendantsGone(ctx, p); err != nil {
 		return model.Result{}, err
 	} else if !gone {
 		return waitResult("WaitingForSourceRetirement", "shared ovn-central descendants are still present"), nil
 	}
-	if res, err := verifyLatestTarget(ctx, p); err != nil {
-		return model.Result{}, err
-	} else if !res.Done {
-		return res, nil
+	if res, err := verifyLatestTarget(ctx, p); err != nil || !res.Done {
+		return res, err
 	}
+	return reconcileDedicatedMembers(ctx, p)
+}
+
+// Once all members have transferred, apply corrections in normal rollout
+// order before waiting for the dedicated Pods and their databases.
+func reconcileDedicatedMembers(ctx context.Context, p *model.Pass) (model.Result, error) {
 	completed := completedMembers(p)
 	if len(completed) != len(p.State.Bindings) {
 		return recoveryFailure(p, fmt.Errorf("only %d of %d Central members are committed", len(completed), len(p.State.Bindings))), nil
 	}
-	adoptionState(p)[adoptionSharedReplicasTarget] = int64(0)
-	delete(adoptionState(p), "currentMember")
-	delete(adoptionState(p), adoptionCurrentPodUID)
-	delete(adoptionState(p), adoptionCurrentDeploymentUID)
-	setPhase(p, checkpointState{
-		phase:      phaseVerifying,
-		checkpoint: checkpointCommitted,
-		reason:     "CommitPending",
-		message:    "All Central members are verified; committing the adopted installation",
-	})
-	if err := p.Writer.Save(ctx); err != nil {
-		return model.Result{}, err
+	if res, err := verifyMemberServices(ctx, p); err != nil || !res.Done {
+		return res, err
 	}
-	return model.Result{Done: true}, nil
+	if res, err := central.ReconcileBoundDeployments(ctx, p); err != nil || !res.Done {
+		return res, err
+	}
+	for slot := range p.State.Bindings {
+		if res, err := verifyDedicatedMember(ctx, p, slot); err != nil || !res.Done {
+			return res, err
+		}
+	}
+	return verifyVoterGroups(p)
 }
 
 func pauseAtBoundary(ctx context.Context, p *model.Pass) (model.Result, error) {
@@ -917,10 +908,9 @@ func ensureCurrentDeployment(ctx context.Context, p *model.Pass, slot int, repli
 	return model.Result{Done: true}, nil
 }
 
-// ensureStagedDeploymentCounts repairs missing Deployments and absolute
-// replica counts without changing the Pod template of an already running
-// member. Template convergence is performed separately, one member at a time,
-// after the existing members have passed health and database checks.
+// Repair the recorded replica counts without rolling healthy members.
+// Between transfers an unready member may need a corrected template before
+// it can pass the checks for the next reduction.
 func ensureStagedDeploymentCounts(ctx context.Context, p *model.Pass) (model.Result, error) {
 	for slot := range p.State.Bindings {
 		desired := int32(0)
@@ -955,6 +945,14 @@ func ensureStagedDeploymentCounts(ctx context.Context, p *model.Pass) (model.Res
 		}
 		dedicatedUIDMap(p)[model.SlotName(slot)] = string(uid)
 		if deploymentReplicaCount(live) == desired {
+			if desired == 1 && currentCheckpoint(p) == checkpointComponentsReady && !deploymentReady(live) {
+				if err := central.VerifyBindingNode(ctx, p, p.State.Bindings[slot]); err != nil {
+					return model.Result{}, recoveryRequiredError{err}
+				}
+				if res, err := ensureCurrentDeployment(ctx, p, slot, desired); err != nil || !res.Done {
+					return res, err
+				}
+			}
 			continue
 		}
 		if desired == 1 && deploymentReplicaCount(live) == 0 {
@@ -1046,7 +1044,7 @@ func ensureCentralDeployment(ctx context.Context, p *model.Pass, slot int, repli
 		p.AccountPullSecrets = accountPullSecrets(p)
 	}
 	input.AccountPullSecrets = copyBoolMap(p.AccountPullSecrets)
-	desired, err := renderCentral(input, slot, replicas)
+	desired, err := render.Central(input, slot, replicas)
 	if err != nil {
 		return nil, false, fmt.Errorf("render dedicated %s: %w", name, err)
 	}
@@ -1602,8 +1600,8 @@ func verifyLatestTarget(ctx context.Context, p *model.Pass) (model.Result, error
 	if liveHash != passHash {
 		return model.Result{Reason: "UpdatingTarget", Message: "spec.config changed during final adoption verification", Changed: true}, nil
 	}
-	if adoptString(p, "targetVersion") != p.Bundle.Version || adoptString(p, "targetImageDigest") != p.Bundle.Digests["kubeovn"] {
-		return model.Result{Reason: "UpdatingTarget", Message: "component bundle changed during final adoption verification", Changed: true}, nil
+	if adoptString(p, "targetVersion") != p.Bundle.Version {
+		return model.Result{Reason: "UpdatingTarget", Message: "component version changed during final adoption verification", Changed: true}, nil
 	}
 	return model.Result{Done: true}, nil
 }

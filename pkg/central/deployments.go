@@ -16,6 +16,22 @@ import (
 )
 
 func desiredDeployment(p *model.Pass, slot int, replicas int32) (*appsv1.Deployment, error) {
+	if p.ReleasePaused() && p.State.Move["slot"] == model.SlotName(slot) {
+		key := model.Key("Deployment", p.Namespace, model.CentralName(slot))
+		entry := p.State.Inventory[key]
+		var issued appsv1.Deployment
+		if err := journal.Unpack(entry.Managed, &issued); err != nil {
+			return nil, fmt.Errorf("read submitted template for %s: %w", key, err)
+		}
+		if issued.Name != model.CentralName(slot) || issued.Namespace != p.Namespace || entry.UID == "" {
+			return nil, fmt.Errorf("missing accepted Deployment for %s", key)
+		}
+		issued.Spec.Replicas = &replicas
+		if err := render.RebindCentral(&issued.Spec.Template.Spec, p.RenderInput, slot); err != nil {
+			return nil, err
+		}
+		return &issued, nil
+	}
 	input := p.RenderInput
 	input.Config = p.Config
 	input.Namespace = p.Namespace
@@ -89,7 +105,7 @@ func deploymentNeedsUpdate(p *model.Pass, slot int, desired, live *appsv1.Deploy
 			}
 		}
 	}
-	if deploymentReplicas(desired) != deploymentReplicas(live) {
+	if deploymentReplicas(desired) != deploymentReplicas(live) || !health.DeploymentStrategyMatches(desired, live) {
 		return true, nil
 	}
 	if !equality.Semantic.DeepEqual(desired.Spec.Selector, live.Spec.Selector) {

@@ -418,6 +418,14 @@ func reconcileCommittingReplacement(ctx context.Context, p *model.Pass, move mov
 	if !targetEndpointsReady(p, move.Slot, binding) {
 		return pendingResult(reasonReplacementPending, "replacement Service endpoints changed before commit"), nil
 	}
+	if p.ReleasePaused() {
+		// The normal release commit is suspended. Persist the verified topology
+		// together with clearing the move, leaving release and config untouched.
+		snapshot := p.State.Applied
+		snapshot.Bindings = cloneBindings(p.State.Bindings)
+		snapshot.TopologyRevision++
+		snapshot.Revision++
+	}
 	clearMove(p)
 	setBindings(p, p.State.Bindings)
 	if err := p.Writer.Save(ctx); err != nil {

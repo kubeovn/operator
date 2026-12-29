@@ -26,8 +26,7 @@ import (
 // for the in-package commit and recovery tests as well.
 func contractBundle() model.Bundle {
 	return model.Bundle{
-		OperatorVersion: "v0.1.0", Version: "v1.18.0", TemplateRevision: "native-1", ProfileID: "profile",
-		Digests:       map[string]string{"kubeovn": "sha256:" + strings.Repeat("a", 64), "natGw": "sha256:" + strings.Repeat("b", 64), "dpdk": "sha256:" + strings.Repeat("c", 64)},
+		OperatorVersion: "v0.1.0", Version: "v1.18.0",
 		Architectures: []string{"amd64"}, UpgradeFrom: []string{"v1.17.2"}, MinimumAdoptVersion: "v1.16.23",
 	}
 }
@@ -377,14 +376,13 @@ func TestCommitAdoptionKeepsPrivateEvidence(t *testing.T) {
 		"sourceVersion":     "v1.16.21",
 		"targetVersion":     r.bundle.Version,
 		"sourceImageDigest": "sha256:" + strings.Repeat("e", 64),
-		"targetImageDigest": r.bundle.Digests["kubeovn"],
 		"largeInteger":      int64(9007199254740993),
 		"config":            map[string]any{"replicas": int64(1)},
 	}
 	originalPlan := copyJSONMap(t, plan)
 	a := map[string]any{
-		"releaseName": "network", "releaseNamespace": "store", "detectedVersion": "v1.18.0", "sourceImageDigest": r.bundle.Digests["kubeovn"],
-		"currentMember": "central-0", "reason": "CommitPending", "sourceHash": "hash", "accountPullSecrets": map[string]any{"controller": true},
+		"releaseName": "network", "releaseNamespace": "store", "detectedVersion": "v1.18.0", "sourceImageDigest": "sha256:" + strings.Repeat("e", 64),
+		"currentMember": "central-0", "lastCheckpoint": "FinalVerification", "sourceHash": "hash", "accountPullSecrets": map[string]any{"controller": true},
 		"configImport": map[string]any{"phase": "Succeeded", "sourceHash": "hash", "configHash": "original", "helmRevision": int64(2), "private": "internal"},
 		"planHash":     planHash, "plan": plan, "privateNote": "internal",
 	}
@@ -400,7 +398,7 @@ func TestCommitAdoptionKeepsPrivateEvidence(t *testing.T) {
 	a["configImport"].(map[string]any)["sourceHash"] = "changed"
 	plan["releaseName"] = "mutated"
 	plan["config"].(map[string]any)["replicas"] = int64(9)
-	if str(w.State.LastAdoption, "configImport", "sourceHash") != "hash" || str(w.Status, "adoption", "sourceImageDigest") != r.bundle.Digests["kubeovn"] || str(w.Status, "adoption", "driftSummary") != "summary" {
+	if str(w.State.LastAdoption, "configImport", "sourceHash") != "hash" || str(w.Status, "adoption", "sourceImageDigest") != "sha256:"+strings.Repeat("e", 64) || str(w.Status, "adoption", "driftSummary") != "summary" {
 		t.Fatal("evidence overwritten or aliased")
 	}
 	if str(w.State.LastAdoption, "planHash") != planHash || !reflect.DeepEqual(w.State.LastAdoption["plan"], originalPlan) {
@@ -427,6 +425,9 @@ func TestCommitAdoptionKeepsPrivateEvidence(t *testing.T) {
 	}
 	checkpoint := reconciliationFor(t, installationFor(t, r.client))
 	lastAdoption, ok := checkpoint["lastAdoption"].(map[string]any)
+	if str(checkpoint, "applied", "bundle", "version") != r.bundle.Version || lastAdoption["phase"] != "Adopted" || lastAdoption["lastCheckpoint"] != "Committed" {
+		t.Fatalf("applied snapshot and final adoption history must be saved together: %#v", checkpoint)
+	}
 	if !ok || lastAdoption["planHash"] != planHash || !reflect.DeepEqual(lastAdoption["plan"], originalPlan) {
 		t.Fatalf("checkpoint lastAdoption = %#v, want historical plan once", checkpoint["lastAdoption"])
 	}

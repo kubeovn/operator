@@ -255,14 +255,13 @@ func TestUnsupportedAdoptionSourceStopsBeforeTransfer(t *testing.T) {
 		t.Fatalf("state planHash = %q, want public %q", str(passedAdoption, "planHash"), planHash)
 	}
 	for key, want := range map[string]any{
-		"schemaVersion":     int64(1),
-		"installationUID":   string(corrected.GetUID()),
-		"releaseName":       "network",
-		"releaseNamespace":  "store",
-		"helmRevision":      int64(7),
-		"sourceVersion":     sourceVersion,
-		"targetVersion":     r.bundle.Version,
-		"targetImageDigest": r.bundle.Digests["kubeovn"],
+		"schemaVersion":    int64(1),
+		"installationUID":  string(corrected.GetUID()),
+		"releaseName":      "network",
+		"releaseNamespace": "store",
+		"helmRevision":     int64(7),
+		"sourceVersion":    sourceVersion,
+		"targetVersion":    r.bundle.Version,
 	} {
 		if got := plan[key]; !reflect.DeepEqual(got, want) {
 			t.Fatalf("adoption plan %s = %#v, want %#v", key, got, want)

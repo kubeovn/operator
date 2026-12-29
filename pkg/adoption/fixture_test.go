@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -13,6 +12,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,17 +34,13 @@ const (
 	testReleaseNamespace = "kube-system"
 	testSourceVersion    = "v1.15.0"
 	testTargetVersion    = "v1.16.0"
-	testTemplateRevision = "r2"
 )
 
-var (
-	testSourceImageDigest = "sha256:" + strings.Repeat("1", 64)
-	testTargetImageDigest = "sha256:" + strings.Repeat("2", 64)
-)
+var testSourceImageDigest = "sha256:" + strings.Repeat("1", 64)
 
 func stubAdoptionFunctions(t *testing.T) {
 	t.Helper()
-	oldImport, oldResolve, oldRender := importRelease, resolveConfig, renderCentral
+	oldImport, oldResolve := importRelease, resolveConfig
 	importRelease = func(context.Context, client.Client, string, string) (*helmimport.Source, error) {
 		return nil, errors.New("unexpected Helm import")
 	}
@@ -58,57 +54,9 @@ func stubAdoptionFunctions(t *testing.T) {
 		}
 		return out, nil
 	}
-	renderCentral = testRenderCentral
 	t.Cleanup(func() {
-		importRelease, resolveConfig, renderCentral = oldImport, oldResolve, oldRender
+		importRelease, resolveConfig = oldImport, oldResolve
 	})
-}
-
-func testRenderCentral(input model.RenderInput, slot int, replicas int32) (*appsv1.Deployment, error) {
-	configHash, err := canonicalHash(input.Config)
-	if err != nil {
-		return nil, err
-	}
-	marker := input.Bundle.Version + "|" + input.Bundle.TemplateRevision + "|" + configHash
-	selectorLabels := map[string]string{
-		"app":                     "ovn-central",
-		model.SlotLabel:           model.SlotName(slot),
-		"kubeovn.io/central-role": "dedicated",
-	}
-	image := input.Images["kubeovn"]
-	if image == "" {
-		image = "registry.example/kube-ovn:" + input.Bundle.Version
-	}
-	desiredReplicas := replicas
-	binding := input.Bindings[slot]
-	return &appsv1.Deployment{
-		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       input.Namespace,
-			Name:            model.CentralName(slot),
-			Labels:          selectorLabels,
-			OwnerReferences: []metav1.OwnerReference{model.Owner(input.UID)},
-		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: &desiredReplicas,
-			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
-			Selector: &metav1.LabelSelector{MatchLabels: selectorLabels},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels:      selectorLabels,
-					Annotations: map[string]string{"test.template": marker},
-				},
-				Spec: corev1.PodSpec{
-					NodeName: binding.Node,
-					Volumes: []corev1.Volume{{
-						Name:         "database",
-						VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: binding.StoragePath}},
-					}},
-					Containers: []corev1.Container{{Name: "central", Image: image}},
-				},
-			},
-		},
-	}, nil
 }
 
 type fakeAdoptionWriter struct {
@@ -171,9 +119,9 @@ func (w *fakeAdoptionWriter) Ensure(ctx context.Context, obj client.Object) (boo
 	if err != nil {
 		return false, err
 	}
-	changed := !reflect.DeepEqual(live.Spec, deployment.Spec) ||
-		!reflect.DeepEqual(live.Labels, deployment.Labels) ||
-		!reflect.DeepEqual(live.OwnerReferences, deployment.OwnerReferences)
+	changed := !equality.Semantic.DeepEqual(live.Spec, deployment.Spec) ||
+		!equality.Semantic.DeepEqual(live.Labels, deployment.Labels) ||
+		!equality.Semantic.DeepEqual(live.OwnerReferences, deployment.OwnerReferences)
 	if changed {
 		live.Spec = *deployment.Spec.DeepCopy()
 		live.Labels = cloneStringMap(deployment.Labels)
@@ -298,15 +246,8 @@ func newAdoptionFixture(t *testing.T, voters int) *adoptionFixture {
 		},
 	}
 	bundle := model.Bundle{
-		OperatorVersion:  "v0.1.0",
-		Version:          testTargetVersion,
-		TemplateRevision: testTemplateRevision,
-		ProfileID:        "test-profile",
-		Digests: map[string]string{
-			"kubeovn": testTargetImageDigest,
-			"natGw":   "sha256:" + strings.Repeat("3", 64),
-			"dpdk":    "sha256:" + strings.Repeat("4", 64),
-		},
+		OperatorVersion:     "v0.1.0",
+		Version:             testTargetVersion,
 		Architectures:       []string{"amd64"},
 		MinimumAdoptVersion: testSourceVersion,
 	}
@@ -470,13 +411,14 @@ func newAdoptionFixture(t *testing.T, voters int) *adoptionFixture {
 			ServiceIPs: serviceIPs,
 			Images:     map[string]string{"kubeovn": "registry.example/kube-ovn:" + testTargetVersion},
 		},
-		Client:       c,
-		Writer:       writer,
-		DB:           db,
-		Installation: installation.DeepCopy(),
-		Status:       map[string]any{},
-		Now:          time.Unix(1700000000, 0).UTC(),
-		Managed:      true,
+		Client:          c,
+		Writer:          writer,
+		DB:              db,
+		Installation:    installation.DeepCopy(),
+		Status:          map[string]any{},
+		Now:             time.Unix(1700000000, 0).UTC(),
+		Managed:         true,
+		AdoptionClients: model.Result{Done: true},
 	}
 	p.State = state
 
@@ -542,10 +484,10 @@ func testBindings(voters int) []model.Binding {
 			Address:     addresses[i],
 			StorageID:   "storage-" + nodes[i],
 			StoragePath: "/var/lib/ovn/" + nodes[i],
-			NBCID:       fmt.Sprintf("nb-cid-%d", i),
-			NBSID:       fmt.Sprintf("nb-sid-%d", i),
-			SBCID:       fmt.Sprintf("sb-cid-%d", i),
-			SBSID:       fmt.Sprintf("sb-sid-%d", i),
+			NBCID:       "aaaaaaaa-0000-4000-8000-000000000001",
+			NBSID:       fmt.Sprintf("1000000%d-0000-4000-8000-000000000001", i),
+			SBCID:       "bbbbbbbb-0000-4000-8000-000000000002",
+			SBSID:       fmt.Sprintf("2000000%d-0000-4000-8000-000000000002", i),
 			StartupIPs:  append([]string(nil), addresses[:voters]...),
 			Mode:        "restart",
 		}
@@ -616,10 +558,11 @@ func (f *adoptionFixture) observationForPod(pod *corev1.Pod) model.Observation {
 		return model.Observation{PodUID: pod.UID}
 	}
 	binding := f.bindings[slot]
-	members := make(map[string]string, len(f.bindings))
+	nbMembers := make(map[string]string, len(f.bindings))
+	sbMembers := make(map[string]string, len(f.bindings))
 	for _, candidate := range f.bindings {
-		members[candidate.NBSID] = candidate.Address
-		members[candidate.SBSID] = candidate.Address
+		nbMembers[candidate.NBSID] = candidate.Address
+		sbMembers[candidate.SBSID] = candidate.Address
 	}
 	role := "Follower"
 	if slot == 0 {
@@ -634,11 +577,11 @@ func (f *adoptionFixture) observationForPod(pod *corev1.Pod) model.Observation {
 		StorageID: binding.StorageID,
 		NB: model.Database{
 			CID: binding.NBCID, SID: binding.NBSID, Role: role,
-			Connected: true, CaughtUp: true, Members: members,
+			Connected: true, CaughtUp: true, Members: nbMembers,
 		},
 		SB: model.Database{
 			CID: binding.SBCID, SID: binding.SBSID, Role: role,
-			Connected: true, CaughtUp: true, Members: members,
+			Connected: true, CaughtUp: true, Members: sbMembers,
 		},
 	}
 	if f.observeHook != nil {
@@ -864,22 +807,21 @@ func (f *adoptionFixture) settle() {
 			}
 			continue
 		}
-		marker := dep.Spec.Template.Annotations["test.template"]
-		if dedicatedPod == nil || dedicatedPod.Annotations["test.template"] != marker {
+		podUID := types.UID(fmt.Sprintf("%s-pod-%d", dep.Name, dep.Generation))
+		if dedicatedPod == nil || dedicatedPod.UID != podUID {
 			if dedicatedPod != nil {
 				if err := f.client.Delete(ctx, dedicatedPod); err != nil && !apierrors.IsNotFound(err) {
 					f.t.Fatalf("replace dedicated Pod: %v", err)
 				}
 			}
-			pod := testPod(dep.Name+"-pod", types.UID(fmt.Sprintf("%s-pod-%d", dep.Name, dep.Generation)), binding, rs.UID, rsName, true)
+			if node := dep.Spec.Template.Spec.NodeName; node != binding.Node {
+				f.t.Fatalf("dedicated %s pinned to %q, want %q", dep.Name, node, binding.Node)
+			}
+			pod := testPod(dep.Name+"-pod", podUID, binding, rs.UID, rsName, true)
 			pod.Labels = cloneStringMap(dep.Spec.Template.Labels)
 			pod.Spec = *dep.Spec.Template.Spec.DeepCopy()
 			pod.Annotations = cloneStringMap(dep.Spec.Template.Annotations)
-			pod.Status.PodIP = binding.Address
-			pod.Status.PodIPs = []corev1.PodIP{{IP: binding.Address}}
-			pod.Status.Phase = corev1.PodRunning
 			pod.ResourceVersion = ""
-			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 			if err := f.client.Create(ctx, pod); err != nil {
 				f.t.Fatalf("create dedicated Pod for %s: %v", dep.Name, err)
 			}
@@ -1002,7 +944,6 @@ func (f *adoptionFixture) installJournal(checkpoint string, completed ...int) {
 		"detectedVersion":             testSourceVersion,
 		"sourceImageDigest":           testSourceImageDigest,
 		"targetVersion":               f.bundle.Version,
-		"targetImageDigest":           f.bundle.Digests["kubeovn"],
 		adoptionImportedConfig:        deepCopyMap(f.resolved),
 		adoptionConfigImport:          map[string]any{"phase": "Succeeded", "helmRevision": int64(5), "configHash": configHash},
 		adoptionOriginalCount:         int64(len(f.bindings)),
@@ -1050,11 +991,11 @@ func (f *adoptionFixture) migrateUntil(t *testing.T, condition func(*model.Pass)
 			t.Fatalf("step %d Migrate: %v", step, err)
 		}
 		results = append(results, res)
-		if condition(f.pass) {
+		if condition == nil && res.Done || condition != nil && condition(f.pass) {
 			return results
 		}
 	}
-	t.Fatalf("adoption did not converge after %d steps; checkpoint=%s phase=%s", maxSteps, adoptString(f.pass, "lastCheckpoint"), adoptString(f.pass, "phase"))
+	t.Fatalf("adoption did not converge after %d steps; checkpoint=%s phase=%s last=%+v", maxSteps, adoptString(f.pass, "lastCheckpoint"), adoptString(f.pass, "phase"), results[len(results)-1])
 	return results
 }
 

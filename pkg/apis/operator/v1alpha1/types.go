@@ -55,24 +55,21 @@ func (in KubeOVNInstallationSpec) MarshalJSON() ([]byte, error) {
 // KubeOVNInstallationStatus reports observed lifecycle, rollout and topology state.
 // Reconciliation holds the authoritative structured reconciliation state.
 type KubeOVNInstallationStatus struct {
-	ObservedGeneration      *int64                `json:"observedGeneration,omitempty"`
-	Reconciliation          *ReconciliationStatus `json:"reconciliation,omitempty"`
-	OperatorVersion         *string               `json:"operatorVersion,omitempty"`
-	DesiredVersion          *string               `json:"desiredVersion,omitempty"`
-	DesiredTemplateRevision *string               `json:"desiredTemplateRevision,omitempty"`
-	CurrentVersion          *string               `json:"currentVersion,omitempty"`
-	AppliedRevision         *int64                `json:"appliedRevision,omitempty"`
-	TemplateRevision        *string               `json:"templateRevision,omitempty"`
-	ImageDigest             *string               `json:"imageDigest,omitempty"`
-	Bootstrap               *BootstrapStatus      `json:"bootstrap,omitempty"`
-	AppliedConfigHash       *string               `json:"appliedConfigHash,omitempty"`
-	Adoption                *AdoptionStatus       `json:"adoption,omitempty"`
-	Central                 *CentralStatus        `json:"central,omitempty"`
-	TLS                     *TLSStatus            `json:"tls,omitempty"`
-	Upgrade                 *UpgradeStatus        `json:"upgrade,omitempty"`
-	Components              []ComponentStatus     `json:"components"`
-	Conditions              []metav1.Condition    `json:"conditions"`
-	Uninstall               *UninstallStatus      `json:"uninstall,omitempty"`
+	ObservedGeneration *int64                `json:"observedGeneration,omitempty"`
+	Reconciliation     *ReconciliationStatus `json:"reconciliation,omitempty"`
+	OperatorVersion    *string               `json:"operatorVersion,omitempty"`
+	DesiredVersion     *string               `json:"desiredVersion,omitempty"`
+	CurrentVersion     *string               `json:"currentVersion,omitempty"`
+	AppliedRevision    *int64                `json:"appliedRevision,omitempty"`
+	Bootstrap          *BootstrapStatus      `json:"bootstrap,omitempty"`
+	AppliedConfigHash  *string               `json:"appliedConfigHash,omitempty"`
+	Adoption           *AdoptionStatus       `json:"adoption,omitempty"`
+	Central            *CentralStatus        `json:"central,omitempty"`
+	TLS                *TLSStatus            `json:"tls,omitempty"`
+	Upgrade            *UpgradeStatus        `json:"upgrade,omitempty"`
+	Components         []ComponentStatus     `json:"components"`
+	Conditions         []metav1.Condition    `json:"conditions"`
+	Uninstall          *UninstallStatus      `json:"uninstall,omitempty"`
 }
 
 func (in KubeOVNInstallationStatus) MarshalJSON() ([]byte, error) {
@@ -92,7 +89,6 @@ const (
 
 type BootstrapStatus struct {
 	AttemptID           *string         `json:"attemptId,omitempty"`
-	ReleaseProfileID    *string         `json:"releaseProfileId,omitempty"`
 	InputHash           *string         `json:"inputHash,omitempty"`
 	Phase               *BootstrapPhase `json:"phase,omitempty"`
 	OperandWriteStarted *bool           `json:"operandWriteStarted,omitempty"`
@@ -162,7 +158,6 @@ type AdoptionStatus struct {
 	PlanHash             *string                     `json:"planHash,omitempty"`
 	TargetVersion        *string                     `json:"targetVersion,omitempty"`
 	SourceImageDigest    *string                     `json:"sourceImageDigest,omitempty"`
-	TargetImageDigest    *string                     `json:"targetImageDigest,omitempty"`
 	ObservedGeneration   *int64                      `json:"observedGeneration,omitempty"`
 	Reason               *string                     `json:"reason,omitempty"`
 	LastCheckpoint       *AdoptionCheckpoint         `json:"lastCheckpoint,omitempty"`
@@ -217,12 +212,11 @@ type TLSStatus struct {
 	LastRotationTime *metav1.Time `json:"lastRotationTime,omitempty"`
 }
 
-// UpgradePhase is the state of a managed version or configuration update.
+// UpgradePhase is the state of a managed Kube-OVN upgrade or downgrade.
 type UpgradePhase string
 
 const (
 	UpgradePhaseIdle                   UpgradePhase = "Idle"
-	UpgradePhaseRendering              UpgradePhase = "Rendering"
 	UpgradePhaseVersionPinning         UpgradePhase = "VersionPinning"
 	UpgradePhaseCentralUpgrade         UpgradePhase = "CentralUpgrade"
 	UpgradePhaseApplyingComponents     UpgradePhase = "ApplyingComponents"
@@ -237,7 +231,6 @@ const (
 type UpgradeStage string
 
 const (
-	UpgradeStageRendering          UpgradeStage = "Rendering"
 	UpgradeStageVersionPinning     UpgradeStage = "VersionPinning"
 	UpgradeStageCentralUpgrade     UpgradeStage = "CentralUpgrade"
 	UpgradeStageApplyingComponents UpgradeStage = "ApplyingComponents"
@@ -262,11 +255,8 @@ type UpgradeCheckpoint struct {
 
 type UpgradeStatus struct {
 	AttemptID          *string            `json:"attemptId,omitempty"`
-	ReleaseProfileID   *string            `json:"releaseProfileId,omitempty"`
 	FromVersion        *string            `json:"fromVersion,omitempty"`
 	ToVersion          *string            `json:"toVersion,omitempty"`
-	SourceImageDigest  *string            `json:"sourceImageDigest,omitempty"`
-	TargetImageDigest  *string            `json:"targetImageDigest,omitempty"`
 	Phase              *UpgradePhase      `json:"phase,omitempty"`
 	Checkpoint         *UpgradeCheckpoint `json:"checkpoint,omitempty"`
 	ObservedGeneration *int64             `json:"observedGeneration,omitempty"`

@@ -80,19 +80,14 @@ func normalizeImportedSource(source *helmimport.Source) (map[string]any, []model
 	return resolved, bindings, namespace, nil
 }
 
-// verifySourceBeforeTransfer rechecks the source evidence that authorizes the
-// first network write. Once a live write has started, Helm annotations may be
-// changing, so only cheap identity checks remain; per-object ownership is
-// verified by the metadata transfer itself.
+// OVS version protection leaves the Helm source intact. Recheck it until
+// takeover starts, then verify ownership per object during metadata transfer.
 func verifySourceBeforeTransfer(ctx context.Context, p *model.Pass) error {
 	if transferStarted(p) {
 		return nil
 	}
 	if err := verifySourceSnapshot(ctx, p); err != nil {
 		return err
-	}
-	if mapBool(adoptionState(p), adoptionNetworkWriteStarted) {
-		return nil
 	}
 	return verifyImportedSource(ctx, p)
 }

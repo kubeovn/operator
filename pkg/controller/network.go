@@ -66,17 +66,15 @@ func (r *Reconciler) network(ctx context.Context, p *model.Pass) (model.Result, 
 	}
 	var progress model.Result
 	if adopting(p) {
-		ready, err := health.Evaluate(ctx, p, workloads)
-		if err != nil {
-			return ready, err
-		}
-		// New clients may need the schema installed by the Central rollout.
-		// Wait for their rollout only after every Central member has migrated.
-		if !ready.Done && str(p.State.Adoption, "phase") == "Verifying" {
-			return ready, nil
+		finalizing := str(p.State.Adoption, "lastCheckpoint") == "FinalVerification"
+		if !finalizing {
+			p.AdoptionClients, err = health.Evaluate(ctx, p, workloads)
+			if err != nil {
+				return p.AdoptionClients, err
+			}
 		}
 		progress, err = adoption.Migrate(ctx, p)
-		if err != nil || !progress.Done {
+		if err != nil || !finalizing && !progress.Done {
 			return progress, err
 		}
 	} else {
@@ -97,17 +95,24 @@ func (r *Reconciler) network(ctx context.Context, p *model.Pass) (model.Result, 
 	if !progress.Done || !ready.Done {
 		return mergeProgress(p, progress, ready), nil
 	}
-	if p.State.Release != nil {
+	// A previous rollout may have removed OVS from a Node before its
+	// original setting could be restored. Retry when placement changes.
+	var cleanup model.Result
+	if p.State.Release != nil || p.State.Upgrade["versionPin"] != nil {
 		if err := p.Writer.Check(ctx); err != nil {
 			return model.Result{}, err
 		}
-		if res, err := raft.Pin(ctx, p, false); err != nil || !res.Done {
-			return res, err
+		cleanup, err = raft.Pin(ctx, p, false)
+		if err != nil || !cleanup.Done {
+			return cleanup, err
 		}
 		p.State.Release = nil
-		delete(p.State.Upgrade, "releaseConfig")
 	}
-	return commit(ctx, p)
+	res, err := commit(ctx, p)
+	if res.Done && cleanup.Reason != "" {
+		res.Reason, res.Message = cleanup.Reason, cleanup.Message
+	}
+	return res, err
 }
 
 func beginTransition(ctx context.Context, p *model.Pass) (model.Result, error) {
@@ -115,38 +120,46 @@ func beginTransition(ctx context.Context, p *model.Pass) (model.Result, error) {
 		return observePaused(ctx, p)
 	}
 	applied := p.State.Applied
-	changing := applied != nil && !sameRelease(applied.Bundle, p.Bundle)
+	changing := applied != nil && applied.Bundle.Version != p.Bundle.Version
 	if p.Paused && (changing || p.State.Release != nil || adopting(p)) {
 		if adopting(p) {
 			return pauseAdoption(ctx, p)
 		}
 		return observePaused(ctx, p)
 	}
-	if applied != nil && (changing || applied.ConfigHash != hash(p.Config)) {
-		startUpgrade(p, changing)
+	if changing {
+		startUpgrade(p)
 	}
 	if adopting(p) {
-		// Preserve the exact inputs for completing an already issued reduction
-		// if a later pass sees a different bundle or spec while paused.
+		changing = detectedVersion(p) != p.Bundle.Version
+	}
+	result := model.Result{Done: true}
+	if changing {
+		var err error
+		result, err = beginVersionChange(ctx, p)
+		if err != nil || !result.Done {
+			return result, err
+		}
+	}
+	if adopting(p) {
+		// A failed protection check must not replace the inputs authorized
+		// for finishing a previously issued Central reduction while paused.
 		bundle, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&p.Bundle)
 		if err != nil {
 			return model.Result{}, err
 		}
 		p.State.Adoption["transferBundle"] = bundle
 		p.State.Adoption["transferConfig"] = runtime.DeepCopyJSON(p.Config)
-		changing = detectedVersion(p) != p.Bundle.Version
 	}
-	if !changing {
-		return model.Result{Done: true}, nil
-	}
+	return result, nil
+}
+
+func beginVersionChange(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if err := p.Writer.Check(ctx); err != nil {
 		return model.Result{}, err
 	}
 	target := p.Bundle
 	p.State.Release = &target
-	if applied != nil {
-		p.State.Upgrade["releaseConfig"] = runtime.DeepCopyJSON(p.Config)
-	}
 	if err := p.Writer.Save(ctx); err != nil {
 		return model.Result{}, err
 	}

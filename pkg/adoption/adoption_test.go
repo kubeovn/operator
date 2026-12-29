@@ -16,8 +16,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/helmimport"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
+	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
 
 func TestSingleMemberAdoptionPreservesObservedModel(t *testing.T) {
@@ -369,7 +371,7 @@ func TestRetiredSharedDeploymentMayBeAbsent(t *testing.T) {
 	f := newAdoptionFixture(t, 3)
 	stubAdoptionFunctions(t)
 
-	for _, checkpoint := range []string{checkpointRetiringShared, checkpointFinalVerification, checkpointCommitted} {
+	for _, checkpoint := range []string{checkpointRetiringShared, checkpointFinalVerification} {
 		t.Run(checkpoint, func(t *testing.T) {
 			f := newAdoptionFixture(t, 3)
 			stubAdoptionFunctions(t)
@@ -390,15 +392,6 @@ func TestRetiredSharedDeploymentMayBeAbsent(t *testing.T) {
 			}
 			if !result.Done {
 				t.Fatalf("BindSourcePods() = %#v, want Done=true", result)
-			}
-			if checkpoint == checkpointCommitted {
-				result, err = Migrate(t.Context(), f.pass)
-				if err != nil {
-					t.Fatalf("Migrate() error = %v", err)
-				}
-				if !result.Done {
-					t.Fatalf("Migrate() = %#v, want Done=true", result)
-				}
 			}
 		})
 	}
@@ -424,6 +417,7 @@ func TestMigrateReducesSharedCentralOneReplicaPerRound(t *testing.T) {
 	lastShared := f.sharedReplicas()
 	var transitions []int32
 	completedAtTransition := map[int32]int{}
+	var verified bool
 	for step := 0; step < 60; step++ {
 		f.settle()
 		if res, err := BindSourcePods(t.Context(), f.pass); err != nil {
@@ -431,7 +425,8 @@ func TestMigrateReducesSharedCentralOneReplicaPerRound(t *testing.T) {
 		} else if !res.Done {
 			continue
 		}
-		if _, err := Migrate(t.Context(), f.pass); err != nil {
+		result, err := Migrate(t.Context(), f.pass)
+		if err != nil {
 			t.Fatalf("step %d Migrate() error = %v", step, err)
 		}
 		now := f.sharedReplicas()
@@ -446,7 +441,8 @@ func TestMigrateReducesSharedCentralOneReplicaPerRound(t *testing.T) {
 				t.Fatalf("step %d: scaleWriteStarted was not cleared at %s", step, checkpoint)
 			}
 		}
-		if checkpoint == checkpointCommitted {
+		if result.Done {
+			verified = true
 			break
 		}
 	}
@@ -460,8 +456,8 @@ func TestMigrateReducesSharedCentralOneReplicaPerRound(t *testing.T) {
 			t.Errorf("completed members before shared target became %d = %d, want %d", target, completed, want)
 		}
 	}
-	if currentCheckpoint(f.pass) != checkpointCommitted {
-		t.Fatalf("checkpoint = %q, want %q", currentCheckpoint(f.pass), checkpointCommitted)
+	if !verified || currentCheckpoint(f.pass) != checkpointFinalVerification {
+		t.Fatalf("checkpoint = %q, want %q", currentCheckpoint(f.pass), checkpointFinalVerification)
 	}
 	if f.sharedReplicas() != -1 {
 		t.Fatalf("shared Deployment still exists with replicas %d", f.sharedReplicas())
@@ -605,7 +601,8 @@ func TestScalePendingRecoversHalfRoundWithoutDoubleReduction(t *testing.T) {
 
 	for step := 0; step < 60; step++ {
 		completedBefore := slices.Clone(completedMembers(f.pass))
-		if _, err := runAdoptionStep(t, f); err != nil {
+		result, err := runAdoptionStep(t, f)
+		if err != nil {
 			t.Fatalf("step %d error = %v", step, err)
 		}
 		if f.sharedReplicas() >= 0 && f.sharedReplicas() < 2 {
@@ -613,13 +610,11 @@ func TestScalePendingRecoversHalfRoundWithoutDoubleReduction(t *testing.T) {
 				t.Fatalf("shared replicas reduced to %d before %s was verified", f.sharedReplicas(), current)
 			}
 		}
-		if currentCheckpoint(f.pass) == checkpointCommitted {
-			break
+		if result.Done {
+			return
 		}
 	}
-	if currentCheckpoint(f.pass) != checkpointCommitted {
-		t.Fatalf("checkpoint = %q, want %q", currentCheckpoint(f.pass), checkpointCommitted)
-	}
+	t.Fatalf("migration did not finish at checkpoint %q", currentCheckpoint(f.pass))
 }
 
 func TestBindSourcePodsAcceptsEquivalentReplacementAndPreservesOriginalUID(t *testing.T) {
@@ -648,12 +643,7 @@ func TestBindSourcePodsAcceptsEquivalentReplacementAndPreservesOriginalUID(t *te
 		t.Fatalf("original source Pod UID = %q, want %q", got, original)
 	}
 
-	f.migrateUntil(t, func(p *model.Pass) bool {
-		return currentCheckpoint(p) == checkpointCommitted
-	}, 60)
-	if currentCheckpoint(f.pass) != checkpointCommitted {
-		t.Fatalf("checkpoint = %q, want %q", currentCheckpoint(f.pass), checkpointCommitted)
-	}
+	f.migrateUntil(t, nil, 60)
 	if got := mapString(originalSourcePodUIDMap(f.pass), "central-1"); got != string(original) {
 		t.Fatalf("original source Pod UID changed during migration: %q, want %q", got, original)
 	}
@@ -733,12 +723,13 @@ func TestTargetChangeUpdatesDedicatedCentralSerially(t *testing.T) {
 		return currentCheckpoint(p) == checkpointVerifyingLayout
 	}, 60)
 
-	oldMarkers := make([]string, 3)
+	oldImages := make([]string, 3)
 	for slot := range 3 {
-		oldMarkers[slot] = f.dedicatedDeployment(slot).Spec.Template.Annotations["test.template"]
+		oldImages[slot] = f.dedicatedDeployment(slot).Spec.Template.Spec.Containers[0].Image
 	}
 
 	f.pass.Bundle.Version = "v1.16.9"
+	f.pass.Images["kubeovn"] = "registry.example/kube-ovn:" + f.pass.Bundle.Version
 	result, err := Migrate(t.Context(), f.pass)
 	if err != nil {
 		t.Fatalf("target change observation error = %v", err)
@@ -747,70 +738,165 @@ func TestTargetChangeUpdatesDedicatedCentralSerially(t *testing.T) {
 		t.Fatalf("target change result = %#v, want UpdatingTarget", result)
 	}
 	for slot := range 3 {
-		if got := f.dedicatedDeployment(slot).Spec.Template.Annotations["test.template"]; got != oldMarkers[slot] {
+		if got := f.dedicatedDeployment(slot).Spec.Template.Spec.Containers[0].Image; got != oldImages[slot] {
 			t.Fatalf("slot %d template changed before reconciliation", slot)
 		}
 	}
 
-	f.writer.ensureCalls = nil
-	f.writer.changedEnsureCalls = nil
-	result, err = Migrate(t.Context(), f.pass)
-	if err != nil {
-		t.Fatalf("first serial template update error = %v", err)
-	}
-	if result.Reason != "UpdatingDedicatedCentral" {
-		t.Fatalf("first serial update result = %#v", result)
-	}
-	if !reflect.DeepEqual(f.writer.changedEnsureCalls, []string{model.CentralName(0)}) {
-		t.Fatalf("first serial update changed Ensure calls = %v, want [%s]", f.writer.changedEnsureCalls, model.CentralName(0))
-	}
-	newMarkers := make([]string, 3)
 	for slot := range 3 {
-		newMarkers[slot] = f.dedicatedDeployment(slot).Spec.Template.Annotations["test.template"]
-	}
-	if newMarkers[0] == oldMarkers[0] {
-		t.Fatal("slot 0 template did not change")
-	}
-	if newMarkers[1] != oldMarkers[1] || newMarkers[2] != oldMarkers[2] {
-		t.Fatalf("more than one slot was updated at once: old=%v new=%v", oldMarkers, newMarkers)
-	}
-
-	f.writer.ensureCalls = nil
-	f.writer.changedEnsureCalls = nil
-	result, err = Migrate(t.Context(), f.pass)
-	if err != nil {
-		t.Fatalf("unsettled member check error = %v", err)
-	}
-	if result.Reason != "WaitingForDedicatedCentral" {
-		t.Fatalf("unsettled member result = %#v, want WaitingForDedicatedCentral", result)
-	}
-	if len(f.writer.changedEnsureCalls) != 0 {
-		t.Fatalf("next slot updated before prior member became healthy: %v", f.writer.changedEnsureCalls)
-	}
-	if got := f.dedicatedDeployment(1).Spec.Template.Annotations["test.template"]; got != oldMarkers[1] {
-		t.Fatal("slot 1 changed before slot 0 was verified")
-	}
-
-	for slot := 1; slot < 3; slot++ {
-		f.settle()
-		f.writer.ensureCalls = nil
+		member := model.SlotName(slot)
 		f.writer.changedEnsureCalls = nil
 		result, err = Migrate(t.Context(), f.pass)
-		if err != nil {
-			t.Fatalf("serial update for slot %d error = %v", slot, err)
+		if err != nil || !result.Changed || f.pass.State.ActiveSlot != member ||
+			!slices.Equal(f.writer.changedEnsureCalls, []string{model.CentralName(slot)}) {
+			t.Fatalf("start %s: %+v, %v, writes=%v", member, result, err, f.writer.changedEnsureCalls)
 		}
-		if result.Reason != "UpdatingDedicatedCentral" {
-			t.Fatalf("serial update for slot %d result = %#v", slot, result)
+		for other := range 3 {
+			want := oldImages[other]
+			if other <= slot {
+				want = f.pass.Images["kubeovn"]
+			}
+			if got := f.dedicatedDeployment(other).Spec.Template.Spec.Containers[0].Image; got != want {
+				t.Fatalf("during %s update, slot %d image = %q, want %q", member, other, got, want)
+			}
 		}
-		if !reflect.DeepEqual(f.writer.changedEnsureCalls, []string{model.CentralName(slot)}) {
-			t.Fatalf("serial update for slot %d changed Ensure calls = %v", slot, f.writer.changedEnsureCalls)
+		f.writer.changedEnsureCalls = nil
+		result, err = Migrate(t.Context(), f.pass)
+		if err != nil || result.Done || result.Changed || f.pass.State.ActiveSlot != member || len(f.writer.changedEnsureCalls) != 0 {
+			t.Fatalf("advanced before %s rolled out: %+v, %v, writes=%v", member, result, err, f.writer.changedEnsureCalls)
+		}
+		f.settle()
+		result, err = Migrate(t.Context(), f.pass)
+		if err != nil || result.Done || f.pass.State.ActiveSlot != "" || len(f.writer.changedEnsureCalls) != 0 {
+			t.Fatalf("verify %s: %+v, %v, writes=%v", member, result, err, f.writer.changedEnsureCalls)
 		}
 	}
+}
 
-	for slot := range 3 {
-		if got := f.dedicatedDeployment(slot).Spec.Template.Annotations["test.template"]; got != newMarkers[0] {
-			t.Errorf("slot %d template = %q, want target template %q", slot, got, newMarkers[0])
-		}
+func TestAdoptionCorrectsTransferredCentralBeforeNextReduction(t *testing.T) {
+	for _, transferred := range []int{1, 2} {
+		t.Run(fmt.Sprintf("transferred-%d", transferred), func(t *testing.T) {
+			stubAdoptionFunctions(t)
+			f := newAdoptionFixture(t, 3)
+			p := f.pass
+			f.installJournal(checkpointApplyPending)
+			f.migrateUntil(t, func(p *model.Pass) bool {
+				return currentCheckpoint(p) == checkpointComponentsReady && len(completedMembers(p)) == transferred
+			}, 50)
+			slot := slotIndex(p, completedMembers(p)[0])
+			d := f.dedicatedDeployment(slot)
+			d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 1, UnavailableReplicas: 1}
+			if err := f.client.Status().Update(t.Context(), d); err != nil {
+				t.Fatal(err)
+			}
+			delete(p.Pods, slot)
+			delete(p.Observations, slot)
+			for _, memory := range []string{"1Ti", "2Gi"} {
+				nestedMap(f.resolved, "central")["resources"] = map[string]any{
+					"requests": map[string]any{"memory": memory},
+					"limits":   map[string]any{"memory": memory},
+				}
+				f.installSpecConfig()
+				f.writer.changedEnsureCalls = nil
+				res, err := Migrate(t.Context(), p)
+				if err != nil || !res.Changed || !slices.Equal(f.writer.changedEnsureCalls, []string{d.Name}) {
+					t.Fatalf("apply %s to %s: %+v, %v, writes=%v", memory, d.Name, res, err, f.writer.changedEnsureCalls)
+				}
+				if got := f.dedicatedDeployment(slot).Spec.Template.Spec.Containers[0].Resources.Requests.Memory().String(); got != memory {
+					t.Fatalf("%s memory request = %s, want %s", d.Name, got, memory)
+				}
+			}
+			res, err := Migrate(t.Context(), p)
+			if err != nil || res.Changed || res.Done || currentCheckpoint(p) != checkpointComponentsReady ||
+				int(f.sharedReplicas()) != 3-transferred {
+				t.Fatalf("advanced before recovery: %+v, %v, shared=%d", res, err, f.sharedReplicas())
+			}
+			f.migrateUntil(t, nil, 50)
+		})
+	}
+}
+
+func TestAdoptionCorrectsUnreadyCentralBeforeOtherMembers(t *testing.T) {
+	for _, checkpoint := range []string{checkpointVerifyingLayout, checkpointRetiringShared, checkpointFinalVerification} {
+		t.Run(checkpoint, func(t *testing.T) {
+			stubAdoptionFunctions(t)
+			f := newAdoptionFixture(t, 3)
+			p := f.pass
+			f.installJournal(checkpointApplyPending)
+			f.migrateUntil(t, func(p *model.Pass) bool { return currentCheckpoint(p) == checkpoint }, 60)
+
+			// All templates need the new configuration. The second member is
+			// unavailable, so restarting the first one would lose quorum.
+			const slot = 1
+			d := f.dedicatedDeployment(slot)
+			d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 1, UnavailableReplicas: 1}
+			if err := f.client.Status().Update(t.Context(), d); err != nil {
+				t.Fatal(err)
+			}
+			delete(p.Pods, slot)
+			delete(p.Observations, slot)
+			p.AdoptionClients = model.Result{Reason: "ManualUpdateRequired", Message: "OVS rollout is pending"}
+			deletes := len(f.writer.deleteCalls)
+			for _, memory := range []string{"1Ti", "2Gi"} {
+				nestedMap(f.resolved, "central")["resources"] = map[string]any{
+					"requests": map[string]any{"memory": memory},
+					"limits":   map[string]any{"memory": memory},
+				}
+				f.installSpecConfig()
+				f.writer.changedEnsureCalls = nil
+				res, err := Migrate(t.Context(), p)
+				if err != nil || !res.Changed || p.State.ActiveSlot != model.SlotName(slot) ||
+					!slices.Equal(f.writer.changedEnsureCalls, []string{d.Name}) {
+					t.Fatalf("apply %s: %+v, %v, active=%q, writes=%v", memory, res, err, p.State.ActiveSlot, f.writer.changedEnsureCalls)
+				}
+				if got := f.dedicatedDeployment(slot).Spec.Template.Spec.Containers[0].Resources.Requests.Memory().String(); got != memory {
+					t.Fatalf("%s memory request = %s, want %s", d.Name, got, memory)
+				}
+				if currentCheckpoint(p) != checkpoint || len(f.writer.deleteCalls) != deletes {
+					t.Fatalf("advanced while %s was unavailable: %s, deletes=%v", d.Name, currentCheckpoint(p), f.writer.deleteCalls)
+				}
+			}
+			if checkpoint != checkpointFinalVerification {
+				// The client rollout may depend on the corrected Central. It must
+				// still block source retirement after all three members recover.
+				f.migrateUntil(t, func(p *model.Pass) bool {
+					return p.State.ActiveSlot == "" && len(f.writer.changedEnsureCalls) == 3
+				}, 12)
+				res, err := Migrate(t.Context(), p)
+				if err != nil || res != p.AdoptionClients || currentCheckpoint(p) != checkpoint || len(f.writer.deleteCalls) != 0 {
+					t.Fatalf("client gate: %+v, %v, checkpoint=%s, deletes=%v", res, err, currentCheckpoint(p), f.writer.deleteCalls)
+				}
+				p.AdoptionClients = model.Result{Done: true}
+			}
+			f.migrateUntil(t, nil, 20)
+			if p.State.ActiveSlot != "" || !slices.Equal(f.writer.deleteCalls, []string{sharedDeploymentName}) {
+				t.Fatalf("unexpected final state: active=%q, deletes=%v", p.State.ActiveSlot, f.writer.deleteCalls)
+			}
+		})
+	}
+}
+
+func TestRetirementResumesAfterSharedDeletionWithUnreadyCentral(t *testing.T) {
+	stubAdoptionFunctions(t)
+	f := newAdoptionFixture(t, 3)
+	p := f.pass
+	f.installJournal(checkpointApplyPending)
+	f.migrateUntil(t, func(p *model.Pass) bool { return currentCheckpoint(p) == checkpointRetiringShared }, 60)
+	if res, err := Migrate(t.Context(), p); err != nil || res.Reason != "WaitingForSourceRetirement" || f.sharedReplicas() != -1 {
+		t.Fatalf("expected outstanding ReplicaSet after deletion: %+v, %v", res, err)
+	}
+	f.settle()
+	delete(p.Pods, 0)
+	delete(p.Observations, 0)
+	p.AdoptionClients = model.Result{Reason: "WaitingForWorkloads"}
+	p.Images["kubeovn"] = "mirror.example/kube-ovn:" + p.Bundle.Version
+	if res, err := Migrate(t.Context(), p); err != nil || currentCheckpoint(p) != checkpointFinalVerification {
+		t.Fatalf("retirement blocked after source cleanup: %+v, %v", res, err)
+	}
+	f.writer.changedEnsureCalls = nil
+	res, err := Migrate(t.Context(), p)
+	if err != nil || !res.Changed || !slices.Equal(f.writer.changedEnsureCalls, []string{model.CentralName(0)}) || len(f.writer.deleteCalls) != 1 {
+		t.Fatalf("resume correction: %+v, %v, writes=%v, deletes=%v", res, err, f.writer.changedEnsureCalls, f.writer.deleteCalls)
 	}
 }
 
@@ -919,7 +1005,7 @@ func TestMigrateCentralRoundsWithUnreadyManagedWorkloads(t *testing.T) {
 	if !reflect.DeepEqual(transitions, stalledTransitions) {
 		t.Fatalf("stalled layout repeated Central reductions: transitions=%v want=%v", transitions, stalledTransitions)
 	}
-	if currentCheckpoint(f.pass) == checkpointCommitted || len(f.writer.deleteCalls) != 0 {
+	if currentCheckpoint(f.pass) != checkpointVerifyingLayout || len(f.writer.deleteCalls) != 0 {
 		t.Fatalf("unready workloads allowed retirement: checkpoint=%q deletes=%v", currentCheckpoint(f.pass), f.writer.deleteCalls)
 	}
 	if f.sharedReplicas() != 0 {
@@ -946,11 +1032,10 @@ func TestMigrateCentralRoundsWithUnreadyManagedWorkloads(t *testing.T) {
 		t.Fatalf("mark CNI DaemonSet ready: %v", err)
 	}
 
-	for stepCount := 0; currentCheckpoint(f.pass) != checkpointCommitted; stepCount++ {
+	for stepCount := 0; !step().Done; stepCount++ {
 		if stepCount == 40 {
-			t.Fatalf("adoption did not commit after workloads became ready; checkpoint=%q phase=%q", currentCheckpoint(f.pass), adoptString(f.pass, "phase"))
+			t.Fatalf("adoption did not finish after workloads became ready; checkpoint=%q phase=%q", currentCheckpoint(f.pass), adoptString(f.pass, "phase"))
 		}
-		step()
 	}
 	if want := []int32{2, 1, 0, -1}; !reflect.DeepEqual(transitions, want) {
 		t.Fatalf("shared replica transitions after recovery = %v, want %v", transitions, want)
@@ -965,6 +1050,33 @@ func TestMigrateCentralRoundsWithUnreadyManagedWorkloads(t *testing.T) {
 			t.Errorf("dedicated slot %d replicas after commit = %d, want 1", slot, got)
 		}
 	}
+}
+
+func TestAdoptionWithNoMatchingPingerNodes(t *testing.T) {
+	stubAdoptionFunctions(t)
+	f := newAdoptionFixture(t, 3)
+	p := f.pass
+	f.installJournal(checkpointApplyPending)
+	f.migrateUntil(t, func(p *model.Pass) bool { return currentCheckpoint(p) == checkpointVerifyingLayout }, 60)
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: p.Namespace, Name: "kube-ovn-pinger", UID: "pinger", Generation: 1},
+		Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{NodeSelector: map[string]string{"probe": "enabled"}},
+		}},
+		Status: appsv1.DaemonSetStatus{ObservedGeneration: 1},
+	}
+	if err := f.client.Create(t.Context(), ds); err != nil {
+		t.Fatal(err)
+	}
+	p.State.Inventory[model.Key("DaemonSet", ds.Namespace, ds.Name)] = model.Entry{
+		Kind: "DaemonSet", UID: ds.UID, Namespace: ds.Namespace, Name: ds.Name,
+	}
+	var err error
+	p.AdoptionClients, err = health.Evaluate(t.Context(), p, []client.Object{ds})
+	if err != nil || !p.AdoptionClients.Done {
+		t.Fatalf("pinger health: %+v, %v", p.AdoptionClients, err)
+	}
+	f.migrateUntil(t, nil, 10)
 }
 
 func TestVerifyNonCentralWorkloadsWaitsForRollout(t *testing.T) {
@@ -1047,7 +1159,159 @@ func TestVerifyNonCentralWorkloadsWaitsForRollout(t *testing.T) {
 	}
 }
 
-func TestFinalVerificationCommitsOnce(t *testing.T) {
+func TestFinalVerificationReconcilesChangedTarget(t *testing.T) {
+	for _, tc := range []struct{ name, version, registry string }{
+		{"version change", "v1.18.0", "registry.example"},
+		{"same version with a different registry", "v1.17.5", "mirror.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubAdoptionFunctions(t)
+			f := newAdoptionFixture(t, 3)
+			p := f.pass
+			f.bundle.Version = "v1.17.5"
+			p.Bundle = f.bundle
+			p.Images["kubeovn"] = "registry.example/kube-ovn:" + p.Bundle.Version
+			f.installJournal(checkpointApplyPending)
+			if err := publishPreview(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+			planHash := adoptString(p, adoptionPlanHash)
+			f.migrateUntil(t, nil, 60)
+
+			// Restart after the source is gone but before the controller
+			// publishes the applied snapshot. The target may have changed.
+			p.State.Adoption = roundTripAdoption(t, p.State.Adoption)
+			p.Status = map[string]any{}
+			p.Bundle.Version = tc.version
+			nestedMap(f.resolved, "image")["registry"] = tc.registry
+			f.installSpecConfig()
+			if result, err := Prepare(t.Context(), p); err != nil || !result.Done {
+				t.Fatalf("resume after source retirement: %+v, %v", result, err)
+			}
+			images, err := release.Images(p.Bundle, p.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Images = images
+			f.writer.changedEnsureCalls = nil
+			for slot := range p.State.Bindings {
+				member := model.SlotName(slot)
+				res, err := Migrate(t.Context(), p)
+				if err != nil || res.Done || !res.Changed || p.State.ActiveSlot != member {
+					t.Fatalf("start %s: %+v, %v, active=%q", member, res, err, p.State.ActiveSlot)
+				}
+				// An observation of the previous healthy Pod is insufficient.
+				if res, err = Migrate(t.Context(), p); err != nil || res.Done || res.Changed || p.State.ActiveSlot != member {
+					t.Fatalf("advanced before %s rolled out: %+v, %v", member, res, err)
+				}
+				if got := f.writer.changedEnsureCalls; len(got) != slot+1 || got[slot] != model.CentralName(slot) {
+					t.Fatalf("unexpected rollout order: %v", got)
+				}
+				f.settle()
+				if res, err = Migrate(t.Context(), p); err != nil || res.Done || p.State.ActiveSlot != "" {
+					t.Fatalf("verify %s: %+v, %v", member, res, err)
+				}
+				if got := p.Pods[slot].Spec.Containers[0].Image; got != tc.registry+"/kube-ovn:"+tc.version {
+					t.Fatalf("%s image = %q", member, got)
+				}
+			}
+			if res, err := Migrate(t.Context(), p); err != nil || !res.Done || currentCheckpoint(p) != checkpointFinalVerification {
+				t.Fatalf("final verification: %+v, %v, checkpoint=%s", res, err, currentCheckpoint(p))
+			}
+			if len(f.writer.deleteCalls) != 1 || f.sharedReplicas() != -1 || adoptString(p, adoptionPlanHash) != planHash {
+				t.Fatal("target update repeated source retirement or changed the frozen adoption plan")
+			}
+		})
+	}
+}
+
+func TestFinalVerificationHoldsCentralRolloutWithUnexpectedVoter(t *testing.T) {
+	stubAdoptionFunctions(t)
+	f := newAdoptionFixture(t, 3)
+	p := f.pass
+	f.installJournal(checkpointApplyPending)
+	f.migrateUntil(t, nil, 60)
+
+	// All three local SIDs match, but losing a voter can break a four-voter quorum.
+	const extraSID = "a1000000-0000-4000-8000-000000000004"
+	for _, observation := range p.Observations {
+		observation.NB.Members[extraSID] = "192.0.2.99"
+	}
+	nestedMap(f.resolved, "central")["resources"] = map[string]any{
+		"requests": map[string]any{"memory": "2Gi"}, "limits": map[string]any{"memory": "2Gi"},
+	}
+	f.installSpecConfig()
+	f.writer.changedEnsureCalls = nil
+	res, err := Migrate(t.Context(), p)
+	if err != nil || res.Done || res.Changed || p.State.ActiveSlot != "" || len(f.writer.changedEnsureCalls) != 0 {
+		t.Fatalf("started a rollout with an unexpected NB voter: %+v, %v, writes=%v", res, err, f.writer.changedEnsureCalls)
+	}
+	for _, observation := range p.Observations {
+		delete(observation.NB.Members, extraSID)
+	}
+	res, err = Migrate(t.Context(), p)
+	if err != nil || !res.Changed || p.State.ActiveSlot != model.SlotName(0) ||
+		!slices.Equal(f.writer.changedEnsureCalls, []string{model.CentralName(0)}) {
+		t.Fatalf("did not resume after NB membership converged: %+v, %v, writes=%v", res, err, f.writer.changedEnsureCalls)
+	}
+}
+
+func TestFinalVerificationRepairsCentralStrategyDrift(t *testing.T) {
+	stubAdoptionFunctions(t)
+	f := newAdoptionFixture(t, 1)
+	f.installJournal(checkpointApplyPending)
+	f.migrateUntil(t, nil, 40)
+	ctx := t.Context()
+	target := f.dedicatedDeployment(0)
+	// The strategy change leaves the ReplicaSet and Pod template intact.
+	rs := &appsv1.ReplicaSet{}
+	if err := f.client.Get(ctx, client.ObjectKey{Namespace: target.Namespace, Name: target.Name + "-rs"}, rs); err != nil {
+		t.Fatal(err)
+	}
+	rs.Spec.Template = target.Spec.Template
+	if err := f.client.Update(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	live := target.DeepCopy()
+	live.Spec.Strategy = appsv1.DeploymentStrategy{
+		Type:          appsv1.RollingUpdateDeploymentStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateDeployment{},
+	}
+	if err := f.client.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	f.writer.changedEnsureCalls = nil
+	f.migrateUntil(t, nil, 5)
+	if !slices.Equal(f.writer.changedEnsureCalls, []string{target.Name}) || f.pass.State.ActiveSlot != "" {
+		t.Fatalf("strategy did not converge: writes=%v, active=%q", f.writer.changedEnsureCalls, f.pass.State.ActiveSlot)
+	}
+	if res, err := health.Evaluate(ctx, f.pass, []client.Object{target}); err != nil || !res.Done {
+		t.Fatalf("health after strategy repair: %+v, %v", res, err)
+	}
+}
+
+func TestFinalVerificationBlocksRolloutOnRecreatedNode(t *testing.T) {
+	stubAdoptionFunctions(t)
+	f := newAdoptionFixture(t, 1)
+	f.installJournal(checkpointApplyPending)
+	f.migrateUntil(t, nil, 40)
+	node := f.nodes[f.bindings[0].Node].DeepCopy()
+	if err := f.client.Delete(t.Context(), node); err != nil {
+		t.Fatal(err)
+	}
+	node.UID, node.ResourceVersion = "replacement-node", ""
+	if err := f.client.Create(t.Context(), node); err != nil {
+		t.Fatal(err)
+	}
+	f.pass.Images["kubeovn"] = "mirror.example/kube-ovn:" + f.pass.Bundle.Version
+	f.writer.ensureCalls = nil
+	res, err := Migrate(t.Context(), f.pass)
+	if err != nil || res.Reason != "RecoveryRequired" || !strings.Contains(res.Message, "UID changed") || len(f.writer.ensureCalls) != 0 {
+		t.Fatalf("rollout on replaced node: %+v, %v, writes=%v", res, err, f.writer.ensureCalls)
+	}
+}
+
+func TestFinalVerificationWaitsForControllerCommit(t *testing.T) {
 	f := newAdoptionFixture(t, 1)
 	stubAdoptionFunctions(t)
 	f.installJournal(checkpointApplyPending)
@@ -1072,8 +1336,8 @@ func TestFinalVerificationCommitsOnce(t *testing.T) {
 	if !result.Done {
 		t.Fatalf("final Migrate() result = %#v, want Done=true", result)
 	}
-	if currentCheckpoint(f.pass) != checkpointCommitted {
-		t.Fatalf("checkpoint = %q, want %q", currentCheckpoint(f.pass), checkpointCommitted)
+	if currentCheckpoint(f.pass) != checkpointFinalVerification {
+		t.Fatalf("checkpoint = %q, want %q", currentCheckpoint(f.pass), checkpointFinalVerification)
 	}
 	if adoptString(f.pass, "phase") != phaseVerifying {
 		t.Fatalf("phase = %q, want %q", adoptString(f.pass, "phase"), phaseVerifying)

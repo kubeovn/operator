@@ -186,7 +186,7 @@ func (w *writer) commitStore(ctx context.Context) error {
 }
 
 var checkpointStatusFields = []string{
-	"currentVersion", "templateRevision", "imageDigest", "appliedRevision", "appliedConfigHash",
+	"currentVersion", "appliedRevision", "appliedConfigHash",
 	"bootstrap", "adoption", "upgrade", "uninstall",
 }
 
@@ -298,12 +298,6 @@ func cloneBundlePointer(bundle *model.Bundle) *model.Bundle {
 
 func cloneBundle(bundle model.Bundle) model.Bundle {
 	out := bundle
-	if bundle.Digests != nil {
-		out.Digests = make(map[string]string, len(bundle.Digests))
-		for key, value := range bundle.Digests {
-			out.Digests[key] = value
-		}
-	}
 	out.Architectures = slices.Clone(bundle.Architectures)
 	out.UpgradeFrom = slices.Clone(bundle.UpgradeFrom)
 	return out
@@ -597,6 +591,11 @@ func (w *writer) confirm(ctx context.Context, live client.Object) error {
 		return fmt.Errorf("unverified ownership or intent for pending %s of %s", i.Action, i.Key)
 	}
 	e.UID = live.GetUID()
+	// An accepted workload write can outlive its intent and a change to
+	// Unmanaged, even when the Kube-OVN version stays the same.
+	if w.State.Applied != nil && (e.Kind == "Deployment" || e.Kind == "DaemonSet") {
+		e.RolloutGeneration = live.GetGeneration()
+	}
 	return w.settle(ctx, &e)
 }
 
@@ -760,6 +759,7 @@ func (w *writer) Ensure(ctx context.Context, desired client.Object) (bool, error
 		}
 	} else {
 		e.UID = result.GetUID()
+		e.RolloutGeneration = prior.RolloutGeneration
 		w.State.Inventory[key] = e
 	}
 	return changed, nil

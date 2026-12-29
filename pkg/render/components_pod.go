@@ -1,6 +1,8 @@
 package render
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"net"
@@ -13,28 +15,64 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	api "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
+	"github.com/kubeovn/kube-ovn-operator/pkg/model"
+	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
 
-func (r *componentRenderer) containers(pod *corev1.PodSpec, opts *componentPodSettings, asset string) error {
-	image := r.image
-	var err error
-	if asset == componentOVSDPDKAsset {
-		image, err = componentImage(r.in, "dpdk")
-		if err != nil {
-			return err
-		}
+func setComponentImages(in model.RenderInput, template *corev1.PodTemplateSpec, dpdk bool) error {
+	pod := &template.Spec
+	key := release.ComponentKubeOVN
+	if dpdk {
+		key = release.ComponentDPDK
 	}
-	pod.ImagePullSecrets, err = componentPullSecrets(r.in, pod.ServiceAccountName)
+	image, err := componentImage(in, key)
 	if err != nil {
 		return err
 	}
+	policy, err := componentPullPolicy(in.Config)
+	if err != nil {
+		return err
+	}
+	names, err := baseImagePullSecrets(in.Config)
+	if err != nil {
+		return err
+	}
+	for i, name := range names {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("image.pullSecrets[%d] must not be empty", i)
+		}
+	}
+	if in.AccountPullSecrets[pod.ServiceAccountName] {
+		// Admission copies ServiceAccount references only on Pod creation.
+		// Keep a hash even for an empty list so OnDelete can identify old Pods.
+		pod.ImagePullSecrets = nil
+		if template.Annotations == nil {
+			template.Annotations = map[string]string{}
+		}
+		digest := sha256.Sum256([]byte(strings.Join(names, "\x00")))
+		template.Annotations[model.Group+"/image-pull-refs-hash"] = hex.EncodeToString(digest[:])
+	} else {
+		pod.ImagePullSecrets = baseLocalObjectReferences(names)
+	}
+	for _, containers := range [][]corev1.Container{pod.InitContainers, pod.Containers} {
+		for i := range containers {
+			c := &containers[i]
+			c.Image, c.ImagePullPolicy = image, policy
+		}
+	}
+	return nil
+}
 
+func (r *componentRenderer) containers(template *corev1.PodTemplateSpec, opts *componentPodSettings, asset string) error {
+	if err := setComponentImages(r.in, template, asset == componentOVSDPDKAsset); err != nil {
+		return err
+	}
+
+	pod := &template.Spec
 	r.volumes(pod)
 	for _, containers := range [][]corev1.Container{pod.InitContainers, pod.Containers} {
 		for i := range containers {
 			c := &containers[i]
-			c.Image = image
-			c.ImagePullPolicy = corev1.PullPolicy(*r.cfg.Image.PullPolicy)
 			for j := range c.VolumeMounts {
 				m := &c.VolumeMounts[j]
 				switch m.Name {

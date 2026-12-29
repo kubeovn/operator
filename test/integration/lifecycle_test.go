@@ -436,6 +436,13 @@ func (s *lifecycleSimulator) ensurePodReady(ctx context.Context, pod *corev1.Pod
 	live.Status.Phase = corev1.PodRunning
 	live.Status.PodIP = address
 	live.Status.PodIPs = []corev1.PodIP{{IP: address}}
+	live.Status.ContainerStatuses = nil
+	for _, container := range live.Spec.Containers {
+		live.Status.ContainerStatuses = append(live.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name: container.Name, Image: container.Image, Ready: true,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		})
+	}
 	live.Status.Conditions = []corev1.PodCondition{
 		{Type: corev1.PodInitialized, Status: corev1.ConditionTrue},
 		{Type: corev1.PodReady, Status: corev1.ConditionTrue},
@@ -688,11 +695,50 @@ func TestLiveLifecycle(t *testing.T) {
 		t.Fatalf("update Installation config: %v", err)
 	}
 
+	// Pause between the API server accepting the new template and the
+	// Deployment controller observing it. A new leader reads only CR status.
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	installation = getWorkflowInstallation(ctx, c, t)
+	issued := installationReconciliation(t, installation)
+	controllerKey := model.Key("Deployment", workflowNamespace, "kube-ovn-controller")
+	generation, found, err := unstructured.NestedInt64(issued, "inventory", controllerKey, "rolloutGeneration")
+	if err != nil || !found || generation <= 0 {
+		t.Fatalf("missing Controller rollout generation: %d, %v", generation, err)
+	}
+	setManagement := func(mode string) {
+		t.Helper()
+		current := getWorkflowInstallation(ctx, c, t)
+		if err := unstructured.SetNestedField(current.Object, mode, "spec", "managementState"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Update(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setManagement("Unmanaged")
+	reconciler = controller.New(env.operator, workflowBundle(), db)
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	lifecycleRequireCondition(t, getWorkflowInstallation(ctx, c, t), "ReconciliationPaused", "False", "ReconciliationPausePending")
+	driveLifecycle(ctx, t, reconciler, request, simulator, func(ctx context.Context) (bool, error) {
+		return workflowConditionStatus(getWorkflowInstallation(ctx, c, t), "ReconciliationPaused") == "True", nil
+	}, "the accepted Controller rollout to finish in Unmanaged")
+	if !reflect.DeepEqual(installationReconciliation(t, getWorkflowInstallation(ctx, c, t)), issued) {
+		t.Fatal("Unmanaged advanced the accepted rollout checkpoint")
+	}
+	setManagement("Managed")
 	driveLifecycle(ctx, t, reconciler, request, simulator, func(ctx context.Context) (bool, error) {
 		return lifecycleRevisionReady(ctx, c, 2)
 	}, "same-version configuration reconciliation to commit")
 
 	lifecycleRequireReady(ctx, c, t, 2)
+	settled := installationReconciliation(t, getWorkflowInstallation(ctx, c, t))
+	if _, found, err := unstructured.NestedInt64(settled, "inventory", controllerKey, "rolloutGeneration"); err != nil || found {
+		t.Fatalf("completed Controller rollout still recorded: found=%v, err=%v", found, err)
+	}
 	if after := lifecycleDeploymentPod(ctx, c, t, "ovn-central1"); after.UID != centralPod.UID {
 		t.Fatalf("unrelated configuration change recreated Central Pod: before=%s after=%s", centralPod.UID, after.UID)
 	}
@@ -800,17 +846,9 @@ func TestLiveLifecycle(t *testing.T) {
 	lifecycleRequireCondition(t, interrupted, "Degraded", "True", "CentralDatabaseUnavailable")
 	lifecycleRequireCondition(t, interrupted, "Upgradeable", "False", "")
 	lifecycleRequireCondition(t, interrupted, "Progressing", "True", "")
-	if phase, _, _ := unstructured.NestedString(interrupted.Object, "status", "upgrade", "phase"); phase != "CentralUpgrade" {
-		t.Fatalf("status.upgrade.phase during planned restart = %q, want CentralUpgrade", phase)
-	}
-	if stage, _, _ := unstructured.NestedString(interrupted.Object, "status", "upgrade", "checkpoint", "stage"); stage != "CentralUpgrade" {
-		t.Fatalf("status.upgrade.checkpoint.stage during planned restart = %q, want CentralUpgrade", stage)
-	}
-	if target, _, _ := unstructured.NestedString(interrupted.Object, "status", "upgrade", "checkpoint", "target"); target != model.SlotName(0) {
-		t.Fatalf("status.upgrade.checkpoint.target during planned restart = %q, want %q", target, model.SlotName(0))
-	}
-	if reason, _, _ := unstructured.NestedString(interrupted.Object, "status", "upgrade", "reason"); reason == "UpgradeFailed" {
-		t.Fatal("planned single-replica interruption published UpgradeFailed")
+	lifecycleRequireNoUpgrade(t, interrupted)
+	if slot, _, err := unstructured.NestedString(interrupted.Object, "status", "reconciliation", "activeSlot"); err != nil || slot != model.SlotName(0) {
+		t.Fatalf("activeSlot during planned restart = %q, err=%v, want %q", slot, err, model.SlotName(0))
 	}
 
 	driveLifecycle(ctx, t, reconciler, request, simulator, func(ctx context.Context) (bool, error) {
@@ -851,9 +889,6 @@ func TestLiveLifecycle(t *testing.T) {
 	if observed, _, _ := unstructured.NestedInt64(final.Object, "status", "observedGeneration"); observed != restartGeneration {
 		t.Fatalf("status.observedGeneration = %d, want %d", observed, restartGeneration)
 	}
-	if phase, _, _ := unstructured.NestedString(final.Object, "status", "upgrade", "phase"); phase != "Completed" {
-		t.Fatalf("status.upgrade.phase after restart commit = %q, want Completed", phase)
-	}
 	bootstrapAfter, _, err := unstructured.NestedMap(final.Object, "status", "bootstrap")
 	if err != nil {
 		t.Fatalf("read bootstrap status after restart: %v", err)
@@ -861,6 +896,53 @@ func TestLiveLifecycle(t *testing.T) {
 	if !reflect.DeepEqual(bootstrapAfter, bootstrapBefore) {
 		t.Fatalf("managed restart repeated bootstrap or seed state: before=%#v after=%#v", bootstrapBefore, bootstrapAfter)
 	}
+
+	// Stage a newer version, then withdraw it without clearing the pause.
+	// The Operator must still repair a drifted component image at
+	// the installed version without creating an upgrade or a new revision.
+	if err := unstructured.SetNestedField(final.Object, true, "spec", "upgrade", "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Update(ctx, final); err != nil {
+		t.Fatal(err)
+	}
+	target := workflowBundle()
+	target.UpgradeFrom, target.Version = []string{target.Version}, "v1.19.0"
+	staged := controller.New(env.operator, target, db)
+	if _, err := staged.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	paused := getWorkflowInstallation(ctx, c, t)
+	if phase, _, _ := unstructured.NestedString(paused.Object, "status", "upgrade", "phase"); phase != "Paused" {
+		t.Fatalf("staged upgrade phase = %q, want Paused", phase)
+	}
+	key := client.ObjectKey{Namespace: workflowNamespace, Name: "kube-ovn-controller"}
+	if err := c.Get(ctx, key, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	image := controllerDeployment.Spec.Template.Spec.Containers[0].Image
+	controllerDeployment.Spec.Template.Spec.Containers[0].Image = "mirror.example.net/kube-ovn:" + workflowBundle().Version
+	if err := c.Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	same := workflowBundle()
+	same.OperatorVersion, same.UpgradeFrom = "v0.2.0", nil
+	reconciler = controller.New(env.operator, same, db)
+	driveLifecycle(ctx, t, reconciler, request, simulator, func(ctx context.Context) (bool, error) {
+		if err := c.Get(ctx, key, &controllerDeployment); err != nil {
+			return false, err
+		}
+		if controllerDeployment.Spec.Template.Spec.Containers[0].Image != image {
+			return false, nil
+		}
+		return lifecycleRevisionReady(ctx, c, 3)
+	}, "same-version image correction after withdrawing the staged upgrade")
+	lifecycleRequireReady(ctx, c, t, 3)
+	before = captureWorkflowResources(ctx, c, t)
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, c, t), before)
 }
 
 func lifecycleRequireCondition(t *testing.T, installation *unstructured.Unstructured, conditionType, status, reason string) {
@@ -935,6 +1017,18 @@ func lifecycleRevisionReady(ctx context.Context, c client.Client, revision int64
 		workflowConditionStatus(installation, "Degraded") == "False", nil
 }
 
+func lifecycleRequireNoUpgrade(t *testing.T, installation *unstructured.Unstructured) {
+	t.Helper()
+	upgrade, _, err := unstructured.NestedMap(installation.Object, "status", "upgrade")
+	if err != nil || !reflect.DeepEqual(upgrade, map[string]any{"phase": "Idle"}) {
+		t.Fatalf("same-version reconciliation changed status.upgrade: %#v, err=%v", upgrade, err)
+	}
+	record := installationReconciliation(t, installation)
+	if record["release"] != nil || record["upgrade"] != nil {
+		t.Fatalf("same-version reconciliation started a version upgrade: release=%v upgrade=%v", record["release"], record["upgrade"])
+	}
+}
+
 func lifecycleRequireReady(ctx context.Context, c client.Client, t *testing.T, revision int64) {
 	t.Helper()
 	installation := getWorkflowInstallation(ctx, c, t)
@@ -943,6 +1037,7 @@ func lifecycleRequireReady(ctx context.Context, c client.Client, t *testing.T, r
 		t.Fatalf("status.appliedRevision = %d found=%v err=%v, want %d", got, found, err, revision)
 	}
 	requireSettledReconciliation(t, installation, workflowNamespace, revision)
+	lifecycleRequireNoUpgrade(t, installation)
 	if version, _, _ := unstructured.NestedString(installation.Object, "status", "currentVersion"); version != workflowBundle().Version {
 		t.Fatalf("status.currentVersion = %q, want %q", version, workflowBundle().Version)
 	}

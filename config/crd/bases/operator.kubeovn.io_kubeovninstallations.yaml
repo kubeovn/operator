@@ -179,7 +179,7 @@ spec:
                               minimum: 0
                     image:
                       type: object
-                      description: Component image locations and pull settings. The Operator release supplies the image digests.
+                      description: Component image locations and pull settings. The Operator uses the target Kube-OVN version as the main and NAT gateway image tag. The amd64 DPDK tag adds the -dpdk-x86 suffix.
                       properties:
                         registry:
                           type: string
@@ -1062,7 +1062,7 @@ spec:
                           properties:
                             enabled:
                               type: boolean
-                              description: Enable hybrid DPDK.
+                              description: Enable hybrid DPDK. The userspace datapath requires amd64 Nodes.
                             hugepageSizeType:
                               type: string
                               description: 'Kubernetes huge page resource name, for example hugepages-2Mi.'
@@ -2237,18 +2237,22 @@ spec:
                           description: Log directory.
                 upgrade:
                   type: object
-                  description: Controls for Helm adoption and managed transitions to the component release bundled with the Operator.
+                  description: Controls for Helm adoption and managed Kube-OVN version changes.
                   default: {}
                   properties:
                     paused:
                       type: boolean
-                      description: Hold Helm takeover, including same-version conversion, and component release transitions before they start or at the next safe checkpoint. Import, preview, observation and eligible changes on the running release can continue in Managed. Fresh bootstrap and the Operator Deployment are outside this pause.
+                      description: Hold Helm takeover, including same-version conversion, and managed Kube-OVN upgrades and downgrades before they start or at the next safe checkpoint. A pending version change defers configuration writes until resumed. With no version change, normal managed reconciliation continues. Import, preview, observation, fresh bootstrap and the Operator Deployment are outside this pause.
+                      default: false
+                    allowDowngrade:
+                      type: boolean
+                      description: Allow the running Operator to deploy a Kube-OVN version lower than the last committed version. The pause policy still applies. This setting does not permit downgrades during Helm adoption or restore database state.
                       default: false
             status:
               type: object
               description: Observed lifecycle state, component readiness and database membership. A failed rollout check updates status and preserves the requested target. Authoritative reconciliation state is stored in status.reconciliation; cross-resource writes such as Member replacement checkpoints and the Installation status commit are not atomic.
               x-kubernetes-validations:
-                - rule: "!has(self.adoption) || !has(self.adoption.phase) || self.adoption.phase != 'Adopted' || (has(self.adoption.lastCheckpoint) && self.adoption.lastCheckpoint == 'Committed' && has(self.adoption.detectedVersion) && has(self.adoption.targetVersion) && has(self.adoption.sourceImageDigest) && has(self.adoption.targetImageDigest) && has(self.adoption.sharedReplicasTarget) && self.adoption.sharedReplicasTarget == 0 && has(self.adoption.configImport) && has(self.adoption.configImport.helmRevision) && has(self.appliedRevision) && has(self.templateRevision) && has(self.imageDigest) && has(self.central) && has(self.central.replicas) && has(self.adoption.completedMembers) && size(self.adoption.completedMembers) == self.central.replicas && (self.central.replicas == 3 || 'central-0' in self.adoption.completedMembers) && has(self.central.layout) && self.central.layout == 'PerMember' && has(self.central.topologyRevision) && has(self.currentVersion) && has(self.appliedConfigHash))"
+                - rule: "!has(self.adoption) || !has(self.adoption.phase) || self.adoption.phase != 'Adopted' || (has(self.adoption.lastCheckpoint) && self.adoption.lastCheckpoint == 'Committed' && has(self.adoption.detectedVersion) && has(self.adoption.targetVersion) && has(self.adoption.sharedReplicasTarget) && self.adoption.sharedReplicasTarget == 0 && has(self.adoption.configImport) && has(self.adoption.configImport.helmRevision) && has(self.appliedRevision) && has(self.central) && has(self.central.replicas) && has(self.adoption.completedMembers) && size(self.adoption.completedMembers) == self.central.replicas && (self.central.replicas == 3 || 'central-0' in self.adoption.completedMembers) && has(self.central.layout) && self.central.layout == 'PerMember' && has(self.central.topologyRevision) && has(self.currentVersion) && has(self.appliedConfigHash))"
                   message: Adopted requires successful import, committed conversion of every original member, a retired shared workload and a verified native configuration.
                   fieldPath: .adoption.phase
               properties:
@@ -2291,33 +2295,22 @@ spec:
                           description: SHA-256 hex digest of the verified applied configuration.
                         bundle:
                           type: object
-                          description: Component release bundle captured in the applied snapshot.
+                          description: Kube-OVN version and compatibility settings captured in the applied snapshot.
                           properties: &releaseBundleProperties
                             operatorVersion:
                               type: string
-                              description: Operator release version that produced the bundle.
+                              description: Operator version that packaged the release manifest.
                             version:
                               type: string
-                              description: Kube-OVN component version of the bundle.
-                            templateRevision:
-                              type: string
-                              description: Revision of the bundled resource templates.
-                            profileID:
-                              type: string
-                              description: Release profile identifier of the bundle.
-                            digests:
-                              type: object
-                              description: Component image digests keyed by kubeovn, natGw and dpdk.
-                              additionalProperties:
-                                type: string
+                              description: Kube-OVN version used as the base image tag.
                             architectures:
                               type: array
-                              description: Node architectures supported by the bundle.
+                              description: Node architectures supported by this Kube-OVN release.
                               items:
                                 type: string
                             upgradeFrom:
                               type: array
-                              description: Exact Operator-managed releases admitted for an upgrade to this bundle.
+                              description: Exact previously managed Kube-OVN versions admitted for a forward upgrade. Same-version reconciliation and explicitly allowed downgrades do not require an entry.
                               items:
                                 type: string
                             minimumAdoptVersion:
@@ -2400,6 +2393,11 @@ spec:
                           uid:
                             type: string
                             description: Kubernetes metadata.uid verified for the tracked resource.
+                          rolloutGeneration:
+                            type: integer
+                            format: int64
+                            minimum: 1
+                            description: Deployment or DaemonSet metadata.generation confirmed for this UID while the Operator waits for its rollout to settle.
                           managed:
                             type: string
                             description: Base64-encoded gzip JSON of the last rendered managed fields. Secret material is never stored.
@@ -2500,7 +2498,7 @@ spec:
                       x-kubernetes-preserve-unknown-fields: true
                     release:
                       type: object
-                      description: Component release target being transitioned, absent when no release transition is active.
+                      description: Target of a managed Kube-OVN version change, absent when no transition is active.
                       properties: *releaseBundleProperties
                     lastAdoption:
                       type: object
@@ -2579,16 +2577,13 @@ spec:
                               description: Component version observed on the Helm source.
                             targetVersion:
                               type: string
-                              description: Component version of the evaluated target bundle.
+                              description: Target Kube-OVN version evaluated for adoption.
                             versionChanged:
                               type: boolean
                               description: Whether the evaluated target version differs from the source version.
                             sourceImageDigest:
                               type: string
-                              description: Image digest observed for the source component image.
-                            targetImageDigest:
-                              type: string
-                              description: Image digest supplied by the evaluated target bundle.
+                              description: Registry digest of the Helm source image when a single digest can be verified.
                             sourceImages:
                               type: object
                               description: Source image references keyed by component name.
@@ -2832,12 +2827,8 @@ spec:
                         plan: *adoptionPlan
                     upgrade:
                       type: object
-                      description: Scoped managed update reconciliation state.
+                      description: Reconciliation state of managed Kube-OVN upgrades and downgrades.
                       properties:
-                        releaseConfig:
-                          type: object
-                          description: Configuration snapshot captured when the release transition started. Dynamic lower-camel values are preserved.
-                          x-kubernetes-preserve-unknown-fields: true
                         versionPin:
                           type: object
                           description: Recorded OVS version pin values keyed by Node name.
@@ -2850,21 +2841,12 @@ spec:
                             attemptId:
                               type: string
                               description: Stable identity of the completed upgrade attempt.
-                            releaseProfileId:
-                              type: string
-                              description: Release profile identifier of the completed upgrade.
                             fromVersion:
                               type: string
                               description: Component version before the completed upgrade.
                             toVersion:
                               type: string
                               description: Component version after the completed upgrade.
-                            sourceImageDigest:
-                              type: string
-                              description: Component image digest before the completed upgrade.
-                            targetImageDigest:
-                              type: string
-                              description: Component image digest after the completed upgrade.
                             phase:
                               type: string
                               description: Final phase recorded for the upgrade.
@@ -2970,10 +2952,6 @@ spec:
                   type: string
                   minLength: 1
                   description: Kube-OVN component version supplied by the running Operator release. It can differ from the last verified currentVersion while blocked, paused or rolling out.
-                desiredTemplateRevision:
-                  type: string
-                  minLength: 1
-                  description: Revision of the resource templates bundled with the running Operator release. Compare with templateRevision to identify an unapplied release change even when the component version is the same.
                 currentVersion:
                   type: string
                   description: Last verified Kube-OVN component version. Absent before the first commit. Keeps its verified value until a version transition commits.
@@ -2982,14 +2960,6 @@ spec:
                   description: Monotonic revision of the verified applied configuration for this Installation UID.
                   minimum: 1
                   format: int64
-                templateRevision:
-                  type: string
-                  description: Revision of the committed Operator resource templates.
-                  minLength: 1
-                imageDigest:
-                  type: string
-                  description: Immutable Kube-OVN component image digest recorded in the verified applied snapshot.
-                  pattern: ^sha256:[a-f0-9]{64}$
                 bootstrap:
                   type: object
                   description: Active or most recent fresh-installation attempt and observed progress.
@@ -2997,9 +2967,6 @@ spec:
                     attemptId:
                       type: string
                       description: Stable installation attempt identity used to fence writes and recover durable reconciliation state from status.reconciliation.
-                    releaseProfileId:
-                      type: string
-                      description: Profile for the currently evaluated installation target.
                     inputHash:
                       type: string
                       description: SHA-256 of the latest normalized installation inputs and the existing Central bindings.
@@ -3085,11 +3052,7 @@ spec:
                     sourceImageDigest:
                       type: string
                       pattern: ^sha256:[a-f0-9]{64}$
-                      description: Verified Kube-OVN image digest of the Helm source before any transition.
-                    targetImageDigest:
-                      type: string
-                      pattern: ^sha256:[a-f0-9]{64}$
-                      description: Image digest for the current adoption target. After adoption this records the digest verified at commit.
+                      description: Registry digest of the original Helm source image. Omitted when no single digest can be verified.
                     observedGeneration:
                       type: integer
                       format: int64
@@ -3196,34 +3159,22 @@ spec:
                       description: RFC 3339 timestamp of the most recent completed certificate rotation.
                 upgrade:
                   type: object
-                  description: Current or last managed update of version and configuration. A newer eligible target replaces an unfinished one.
+                  description: Current or last managed Kube-OVN upgrade or downgrade. Same-version configuration and template changes reconcile without starting a version change.
                   properties:
                     attemptId:
                       type: string
-                      description: Identifier correlating update progress and verified effects across reconciliations. The target depends on both the current release artifacts and the evaluated Installation generation.
-                    releaseProfileId:
-                      type: string
-                      description: Qualified installed release profile for configuration-only changes or qualified transition profile for a component release change.
+                      description: Identifier correlating upgrade progress and verified effects across reconciliations.
                     fromVersion:
                       type: string
-                      description: Committed Kube-OVN version before this update.
+                      description: Committed Kube-OVN version before this transition.
                     toVersion:
                       type: string
-                      description: Kube-OVN version of the effective update target. Equal to fromVersion for configuration-only changes or template revisions with the same component version.
-                    sourceImageDigest:
-                      type: string
-                      description: Approved source Kube-OVN OCI image digest observed when the upgrade began.
-                      pattern: ^sha256:[a-f0-9]{64}$
-                    targetImageDigest:
-                      type: string
-                      description: Qualified Kube-OVN OCI image digest of the effective release under evaluation.
-                      pattern: ^sha256:[a-f0-9]{64}$
+                      description: Target Kube-OVN version of this transition.
                     phase:
                       type: string
-                      description: Current update activity or result. A no-op preserves Idle or Completed. Completed records the latest verified update and its completedTime. During a paused component release transition this record retains its release checkpoint while eligible configuration corrections continue.
+                      description: Current activity or result. Completed records the latest verified version change and its completedTime. A paused transition retains its checkpoint.
                       enum:
                         - Idle
-                        - Rendering
                         - VersionPinning
                         - CentralUpgrade
                         - ApplyingComponents
@@ -3244,14 +3195,13 @@ spec:
                           type: string
                           description: Stage currently active, paused, or blocked by a failure.
                           enum:
-                            - Rendering
                             - VersionPinning
                             - CentralUpgrade
                             - ApplyingComponents
                             - PostVerification
                         step:
                           type: string
-                          description: Stable substep identifier from the active release profile sequence.
+                          description: Stable identifier for the current upgrade step.
                         state:
                           type: string
                           description: Indicates whether the current substep intent is recorded or its result has been confirmed.

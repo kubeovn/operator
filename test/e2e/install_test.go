@@ -444,9 +444,7 @@ func installE2EAssertReconciliation(in *operatorv1.KubeOVNInstallation, reconcil
 	gomega.ExpectWithOffset(1, reconciliation.Applied.TopologyRevision).To(gomega.Equal(*in.Status.Central.TopologyRevision))
 	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.Version).To(gomega.Equal(*in.Status.CurrentVersion))
 	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.OperatorVersion).NotTo(gomega.BeEmpty())
-	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.TemplateRevision).NotTo(gomega.BeEmpty())
-	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.ProfileID).NotTo(gomega.BeEmpty())
-	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.Digests).NotTo(gomega.BeEmpty())
+	gomega.ExpectWithOffset(1, reconciliation.Applied.Bundle.Architectures).NotTo(gomega.BeEmpty())
 	gomega.ExpectWithOffset(1, reconciliation.Applied.Bindings).To(gomega.HaveLen(replicas))
 	gomega.ExpectWithOffset(1, reconciliation.Bindings).To(gomega.HaveLen(replicas))
 	for slot := range replicas {

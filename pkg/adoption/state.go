@@ -34,7 +34,6 @@ const (
 	checkpointVerifyingLayout     = "VerifyingLayout"
 	checkpointRetiringShared      = "RetiringSharedDeployment"
 	checkpointFinalVerification   = "FinalVerification"
-	checkpointCommitted           = "Committed"
 	sharedDeploymentName          = "ovn-central"
 	adoptionPlan                  = "plan"
 	adoptionPlanHash              = "planHash"
@@ -301,7 +300,6 @@ func syncAdoptionStatus(p *model.Pass) {
 	copyStatusString(status, state, "phase")
 	copyStatusString(status, state, "targetVersion")
 	copyStatusString(status, state, "sourceImageDigest")
-	copyStatusString(status, state, "targetImageDigest")
 	copyStatusString(status, state, "reason")
 	copyStatusString(status, state, "lastCheckpoint")
 	copyStatusString(status, state, "currentMember")
@@ -317,7 +315,7 @@ func syncAdoptionStatus(p *model.Pass) {
 	// Preserve the journal while withholding a preview that the current target cannot publish.
 	preTransferWithheld := (mapString(state, "reason") == "UnsupportedReleaseProfile" ||
 		mapString(state, "reason") == "InvalidConfiguration") &&
-		!transferStarted(p) && !mapBool(state, adoptionNetworkWriteStarted)
+		!transferStarted(p)
 	if planHash := mapString(state, adoptionPlanHash); planHash != "" &&
 		len(nestedMap(state, adoptionPlan)) > 0 && !preTransferWithheld {
 		status[adoptionPlanHash] = planHash

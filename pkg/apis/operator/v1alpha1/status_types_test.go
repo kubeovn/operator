@@ -46,9 +46,6 @@ func testReconciliationStatus() *ReconciliationStatus {
 			Bundle: &ReleaseBundle{
 				OperatorVersion:     "1.0.0",
 				Version:             "v1.18.0",
-				TemplateRevision:    "rev-2",
-				ProfileID:           "profile-1",
-				Digests:             map[string]string{"kubeovn": "sha256:" + strings.Repeat("b", 64)},
 				Architectures:       []string{"amd64", "arm64"},
 				UpgradeFrom:         []string{"v1.16.23"},
 				MinimumAdoptVersion: "v1.16.23",
@@ -84,13 +81,14 @@ func testReconciliationStatus() *ReconciliationStatus {
 		}},
 		Inventory: map[string]InventoryEntry{
 			"Deployment/kube-ovn/ovn-central1": {
-				APIVersion: "apps/v1",
-				Kind:       "Deployment",
-				Namespace:  "kube-ovn",
-				Name:       "ovn-central1",
-				UID:        types.UID("deployment-uid"),
-				Managed:    []byte("compressed-managed-fields"),
-				Retain:     true,
+				APIVersion:        "apps/v1",
+				Kind:              "Deployment",
+				Namespace:         "kube-ovn",
+				Name:              "ovn-central1",
+				UID:               types.UID("deployment-uid"),
+				RolloutGeneration: 7,
+				Managed:           []byte("compressed-managed-fields"),
+				Retain:            true,
 			},
 		},
 		Pending: &PendingIntent{
@@ -132,7 +130,7 @@ func testReconciliationStatus() *ReconciliationStatus {
 			Digest: strings.Repeat("d", 64),
 		},
 		Inputs:       JSONObject{"central": map[string]any{"replicas": int64(3)}},
-		Release:      &ReleaseBundle{Version: "v1.18.0", ProfileID: "profile-1"},
+		Release:      &ReleaseBundle{Version: "v1.18.0"},
 		LastAdoption: JSONObject{"releaseName": "network", "helmRevision": int64(7)},
 		Bootstrap: &BootstrapState{
 			Phase:           ptr("Completed"),
@@ -147,19 +145,11 @@ func testReconciliationStatus() *ReconciliationStatus {
 			"plan":                testStructuredAdoptionPlan(),
 		},
 		Upgrade: &UpgradeState{
-			ReleaseConfig: JSONObject{
-				"central":      map[string]any{"replicas": int64(3)},
-				"largeInteger": int64(9007199254740993),
-				"list":         []any{"first", int64(2), map[string]any{"nestedFlag": false}},
-			},
 			VersionPin: map[string]string{"node-a": "", "node-b": "false"},
 			Completed: &UpgradeStatus{
 				AttemptID:          ptr("upgrade-1"),
-				ReleaseProfileID:   ptr("profile-2"),
 				FromVersion:        ptr("v1.16.23"),
 				ToVersion:          ptr("v1.18.0"),
-				SourceImageDigest:  ptr("sha256:" + strings.Repeat("1", 64)),
-				TargetImageDigest:  ptr("sha256:" + strings.Repeat("2", 64)),
 				Phase:              ptr(UpgradePhaseCompleted),
 				Checkpoint:         &UpgradeCheckpoint{Stage: UpgradeStagePostVerification, Step: "done", State: UpgradeCheckpointStateApplied, Target: ptr("v1.18.0"), Observation: ptr("observed")},
 				ObservedGeneration: ptr(int64(3)),
@@ -276,7 +266,6 @@ func testStructuredAdoptionPlan() map[string]any {
 		"targetVersion":     "v1.18.0",
 		"versionChanged":    true,
 		"sourceImageDigest": "sha256:" + strings.Repeat("c", 64),
-		"targetImageDigest": "sha256:" + strings.Repeat("d", 64),
 		"sourceImages":      map[string]any{"kubeovn": "registry.example/kube-ovn:v1.16.23"},
 		"targetImages":      map[string]any{"kubeovn": "registry.example/kube-ovn:v1.18.0"},
 		"imageChanges": []any{map[string]any{
@@ -573,8 +562,6 @@ func TestStatusDeepCopyIsolation(t *testing.T) {
 	original.Adoption["pendingPodPatch"] = "changed"
 	original.Adoption["plan"].(map[string]any)["config"].(map[string]any)["largeInteger"] = int64(9)
 	original.Adoption["plan"].(map[string]any)["config"].(map[string]any)["central"].(map[string]any)["replicas"] = int64(9)
-	original.Upgrade.ReleaseConfig["largeInteger"] = int64(9)
-	original.Upgrade.ReleaseConfig["central"].(map[string]any)["replicas"] = int64(9)
 	original.Upgrade.VersionPin["node-a"] = "changed"
 	*original.Upgrade.Completed.Reason = "changed"
 	original.Upgrade.Completed.Checkpoint.Step = "changed"
@@ -622,10 +609,6 @@ func TestStatusDeepCopyIsolation(t *testing.T) {
 		*cp.Overrides["node-a"].Value != "eth1" ||
 		*cp.Overrides["node-a"].PendingValue != "eth0" {
 		t.Fatal("copy shares scoped lifecycle state")
-	}
-	if cp.Upgrade.ReleaseConfig["largeInteger"] != int64(9007199254740993) ||
-		cp.Upgrade.ReleaseConfig["central"].(map[string]any)["replicas"] != int64(3) {
-		t.Fatal("copy shares upgrade releaseConfig")
 	}
 	if *cp.Upgrade.Completed.Reason != "Upgraded" || cp.Upgrade.Completed.Checkpoint.Step != "done" {
 		t.Fatal("copy shares upgrade completed status")
@@ -813,7 +796,6 @@ func assertAdoptionPlanSchema(t *testing.T, plan apiextensionsv1.JSONSchemaProps
 		"targetVersion":     "string",
 		"versionChanged":    "boolean",
 		"sourceImageDigest": "string",
-		"targetImageDigest": "string",
 		"sourceImages":      "object",
 		"targetImages":      "object",
 		"imageChanges":      "array",
@@ -936,6 +918,10 @@ func TestCRDStatusSchemasMatchTypes(t *testing.T) {
 		}
 	}
 	verifySchema(t, "status.reconciliation", reconciliation, reflect.TypeFor[ReconciliationStatus]())
+	rollout := reconciliation.Properties["inventory"].AdditionalProperties.Schema.Properties["rolloutGeneration"]
+	if rollout.Type != "integer" || rollout.Format != "int64" || rollout.Minimum == nil || *rollout.Minimum != 1 {
+		t.Fatalf("inventory rolloutGeneration must be a positive int64: %#v", rollout)
+	}
 	adoptionPending, ok := reconciliation.Properties["adoptionPending"]
 	if !ok {
 		t.Fatal("status.reconciliation schema lacks adoptionPending")
@@ -1078,10 +1064,6 @@ func TestCRDStatusSchemasMatchTypes(t *testing.T) {
 	if upgrade.Type != "object" || upgrade.XPreserveUnknownFields != nil {
 		t.Fatalf("status.reconciliation.upgrade must be a fixed object: %#v", upgrade)
 	}
-	releaseConfig := upgrade.Properties["releaseConfig"]
-	if releaseConfig.XPreserveUnknownFields == nil || !*releaseConfig.XPreserveUnknownFields {
-		t.Fatalf("upgrade.releaseConfig must preserve dynamic configuration: %#v", releaseConfig)
-	}
 	if pin := upgrade.Properties["versionPin"]; pin.Type != "object" ||
 		pin.AdditionalProperties == nil || pin.AdditionalProperties.Schema == nil ||
 		pin.AdditionalProperties.Schema.Type != "string" {
@@ -1089,7 +1071,7 @@ func TestCRDStatusSchemasMatchTypes(t *testing.T) {
 	}
 	completed := upgrade.Properties["completed"]
 	if completed.Type != "object" || completed.XPreserveUnknownFields != nil ||
-		len(completed.Properties) != 13 {
+		len(completed.Properties) != 10 {
 		t.Fatalf("upgrade.completed must describe the upgrade status snapshot: %#v", completed)
 	}
 	if checkpointStatus, ok := completed.Properties["checkpoint"]; !ok ||
@@ -1407,7 +1389,6 @@ func testStructuredAdoptionPlanEmptyValues() map[string]any {
 		"targetVersion":     "",
 		"versionChanged":    false,
 		"sourceImageDigest": "",
-		"targetImageDigest": "",
 		"sourceImages":      map[string]any{},
 		"targetImages":      map[string]any{},
 		"imageChanges": []any{map[string]any{
@@ -1506,14 +1487,10 @@ func TestNarrowedStatusSchemasPreserveEmptyValues(t *testing.T) {
 					},
 				},
 				"upgrade": map[string]any{
-					"releaseConfig": map[string]any{
-						"central":   map[string]any{"replicas": int64(3)},
-						"emptyText": "", "emptyList": []any{}, "emptyObject": map[string]any{},
-					},
 					"versionPin": map[string]any{"node-a": "", "node-b": "false"},
 					"completed": map[string]any{
-						"attemptId": "", "releaseProfileId": "", "fromVersion": "", "toVersion": "",
-						"sourceImageDigest": "", "targetImageDigest": "", "phase": "",
+						"attemptId": "", "fromVersion": "", "toVersion": "",
+						"phase": "",
 						"checkpoint": map[string]any{
 							"stage": "", "step": "", "state": "", "target": "", "observation": "",
 						},
@@ -1569,11 +1546,10 @@ func TestNarrowedStatusTypedRoundTripPreservesKeys(t *testing.T) {
 			"worker-01": map[string]any{"uid": "", "value": "", "pendingUID": "", "pendingValue": ""},
 		},
 		"upgrade": map[string]any{
-			"releaseConfig": map[string]any{},
-			"versionPin":    map[string]any{"node-a": ""},
+			"versionPin": map[string]any{"node-a": ""},
 			"completed": map[string]any{
-				"attemptId": "", "releaseProfileId": "", "fromVersion": "", "toVersion": "",
-				"sourceImageDigest": "", "targetImageDigest": "", "phase": "",
+				"attemptId": "", "fromVersion": "", "toVersion": "",
+				"phase": "",
 				"checkpoint": map[string]any{
 					"stage": "", "step": "", "state": "", "target": "", "observation": "",
 				},
@@ -1639,9 +1615,8 @@ func TestNarrowedStatusSchemasPruneUnknownFields(t *testing.T) {
 					"node-a": map[string]any{"uid": "node-a-uid", "value": "eth1", "unknown": true},
 				},
 				"upgrade": map[string]any{
-					"releaseConfig": map[string]any{"dynamicKey": "keep"},
-					"versionPin":    map[string]any{"node-a": ""},
-					"unknown":       true,
+					"versionPin": map[string]any{"node-a": ""},
+					"unknown":    true,
 				},
 				"adoption": map[string]any{
 					"dynamicSibling": map[string]any{"keep": true},
@@ -1684,9 +1659,6 @@ func TestNarrowedStatusSchemasPruneUnknownFields(t *testing.T) {
 	upgrade := reconciliation["upgrade"].(map[string]any)
 	if _, exists := upgrade["unknown"]; exists {
 		t.Fatal("upgrade unknown key was not pruned")
-	}
-	if upgrade["releaseConfig"].(map[string]any)["dynamicKey"] != "keep" {
-		t.Fatal("upgrade.releaseConfig dynamic value was pruned")
 	}
 	if reconciliation["inputs"].(map[string]any)["dynamicKey"] != "keep" {
 		t.Fatal("inputs dynamic value was pruned")

@@ -16,6 +16,7 @@ import (
 	api "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 	"github.com/kubeovn/kube-ovn-operator/pkg/config"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
+	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
 
 // Components renders only the non-Central workloads. The caller allocates the
@@ -120,6 +121,9 @@ func newComponentRenderer(in model.RenderInput) (*componentRenderer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := release.ValidateDPDK(in.Config, nil); err != nil {
+		return nil, err
+	}
 	for _, name := range stopped {
 		in.Config[name].(map[string]any)["replicas"] = int64(0)
 	}
@@ -199,16 +203,14 @@ func (r *componentRenderer) workload(section, asset string) (client.Object, erro
 	// The writer restores each adopted object's full recorded selector. Keep
 	// both conventions on the template for legacy and v2 Service backends.
 	maps.Copy(template.Labels, selector.MatchLabels)
-	if err := r.placement(template, &opts, asset); err != nil {
-		return nil, err
-	}
-	if err := r.containers(&template.Spec, &opts, asset); err != nil {
+	r.placement(template, &opts, asset)
+	if err := r.containers(template, &opts, asset); err != nil {
 		return nil, err
 	}
 	return obj, nil
 }
 
-func (r *componentRenderer) placement(template *corev1.PodTemplateSpec, opts *componentPodSettings, asset string) error {
+func (r *componentRenderer) placement(template *corev1.PodTemplateSpec, opts *componentPodSettings, asset string) {
 	pod := &template.Spec
 	maps.Copy(template.Labels, opts.PodLabels)
 	template.Annotations = opts.PodAnnotations
@@ -249,19 +251,19 @@ func (r *componentRenderer) placement(template *corev1.PodTemplateSpec, opts *co
 	}
 
 	if *r.cfg.OVSOvn.DPDKHybrid.Enabled && (asset == componentOVSAsset || asset == componentOVSDPDKAsset) {
-		return componentDatapathPlacement(pod, asset == componentOVSDPDKAsset)
+		componentDatapathPlacement(pod, asset == componentOVSDPDKAsset)
 	}
-	return nil
 }
 
-func componentDatapathPlacement(pod *corev1.PodSpec, dpdk bool) error {
+func componentDatapathPlacement(pod *corev1.PodSpec, dpdk bool) {
 	const label = "ovn.kubernetes.io/ovs_dp_type"
-	if selected, ok := pod.NodeSelector[label]; ok && (selected == "userspace") != dpdk {
-		return fmt.Errorf("ovsOvn.nodeSelector.%s conflicts with hybrid datapath placement", label)
-	}
 	if dpdk {
+		if pod.NodeSelector == nil {
+			pod.NodeSelector = make(map[string]string)
+		}
 		pod.NodeSelector[label] = "userspace"
-		return nil
+		pod.NodeSelector[corev1.LabelArchStable] = "amd64"
+		return
 	}
 	// Required terms are ORed. Exclude userspace nodes in every kernel term
 	// so the two DaemonSets never start OVS on the same host.
@@ -281,5 +283,4 @@ func componentDatapathPlacement(pod *corev1.PodSpec, dpdk bool) error {
 			Key: label, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"userspace"},
 		})
 	}
-	return nil
 }

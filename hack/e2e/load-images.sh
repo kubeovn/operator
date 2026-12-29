@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A local tag does not satisfy an unrelated bundle digest.
+# Preload images under the exact registry, repository and tag used by the workloads.
 set -euo pipefail
 set -f
 

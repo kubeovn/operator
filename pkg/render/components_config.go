@@ -397,21 +397,3 @@ func componentPullPolicy(config map[string]any) (corev1.PullPolicy, error) {
 	}
 	return corev1.PullPolicy(policy), nil
 }
-
-func componentPullSecrets(in model.RenderInput, account string) ([]corev1.LocalObjectReference, error) {
-	if in.AccountPullSecrets[account] {
-		return nil, nil
-	}
-	names, found, err := componentStringListAt(in.Config, "image", "pullSecrets")
-	if err != nil || !found || len(names) == 0 {
-		return nil, err
-	}
-	secrets := make([]corev1.LocalObjectReference, 0, len(names))
-	for index, name := range names {
-		if strings.TrimSpace(name) == "" {
-			return nil, fmt.Errorf("image.pullSecrets[%d] must not be empty", index)
-		}
-		secrets = append(secrets, corev1.LocalObjectReference{Name: name})
-	}
-	return secrets, nil
-}

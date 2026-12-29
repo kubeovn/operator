@@ -1588,9 +1588,6 @@ func populateStatusTestState(t *testing.T, state *model.State) {
 	state.Release = &model.Bundle{
 		OperatorVersion:     "1.0.0",
 		Version:             "1.16.23",
-		TemplateRevision:    "rev-1",
-		ProfileID:           "profile",
-		Digests:             map[string]string{"kubeovn": "sha256:abc"},
 		Architectures:       []string{"amd64", "arm64"},
 		UpgradeFrom:         []string{"v1.16.22"},
 		MinimumAdoptVersion: "v1.16.23",

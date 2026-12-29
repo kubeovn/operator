@@ -94,7 +94,7 @@ func TestRun(t *testing.T) {
 		if called {
 			t.Fatal("syntax-only mode invoked the schema helper")
 		}
-		if stdout.String() != "Operator v0.1.0, Kube-OVN v1.18.0, profile test-profile\n" || stderr.Len() != 0 {
+		if stdout.String() != "Operator v0.1.0, Kube-OVN v1.18.0\n" || stderr.Len() != 0 {
 			t.Fatalf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
 		}
 	})
@@ -114,7 +114,7 @@ func TestRun(t *testing.T) {
 		if called || stderr.Len() != 0 {
 			t.Fatalf("called = %t, stderr = %q", called, stderr.String())
 		}
-		if stdout.String() != "Operator v0.1.0, Kube-OVN dev, profile test-profile\n" {
+		if stdout.String() != "Operator v0.1.0, Kube-OVN dev\n" {
 			t.Fatalf("stdout = %q", stdout.String())
 		}
 	})
@@ -187,15 +187,8 @@ func TestRun(t *testing.T) {
 func writeTestRelease(t *testing.T, version string, upgradeFrom []string, minimumAdoptVersion string) string {
 	t.Helper()
 	raw, err := json.Marshal(model.Bundle{
-		OperatorVersion:  "v0.1.0",
-		Version:          version,
-		TemplateRevision: "rev-test",
-		ProfileID:        "test-profile",
-		Digests: map[string]string{
-			"kubeovn": "sha256:" + strings.Repeat("a", 64),
-			"natGw":   "sha256:" + strings.Repeat("b", 64),
-			"dpdk":    "sha256:" + strings.Repeat("c", 64),
-		},
+		OperatorVersion:     "v0.1.0",
+		Version:             version,
 		Architectures:       []string{"amd64"},
 		UpgradeFrom:         upgradeFrom,
 		MinimumAdoptVersion: minimumAdoptVersion,

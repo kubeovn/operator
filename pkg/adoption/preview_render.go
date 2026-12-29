@@ -65,7 +65,7 @@ func renderPreviewTargets(input model.RenderInput) (map[string]client.Object, er
 	}
 	objects = append(objects, services...)
 	for slot := range input.Bindings {
-		deployment, err := renderCentral(input, slot, 0)
+		deployment, err := render.Central(input, slot, 0)
 		if err != nil {
 			return nil, fmt.Errorf("render adoption preview %s: %w", model.CentralName(slot), err)
 		}

@@ -508,7 +508,7 @@ func recoveryPointer(err error) *model.Result {
 
 func retiredCheckpoint(checkpoint string) bool {
 	switch checkpoint {
-	case checkpointRetiringShared, checkpointFinalVerification, checkpointCommitted:
+	case checkpointRetiringShared, checkpointFinalVerification:
 		return true
 	default:
 		return false

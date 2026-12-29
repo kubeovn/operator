@@ -111,9 +111,7 @@ var _ = ginkgo.Describe("Kube-OVN DaemonSet rollout", ginkgo.Label("rollout"), g
 		gomega.Expect(component.Ready).To(gomega.Equal(component.Desired))
 		gomega.Expect(component.ManualUpdateNodes).To(gomega.BeEmpty())
 		gomega.Expect(component.Hung).To(gomega.BeNil())
-		gomega.Expect(converged.Status.Upgrade).NotTo(gomega.BeNil())
-		gomega.Expect(converged.Status.Upgrade.Phase).NotTo(gomega.BeNil())
-		gomega.Expect(*converged.Status.Upgrade.Phase).To(gomega.Equal(operatorv1.UpgradePhaseCompleted))
+		gomega.Expect(converged.Status.Upgrade).To(gomega.Equal(ready.Status.Upgrade), "config-only rollout must preserve upgrade history")
 		gomega.Expect(rolloutAppliedRevision(converged)).To(gomega.BeNumerically(">", baselineRevision))
 	})
 
@@ -148,9 +146,7 @@ var _ = ginkgo.Describe("Kube-OVN DaemonSet rollout", ginkgo.Label("rollout"), g
 			fmt.Sprintf("%ds", firstTarget),
 		))
 		snapshot := rolloutWaitManualUpdate(ctx, namespace, firstTarget, expectedNodes, originalByNode)
-		gomega.Expect(snapshot.Status.Upgrade).NotTo(gomega.BeNil())
-		gomega.Expect(snapshot.Status.Upgrade.Phase).NotTo(gomega.BeNil())
-		gomega.Expect(*snapshot.Status.Upgrade.Phase).NotTo(gomega.Equal(operatorv1.UpgradePhaseFailed))
+		gomega.Expect(snapshot.Status.Upgrade).To(gomega.Equal(ready.Status.Upgrade), "config-only rollout must preserve upgrade history")
 
 		ginkgo.By("restarting the Operator and verifying the manual checkpoint remains pending")
 		restartOperator(ctx)
@@ -162,9 +158,7 @@ var _ = ginkgo.Describe("Kube-OVN DaemonSet rollout", ginkgo.Label("rollout"), g
 			fmt.Sprintf("%ds", secondTarget),
 		))
 		snapshot = rolloutWaitManualUpdate(ctx, namespace, secondTarget, expectedNodes, originalByNode)
-		gomega.Expect(snapshot.Status.Upgrade).NotTo(gomega.BeNil())
-		gomega.Expect(snapshot.Status.Upgrade.Phase).NotTo(gomega.BeNil())
-		gomega.Expect(*snapshot.Status.Upgrade.Phase).NotTo(gomega.Equal(operatorv1.UpgradePhaseFailed))
+		gomega.Expect(snapshot.Status.Upgrade).To(gomega.Equal(ready.Status.Upgrade), "config-only rollout must preserve upgrade history")
 
 		ginkgo.By("deleting the healthy old Pods to let the DaemonSet create the latest target")
 		ds, err := rolloutFetchPingerDaemonSet(ctx, namespace)
@@ -210,9 +204,7 @@ var _ = ginkgo.Describe("Kube-OVN DaemonSet rollout", ginkgo.Label("rollout"), g
 		gomega.Expect(component.ManualUpdateNodes).To(gomega.BeEmpty())
 		gomega.Expect(component.Hung).To(gomega.BeNil())
 		gomega.Expect(conditionStatus(converged, "Progressing")).To(gomega.Equal(metav1.ConditionFalse))
-		gomega.Expect(converged.Status.Upgrade).NotTo(gomega.BeNil())
-		gomega.Expect(converged.Status.Upgrade.Phase).NotTo(gomega.BeNil())
-		gomega.Expect(*converged.Status.Upgrade.Phase).To(gomega.Equal(operatorv1.UpgradePhaseCompleted))
+		gomega.Expect(converged.Status.Upgrade).To(gomega.Equal(ready.Status.Upgrade), "config-only rollout must preserve upgrade history")
 		gomega.Expect(rolloutAppliedRevision(converged)).To(gomega.BeNumerically(">", baselineRevision))
 
 		finalDS, err := rolloutFetchPingerDaemonSet(ctx, namespace)
@@ -261,9 +253,7 @@ var _ = ginkgo.Describe("Kube-OVN DaemonSet rollout", ginkgo.Label("rollout"), g
 			g.Expect(component).NotTo(gomega.BeNil())
 			g.Expect(component.Hung).NotTo(gomega.BeNil())
 			g.Expect(*component.Hung).To(gomega.BeTrue())
-			g.Expect(current.Status.Upgrade).NotTo(gomega.BeNil())
-			g.Expect(current.Status.Upgrade.Phase).NotTo(gomega.BeNil())
-			g.Expect(*current.Status.Upgrade.Phase).NotTo(gomega.Equal(operatorv1.UpgradePhaseCompleted))
+			g.Expect(current.Status.Upgrade).To(gomega.Equal(ready.Status.Upgrade), "config-only rollout must preserve upgrade history")
 			g.Expect(rolloutAppliedRevision(&current)).To(gomega.Equal(baselineRevision))
 		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 
@@ -285,9 +275,7 @@ var _ = ginkgo.Describe("Kube-OVN DaemonSet rollout", ginkgo.Label("rollout"), g
 		gomega.Expect(component).NotTo(gomega.BeNil())
 		gomega.Expect(component.Hung).To(gomega.BeNil())
 		gomega.Expect(component.Ready).To(gomega.Equal(component.Desired))
-		gomega.Expect(converged.Status.Upgrade).NotTo(gomega.BeNil())
-		gomega.Expect(converged.Status.Upgrade.Phase).NotTo(gomega.BeNil())
-		gomega.Expect(*converged.Status.Upgrade.Phase).To(gomega.Equal(operatorv1.UpgradePhaseCompleted))
+		gomega.Expect(converged.Status.Upgrade).To(gomega.Equal(ready.Status.Upgrade), "config-only rollout must preserve upgrade history")
 
 		ds, err := rolloutFetchPingerDaemonSet(ctx, namespace)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())

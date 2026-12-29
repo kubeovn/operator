@@ -63,14 +63,11 @@ type checkpoint struct {
 }
 
 type releaseWire struct {
-	OperatorVersion     string            `json:"operatorVersion,omitempty"`
-	Version             string            `json:"version,omitempty"`
-	TemplateRevision    string            `json:"templateRevision,omitempty"`
-	ProfileID           string            `json:"profileID,omitempty"`
-	Digests             map[string]string `json:"digests,omitempty"`
-	Architectures       []string          `json:"architectures,omitempty"`
-	UpgradeFrom         []string          `json:"upgradeFrom,omitempty"`
-	MinimumAdoptVersion string            `json:"minimumAdoptVersion,omitempty"`
+	OperatorVersion     string   `json:"operatorVersion,omitempty"`
+	Version             string   `json:"version,omitempty"`
+	Architectures       []string `json:"architectures,omitempty"`
+	UpgradeFrom         []string `json:"upgradeFrom,omitempty"`
+	MinimumAdoptVersion string   `json:"minimumAdoptVersion,omitempty"`
 }
 
 type snapshotWire struct {

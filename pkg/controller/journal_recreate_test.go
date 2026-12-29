@@ -88,7 +88,7 @@ func countJSONKey(value any, key string) int {
 func assertPublicAdoptionWhitelist(t *testing.T, adoption map[string]any) {
 	t.Helper()
 	allowed := map[string]bool{
-		"phase": true, "targetVersion": true, "sourceImageDigest": true, "targetImageDigest": true,
+		"phase": true, "targetVersion": true, "sourceImageDigest": true,
 		"observedGeneration": true, "reason": true, "lastCheckpoint": true, "sharedReplicasTarget": true,
 		"currentMember": true, "completedMembers": true, "detectedVersion": true, "driftSummary": true,
 		"message": true, "configImport": true, "planHash": true,
@@ -469,10 +469,9 @@ func TestStatusCheckpointMissingEvidenceRequiresRecovery(t *testing.T) {
 		{
 			name: "adoption plan hash",
 			status: map[string]any{
-				"observedGeneration":      int64(1),
-				"operatorVersion":         "v0.1.0",
-				"desiredVersion":          "v1.18.0",
-				"desiredTemplateRevision": "native-1",
+				"observedGeneration": int64(1),
+				"operatorVersion":    "v0.1.0",
+				"desiredVersion":     "v1.18.0",
 				"conditions": []any{map[string]any{
 					"type": "Progressing", "status": "False", "reason": "UnsupportedReleaseProfile", "message": "rejected",
 				}},
@@ -584,10 +583,9 @@ func TestDiagnosticStatusAllowsExplicitWithdrawal(t *testing.T) {
 		{
 			name: "rejected pre-transfer adoption",
 			status: map[string]any{
-				"observedGeneration":      int64(1),
-				"operatorVersion":         "v0.1.0",
-				"desiredVersion":          "v1.18.0",
-				"desiredTemplateRevision": "native-1",
+				"observedGeneration": int64(1),
+				"operatorVersion":    "v0.1.0",
+				"desiredVersion":     "v1.18.0",
 				"conditions": []any{map[string]any{
 					"type": "Degraded", "status": "True", "reason": "UnsupportedReleaseProfile", "message": "rejected",
 				}},
@@ -602,10 +600,9 @@ func TestDiagnosticStatusAllowsExplicitWithdrawal(t *testing.T) {
 		{
 			name: "failed import",
 			status: map[string]any{
-				"observedGeneration":      int64(1),
-				"operatorVersion":         "v0.1.0",
-				"desiredVersion":          "v1.18.0",
-				"desiredTemplateRevision": "native-1",
+				"observedGeneration": int64(1),
+				"operatorVersion":    "v0.1.0",
+				"desiredVersion":     "v1.18.0",
 				"conditions": []any{map[string]any{
 					"type": "Degraded", "status": "True", "reason": "ConfigImportFailed", "message": "release not found",
 				}},
@@ -618,10 +615,9 @@ func TestDiagnosticStatusAllowsExplicitWithdrawal(t *testing.T) {
 		{
 			name: "invalid fresh bootstrap",
 			status: map[string]any{
-				"observedGeneration":      int64(1),
-				"operatorVersion":         "v0.1.0",
-				"desiredVersion":          "v1.18.0",
-				"desiredTemplateRevision": "native-1",
+				"observedGeneration": int64(1),
+				"operatorVersion":    "v0.1.0",
+				"desiredVersion":     "v1.18.0",
 				"conditions": []any{map[string]any{
 					"type": "Degraded", "status": "True", "reason": "InvalidConfiguration", "message": "missing spec.config",
 				}},

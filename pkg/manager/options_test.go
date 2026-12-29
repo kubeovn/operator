@@ -51,18 +51,6 @@ func TestParseRunOptionsOverrides(t *testing.T) {
 	}
 }
 
-func TestLegacyBundleArgument(t *testing.T) {
-	for _, tt := range []struct{ path, want string }{
-		{"/etc/kube-ovn-operator/bundle.json", DefaultReleasePath},
-		{"/custom/bundle.json", "/custom/bundle.json"},
-	} {
-		opts, err := parseRunOptions([]string{"--bundle=" + tt.path}, &bytes.Buffer{}, func(string) string { return "ops" })
-		if err != nil || opts.ReleasePath != tt.want {
-			t.Errorf("--bundle=%s: ReleasePath = %q, err = %v, want %q", tt.path, opts.ReleasePath, err, tt.want)
-		}
-	}
-}
-
 func TestParseRunOptionsRejectsInvalidInput(t *testing.T) {
 	tests := []struct {
 		name string

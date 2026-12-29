@@ -18,13 +18,30 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
+	"github.com/kubeovn/kube-ovn-operator/pkg/journal"
 )
+
+func TestUpgradeE2EDowngradeRejectionFixture(t *testing.T) {
+	gomega.RegisterTestingT(t)
+	in := &operatorv1.KubeOVNInstallation{}
+	check := func() { upgradeE2ERequireDowngradeDisabled(in) }
+	check()
+	in.Spec.Upgrade = &operatorv1.UpgradeSpec{}
+	check()
+	allow := false
+	in.Spec.Upgrade.AllowDowngrade = &allow
+	check()
+	allow = true
+	if gomega.InterceptGomegaFailure(check) == nil {
+		t.Fatal("downgrade rejection fixture permits a real downgrade")
+	}
+}
 
 func TestUpgradeE2ERestoreControllerAnnotation(t *testing.T) {
 	const key, marker, other = upgradeE2EAnnotationKey, "test-marker", "example.com/other"
 	cases := []struct {
 		name     string
-		original *operatorv1.ControllerConfig
+		original map[string]any
 		live     map[string]any
 		want     map[string]any
 	}{
@@ -34,13 +51,13 @@ func TestUpgradeE2ERestoreControllerAnnotation(t *testing.T) {
 		},
 		{
 			name:     "remove an annotation map created by the test",
-			original: &operatorv1.ControllerConfig{},
+			original: map[string]any{},
 			live:     map[string]any{"workerNum": int64(4), "podAnnotations": map[string]any{key: marker}},
 			want:     map[string]any{"workerNum": int64(4)},
 		},
 		{
 			name:     "preserve an explicitly empty map",
-			original: &operatorv1.ControllerConfig{PodAnnotations: map[string]string{}},
+			original: map[string]any{"podAnnotations": map[string]any{}},
 			live:     map[string]any{"podAnnotations": map[string]any{key: marker}},
 			want:     map[string]any{"podAnnotations": map[string]any{}},
 		},
@@ -51,19 +68,19 @@ func TestUpgradeE2ERestoreControllerAnnotation(t *testing.T) {
 		},
 		{
 			name:     "preserve an unrelated annotation updated during the test",
-			original: &operatorv1.ControllerConfig{PodAnnotations: map[string]string{other: "original"}},
+			original: map[string]any{"podAnnotations": map[string]any{other: "original"}},
 			live:     map[string]any{"podAnnotations": map[string]any{key: marker, other: "updated"}},
 			want:     map[string]any{"podAnnotations": map[string]any{other: "updated"}},
 		},
 		{
 			name:     "restore a preexisting test key",
-			original: &operatorv1.ControllerConfig{PodAnnotations: map[string]string{key: "original"}},
+			original: map[string]any{"podAnnotations": map[string]any{key: "original"}},
 			live:     map[string]any{"podAnnotations": map[string]any{key: marker, other: "added"}},
 			want:     map[string]any{"podAnnotations": map[string]any{key: "original", other: "added"}},
 		},
 		{
 			name:     "preserve a test key overwritten by another writer",
-			original: &operatorv1.ControllerConfig{PodAnnotations: map[string]string{key: "original"}},
+			original: map[string]any{"podAnnotations": map[string]any{key: "original"}},
 			live:     map[string]any{"podAnnotations": map[string]any{key: "updated"}},
 			want:     map[string]any{"podAnnotations": map[string]any{key: "updated"}},
 		},
@@ -81,7 +98,13 @@ func TestUpgradeE2ERestoreControllerAnnotation(t *testing.T) {
 				t.Fatal(err)
 			}
 			base := current.DeepCopy()
-			changed, err := upgradeE2ERestoreControllerAnnotationValue(current, tc.original, marker)
+			original := &unstructured.Unstructured{Object: map[string]any{}}
+			if tc.original != nil {
+				if err := unstructured.SetNestedMap(original.Object, tc.original, "spec", "config", "controller"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed, err := upgradeE2ERestoreConfigValue(current, original, marker, "controller", "podAnnotations", key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -96,6 +119,34 @@ func TestUpgradeE2ERestoreControllerAnnotation(t *testing.T) {
 			got, found, err := unstructured.NestedMap(current.Object, "spec", "config", "controller")
 			if err != nil || found != (tc.want != nil) || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("controller = %#v (present %v, error %v), want %#v", got, found, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpgradeE2ERestoreOVSCPU(t *testing.T) {
+	field := []string{"ovsOvn", "resources", "requests", "cpu"}
+	path := append([]string{"spec", "config"}, field...)
+	for _, tc := range []struct {
+		name   string
+		config map[string]any
+	}{
+		{"omitted component", map[string]any{}},
+		{"explicit empty requests", map[string]any{"ovsOvn": map[string]any{"resources": map[string]any{"requests": map[string]any{}}}}},
+		{"existing request", map[string]any{"ovsOvn": map[string]any{"resources": map[string]any{"requests": map[string]any{"cpu": "350m", "memory": "256Mi"}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"config": tc.config}}}
+			current := baseline.DeepCopy()
+			if err := unstructured.SetNestedField(current.Object, "100m", path...); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := upgradeE2ERestoreConfigValue(current, baseline, "100m", field...)
+			if err != nil || !changed || !reflect.DeepEqual(current.Object, baseline.Object) {
+				t.Fatalf("restore changed=%v err=%v got=%v want=%v", changed, err, current.Object, baseline.Object)
+			}
+			if changed, err := upgradeE2ERestoreConfigValue(current, baseline, "100m", field...); err != nil || changed {
+				t.Fatalf("repeated restore changed=%v err=%v", changed, err)
 			}
 		})
 	}
@@ -182,6 +233,13 @@ func TestUpgradeE2EPingerAllocationRollout(t *testing.T) {
 	if err := upgradeE2ECompareRolloutNetwork(want, got, before, after); err != nil {
 		t.Fatal(err)
 	}
+	reconfigured, network := snapshot("new", "v1", "10.0.0.3")
+	pinger := reconfigured.daemonSets[rolloutPingerName]
+	pinger.template = &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"example.com/config": "new"}}}
+	reconfigured.daemonSets[rolloutPingerName] = pinger
+	if err := upgradeE2ECompareRolloutNetwork(want, network, before, reconfigured); err != nil {
+		t.Fatalf("same-version template rollout: %v", err)
+	}
 	if err := upgradeE2ECompareNetwork(want, got); err == nil {
 		t.Fatal("outside a rollout the original Pod allocation must still be required")
 	}
@@ -220,21 +278,130 @@ func TestUpgradeE2EPingerAllocationRollout(t *testing.T) {
 	}
 }
 
-func TestUpgradeE2EConvergedWorkloadDigest(t *testing.T) {
+func TestUpgradeE2EConvergedWorkloadTags(t *testing.T) {
 	gomega.RegisterTestingT(t)
 	const version = "v1.18.0"
-	snapshot := upgradeE2EWorkloadSnapshot{deployments: map[string]upgradeE2EWorkload{
-		"controller": {
-			version: version, generation: 2, observedGeneration: 2, desired: 1, ready: 1, updated: 1,
-			images: map[string]string{"controller": "kubeovn/kube-ovn@sha256:abcd"},
-		},
-	}}
-	upgradeE2EAssertConvergedWorkloads(snapshot, version, "")
-	upgradeE2EAssertConvergedWorkloads(snapshot, version, "sha256:abcd")
-	err := gomega.InterceptGomegaFailure(func() {
-		upgradeE2EAssertConvergedWorkloads(snapshot, version, "sha256:ffff")
-	})
-	if err == nil {
-		t.Error("accepted an image that does not reference the target digest")
+	const registry = "registry.example.test:5000"
+	const path = "kubeovn/kube-ovn"
+	const repository = registry + "/" + path
+	const image = repository + ":" + version
+	record := &operatorv1.ReconciliationStatus{
+		Namespace: "operands",
+		Applied: &operatorv1.AppliedSnapshot{Config: operatorv1.JSONObject{
+			"image": map[string]any{"registry": registry, "repositories": map[string]any{"kubeovn": path}},
+		}},
+		Inventory: map[string]operatorv1.InventoryEntry{},
 	}
+	workload := func(key, ref string) upgradeE2EWorkload {
+		spec := corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "init", Image: ref}},
+			Containers:     []corev1.Container{{Name: "main", Image: ref}},
+		}
+		template := corev1.PodTemplateSpec{Spec: spec}
+		data, err := journal.Pack(map[string]any{"spec": map[string]any{"template": template}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.Split(key, "/")
+		record.Inventory[key] = operatorv1.InventoryEntry{
+			Kind: parts[0], Namespace: parts[1], Name: parts[2], UID: types.UID(key), Managed: data,
+		}
+		spec.InitContainers = append(spec.InitContainers, corev1.Container{Name: "injected", Image: "example.test/init:1"})
+		spec.Containers = append(spec.Containers, corev1.Container{Name: "sidecar", Image: "example.test/sidecar:1"})
+		return upgradeE2EWorkload{
+			uid: types.UID(key), version: version, generation: 2, observedGeneration: 2, desired: 1, ready: 1, updated: 1,
+			images: upgradeE2EContainerImages(&spec),
+		}
+	}
+	const controller = "Deployment/operands/controller"
+	snapshot := upgradeE2EWorkloadSnapshot{
+		deployments: map[string]upgradeE2EWorkload{"controller": workload(controller, image)},
+		daemonSets:  map[string]upgradeE2EWorkload{"ovs-ovn-dpdk": workload("DaemonSet/operands/ovs-ovn-dpdk", image+"-dpdk-x86")},
+	}
+	check := func() { upgradeE2EAssertConvergedWorkloads(snapshot, version, record) }
+	check()
+	const monitor = "Deployment/operands/kube-ovn-monitor"
+	snapshot.deployments["kube-ovn-monitor"] = workload(monitor, image)
+	check()
+	delete(snapshot.deployments, "kube-ovn-monitor")
+	if gomega.InterceptGomegaFailure(check) == nil {
+		t.Error("accepted a missing or orphaned Monitor Deployment")
+	}
+	delete(record.Inventory, monitor)
+	dpdk := snapshot.daemonSets["ovs-ovn-dpdk"]
+	delete(snapshot.daemonSets, "ovs-ovn-dpdk")
+	if gomega.InterceptGomegaFailure(check) == nil {
+		t.Error("accepted a missing DaemonSet")
+	}
+	snapshot.daemonSets["ovs-ovn-dpdk"] = dpdk
+	snapshot.deployments["extra"] = snapshot.deployments["controller"]
+	if gomega.InterceptGomegaFailure(check) == nil {
+		t.Error("accepted an owned Deployment missing from inventory")
+	}
+	delete(snapshot.deployments, "extra")
+	replaced := snapshot.deployments["controller"]
+	replaced.uid = "other"
+	snapshot.deployments["controller"] = replaced
+	if gomega.InterceptGomegaFailure(check) == nil {
+		t.Error("accepted a Deployment with a different UID")
+	}
+	snapshot.deployments["controller"] = workload(controller, image)
+	for _, ref := range []string{repository + ":v1.17.2", "other.example.test/kubeovn/kube-ovn:" + version, image + "@sha256:abcd", image + "-dpdk-x86"} {
+		snapshot.deployments["controller"].images["init/init"] = ref
+		if gomega.InterceptGomegaFailure(check) == nil {
+			t.Errorf("accepted invalid init container image %q", ref)
+		}
+	}
+	delete(snapshot.deployments["controller"].images, "init/init")
+	if gomega.InterceptGomegaFailure(check) == nil {
+		t.Error("accepted a missing managed init container")
+	}
+	snapshot.deployments["controller"] = workload(controller, image)
+	snapshot.daemonSets["ovs-ovn-dpdk"].images["main"] = image
+	if gomega.InterceptGomegaFailure(check) == nil {
+		t.Error("accepted the main tag for a DPDK container")
+	}
+}
+
+func TestUpgradeE2EOperatorOnlyTemplateChanges(t *testing.T) {
+	gomega.RegisterTestingT(t)
+	snapshot := func() upgradeE2EWorkloadSnapshot {
+		return upgradeE2EWorkloadSnapshot{
+			deployments: map[string]upgradeE2EWorkload{"controller": {
+				uid: "deployment", generation: 1, desired: 1, podUIDs: []string{"old"}, template: &corev1.PodTemplateSpec{},
+			}},
+			daemonSets: map[string]upgradeE2EWorkload{"ovs-ovn": {
+				uid: "daemonset", generation: 1, desired: 1, podUIDs: []string{"stable"}, template: &corev1.PodTemplateSpec{},
+			}},
+		}
+	}
+	before, after := snapshot(), snapshot()
+	var changes []string
+	check := func() { upgradeE2EExpectTemplateChanges(before, after, changes) }
+	check()
+	reject := func(msg string) {
+		t.Helper()
+		if gomega.InterceptGomegaFailure(check) == nil {
+			t.Errorf("accepted %s", msg)
+		}
+	}
+	current := after.deployments["controller"]
+	current.podUIDs[0] = "new"
+	reject("Pod replacement without a template change")
+	current.template.Spec.HostNetwork = true
+	reject("an unexpected template change and Pod replacement")
+	current.podUIDs[0] = "old"
+	reject("an unexpected template change before a rollout")
+	changes = []string{"controller"}
+	current.generation++
+	after.deployments["controller"] = current
+	reject("a stale Pod during an expected rollout")
+	current.podUIDs[0] = "new"
+	check()
+	after.daemonSets["ovs-ovn"].podUIDs[0] = "new-ds"
+	reject("an unrelated DaemonSet restart")
+	after = snapshot()
+	reject("an expected rollout that did not occur")
+	changes = []string{"unknown"}
+	reject("a nonexistent workload")
 }

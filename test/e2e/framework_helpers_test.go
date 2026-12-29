@@ -71,7 +71,7 @@ func TestReconciliationReadyRequiresAuthoritativeState(t *testing.T) {
 			Revision: 3, TopologyRevision: 2,
 			Config:     map[string]any{"namespace": "kube-ovn"},
 			ConfigHash: "config-hash",
-			Bundle:     frameworkBundleSnapshot{Version: "v1.18.0", TemplateRevision: "template-rev"},
+			Bundle:     operatorv1.ReleaseBundle{Version: "v1.18.0", OperatorVersion: "v0.1.0"},
 			Bindings:   []frameworkBindingStatus{binding},
 		},
 		Bindings:  []frameworkBindingStatus{binding},
@@ -86,6 +86,12 @@ func TestReconciliationReadyRequiresAuthoritativeState(t *testing.T) {
 		"wrong UID":              func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { r.InstallationUID = "other" },
 		"empty namespace":        func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { r.Namespace = "" },
 		"missing applied":        func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) { r.Applied = nil },
+		"missing Operator version": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Applied.Bundle.OperatorVersion = ""
+		},
+		"mismatched component version": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Applied.Bundle.Version = "v1.17.5"
+		},
 		"empty config": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
 			r.Applied.Config = nil
 		},

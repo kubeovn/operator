@@ -69,7 +69,7 @@ func Central(in model.RenderInput, slot int, replicas int32) (*appsv1.Deployment
 	if err := centralVolumes(&template.Spec, in.Config, binding.StoragePath, tls); err != nil {
 		return nil, err
 	}
-	if err := centralContainers(&template.Spec, in, slot, tls); err != nil {
+	if err := centralContainers(template, in, slot, tls); err != nil {
 		return nil, err
 	}
 	return deployment, nil
@@ -169,23 +169,11 @@ func centralVolumes(pod *corev1.PodSpec, config map[string]any, storage string, 
 	return nil
 }
 
-func centralContainers(pod *corev1.PodSpec, in model.RenderInput, slot int, tls bool) error {
-	image, err := componentImage(in, "kubeovn")
-	if err != nil {
+func centralContainers(template *corev1.PodTemplateSpec, in model.RenderInput, slot int, tls bool) error {
+	if err := setComponentImages(in, template, false); err != nil {
 		return err
 	}
-	policy, err := componentPullPolicy(in.Config)
-	if err != nil {
-		return err
-	}
-	pod.ImagePullSecrets, err = componentPullSecrets(in, pod.ServiceAccountName)
-	if err != nil {
-		return err
-	}
-	for i := range pod.InitContainers {
-		pod.InitContainers[i].Image = image
-		pod.InitContainers[i].ImagePullPolicy = policy
-	}
+	pod := &template.Spec
 	values, err := centralEnvironment(in.Config)
 	if err != nil {
 		return err
@@ -193,19 +181,7 @@ func centralContainers(pod *corev1.PodSpec, in model.RenderInput, slot int, tls 
 	values["ENABLE_SSL"] = strconv.FormatBool(tls)
 	for i := range pod.Containers {
 		c := &pod.Containers[i]
-		c.Image, c.ImagePullPolicy = image, policy
-		addresses := in.Bindings[slot].StartupIPs
-		if len(in.Bindings) == 3 {
-			switch c.Name {
-			case "ovn-northd":
-				addresses = in.ServiceIPs
-			case "ovn-central":
-				// The native leader checker excludes itself by Pod IP.
-				addresses = slices.Clone(in.ServiceIPs)
-				addresses[slot] = in.Bindings[slot].Address
-			}
-		}
-		values["NODE_IPS"] = strings.Join(addresses, ",")
+		values["NODE_IPS"] = centralNodeIPs(in, slot, c.Name)
 		for j := range c.Env {
 			if value, ok := values[c.Env[j].Name]; ok {
 				c.Env[j].Value = value
@@ -219,4 +195,40 @@ func centralContainers(pod *corev1.PodSpec, in model.RenderInput, slot int, tls 
 		}
 	}
 	return centralManagerSettings(pod, in.Config)
+}
+
+// RebindCentral moves an issued template to a replacement host without
+// picking up any other changes from a paused release.
+func RebindCentral(pod *corev1.PodSpec, in model.RenderInput, slot int) error {
+	if pod.NodeName == in.Bindings[slot].Node {
+		return nil
+	}
+	if err := validateCentralStartup(in, slot); err != nil {
+		return fmt.Errorf("rebind %s: %w", model.CentralName(slot), err)
+	}
+	pod.NodeName = in.Bindings[slot].Node
+	for i := range pod.Containers {
+		c := &pod.Containers[i]
+		for j := range c.Env {
+			if c.Env[j].Name == "NODE_IPS" {
+				c.Env[j].Value = centralNodeIPs(in, slot, c.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func centralNodeIPs(in model.RenderInput, slot int, container string) string {
+	addresses := in.Bindings[slot].StartupIPs
+	if len(in.Bindings) == 3 {
+		switch container {
+		case "ovn-northd":
+			addresses = in.ServiceIPs
+		case "ovn-central":
+			// The native leader checker excludes itself by Pod IP.
+			addresses = slices.Clone(in.ServiceIPs)
+			addresses[slot] = in.Bindings[slot].Address
+		}
+	}
+	return strings.Join(addresses, ",")
 }

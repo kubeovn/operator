@@ -60,6 +60,41 @@ func TestDeploymentRollout(t *testing.T) {
 	}
 }
 
+func TestSubmittedDaemonSetRolloutTracksOnlyItsUIDAndGeneration(t *testing.T) {
+	ds, objects := daemonSet("kube-ovn-cni", 1)
+	target := ds.DeepCopy()
+	p := newPass(objects...)
+	key := model.Key("DaemonSet", ds.Namespace, ds.Name)
+	entry := model.Entry{UID: ds.UID, RolloutGeneration: ds.Generation}
+	p.State.Inventory[key] = entry
+	ds.Status.ObservedGeneration = 0
+	check := func(pending bool, generation int64) {
+		t.Helper()
+		p.Client = fakeClient(objects...)
+		evaluate(t, p, target)
+		if p.RolloutPending != pending || p.State.Inventory[key].RolloutGeneration != generation {
+			t.Fatalf("rollout pending=%v generation=%d, want %v and %d", p.RolloutPending, p.State.Inventory[key].RolloutGeneration, pending, generation)
+		}
+	}
+	p.Managed = false
+	check(true, 1)
+	ds.UID = "replacement"
+	check(false, 1)
+	ds.UID = entry.UID
+	ds.Generation++
+	check(false, 1)
+	p.Managed = true
+	check(false, 0)
+
+	ds.Generation = 1
+	p.State.Inventory[key] = entry
+	check(true, 1)
+	ds.Status.ObservedGeneration = 1
+	check(false, 0)
+	ds.Status.NumberReady = 0
+	check(false, 0)
+}
+
 func TestProgressDeadlineAppliesToCurrentRevisionOnly(t *testing.T) {
 	d, rs, pod := deployment("monitor")
 	d.Status.AvailableReplicas = 0
@@ -142,6 +177,67 @@ func TestDaemonSetRollingAndManualRevisions(t *testing.T) {
 	p.State.Inventory[model.Key("DaemonSet", ns, d.Name)] = model.Entry{UID: "other"}
 	if res := evaluate(t, p, d); res.Reason != "WorkloadIdentityMismatch" {
 		t.Fatal(res)
+	}
+}
+
+func TestDaemonSetPodNodeAffinity(t *testing.T) {
+	ds, objects := daemonSet("ovs-ovn", 1)
+	pod := objects[1].(*corev1.Pod)
+	// Hybrid mode keeps kernel OVS off userspace nodes. The DaemonSet
+	// controller replaces that constraint with the assigned Node name.
+	ds.Spec.Template.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+			MatchExpressions: []corev1.NodeSelectorRequirement{{
+				Key: "ovn.kubernetes.io/ovs_dp_type", Operator: corev1.NodeSelectorOpNotIn, Values: []string{"userspace"},
+			}},
+		}}},
+	}}
+	pod.Spec.Affinity = ds.Spec.Template.Spec.Affinity.DeepCopy()
+	binding := corev1.NodeSelectorRequirement{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn, Values: []string{pod.Spec.NodeName}}
+	required := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	required.NodeSelectorTerms = []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{binding}}}
+	check := func(target *appsv1.DaemonSet) model.Result {
+		t.Helper()
+		return evaluate(t, newPass(objects...), target)
+	}
+	if res := check(ds); !res.Done {
+		t.Fatalf("controller-assigned Pod rejected: %+v", res)
+	}
+	ds.Status.UpdatedNumberScheduled = 0
+	if res := check(ds); res.Done {
+		t.Fatal("accepted a previous DaemonSet revision with the same Node binding")
+	}
+	ds.Status.UpdatedNumberScheduled = 1
+	drift := ds.DeepCopy()
+	drift.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions[0].Key = "other"
+	if res := check(drift); res.Done {
+		t.Fatal("accepted a DaemonSet with the wrong affinity")
+	}
+	required.NodeSelectorTerms[0].MatchFields[0].Values[0] = "wrong-node"
+	if res := check(ds); res.Done {
+		t.Fatal("accepted a Pod bound to a different Node")
+	}
+	required.NodeSelectorTerms[0].MatchFields[0].Values[0] = pod.Spec.NodeName
+	ds.Spec.UpdateStrategy.Type = appsv1.OnDeleteDaemonSetStrategyType
+	if res := check(ds); !res.Done {
+		t.Fatalf("current Pod marked for manual replacement: %+v", res)
+	}
+	pod.Spec.Containers[0].Image = "old"
+	if res := check(ds); res.Reason != "ManualUpdateRequired" {
+		t.Fatalf("old image with the correct Node binding: %+v", res)
+	}
+}
+
+func TestOVSNodesTrackBothDaemonSets(t *testing.T) {
+	kernel, kernelPods := daemonSet("ovs-ovn", 1)
+	dpdk, dpdkPods := daemonSet("ovs-ovn-dpdk", 1)
+	dpdkPods[1].(*corev1.Pod).Spec.NodeName = "node-1"
+	p := newPass(append(kernelPods, dpdkPods...)...)
+	if res := evaluate(t, p, kernel, dpdk); !res.Done || len(p.OVSNodes) != 2 || !p.OVSNodes["node-0"] || !p.OVSNodes["node-1"] {
+		t.Fatalf("hybrid placement: %+v, nodes=%v", res, p.OVSNodes)
+	}
+	if res := evaluate(t, p, kernel); !res.Done || len(p.OVSNodes) != 1 || !p.OVSNodes["node-0"] {
+		t.Fatalf("kernel-only placement: %+v, nodes=%v", res, p.OVSNodes)
 	}
 }
 

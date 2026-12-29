@@ -121,10 +121,7 @@ func smokeAssertInstallationStatus(ctx context.Context, in *operatorv1.KubeOVNIn
 	}{
 		{name: "status.operatorVersion", value: in.Status.OperatorVersion},
 		{name: "status.desiredVersion", value: in.Status.DesiredVersion},
-		{name: "status.desiredTemplateRevision", value: in.Status.DesiredTemplateRevision},
 		{name: "status.currentVersion", value: in.Status.CurrentVersion},
-		{name: "status.templateRevision", value: in.Status.TemplateRevision},
-		{name: "status.imageDigest", value: in.Status.ImageDigest},
 		{name: "status.appliedConfigHash", value: in.Status.AppliedConfigHash},
 	} {
 		smokeExpectNonEmptyString(field.name, field.value)

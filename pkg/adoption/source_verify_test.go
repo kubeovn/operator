@@ -392,16 +392,26 @@ func clearSourceBindingIdentities(source *helmimport.Source) {
 	}
 }
 
-func TestPrepareDoesNotReadHelmAfterNetworkWriteStarts(t *testing.T) {
+func TestPrepareRechecksHelmAfterPinUntilTransferStarts(t *testing.T) {
 	f := newAdoptionFixture(t, 3)
 	stubAdoptionFunctions(t)
+	source := f.helmSource()
 	importRelease = func(context.Context, client.Client, string, string) (*helmimport.Source, error) {
-		return f.helmSource(), nil
+		return source, nil
 	}
 	if res, err := Prepare(t.Context(), f.pass); err != nil || !res.Done {
 		t.Fatalf("Prepare() = %#v, %v", res, err)
 	}
 	adoptionState(f.pass)[adoptionNetworkWriteStarted] = true
+	source.Revision++
+	if res, err := Prepare(t.Context(), f.pass); err != nil || res.Reason != "RecoveryRequired" || !strings.Contains(res.Message, "revision changed") {
+		t.Fatalf("Prepare() with an updated Helm revision after version pinning = %#v, %v", res, err)
+	}
+	source.Revision--
+	if res, err := Prepare(t.Context(), f.pass); err != nil || !res.Done {
+		t.Fatalf("Prepare() after restoring Helm revision = %#v, %v", res, err)
+	}
+	markTransferStarted(f.pass)
 	importRelease = func(context.Context, client.Client, string, string) (*helmimport.Source, error) {
 		return nil, errors.New("Helm must not be read after handover starts")
 	}

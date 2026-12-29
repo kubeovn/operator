@@ -85,7 +85,7 @@ type pinWriteCall struct {
 
 type pinBackendStub struct {
 	log             *pinEventLog
-	groups          []ovsTargetGroup
+	targets         []ovsTarget
 	values          map[string]string
 	listErr         error
 	readErr         error
@@ -98,7 +98,7 @@ type pinBackendStub struct {
 	writeCalls      []pinWriteCall
 }
 
-func (b *pinBackendStub) listOVSTargets(context.Context, string) ([]ovsTargetGroup, error) {
+func (b *pinBackendStub) listOVSTargets(context.Context, string) ([]ovsTarget, error) {
 	b.lists++
 	if b.log != nil {
 		b.log.add("list")
@@ -106,12 +106,7 @@ func (b *pinBackendStub) listOVSTargets(context.Context, string) ([]ovsTargetGro
 	if b.listErr != nil {
 		return nil, b.listErr
 	}
-	groups := make([]ovsTargetGroup, len(b.groups))
-	for i := range b.groups {
-		groups[i] = b.groups[i]
-		groups[i].targets = slices.Clone(b.groups[i].targets)
-	}
-	return groups, nil
+	return slices.Clone(b.targets), nil
 }
 
 func (b *pinBackendStub) readVersionPin(_ context.Context, target ovsTarget) (string, error) {
@@ -165,7 +160,7 @@ type pinClientBackend struct {
 	writes []ovsTarget
 }
 
-func (b *pinClientBackend) listOVSTargets(ctx context.Context, namespace string) ([]ovsTargetGroup, error) {
+func (b *pinClientBackend) listOVSTargets(ctx context.Context, namespace string) ([]ovsTarget, error) {
 	return (&databaseClient{client: b.client}).listOVSTargets(ctx, namespace)
 }
 
@@ -191,13 +186,7 @@ func pinNamedTarget(name, node string) ovsTarget {
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name},
 		Spec:       corev1.PodSpec{NodeName: node},
 	}
-	return ovsTarget{pod: pod, container: "openvswitch", node: node, running: true}
-}
-
-func pinGroups(groups ...ovsTargetGroup) []ovsTargetGroup { return groups }
-
-func pinGroup(name string, desired int, targets ...ovsTarget) ovsTargetGroup {
-	return ovsTargetGroup{daemonSet: name, desired: desired, targets: targets}
+	return ovsTarget{pod: pod, container: "openvswitch", node: node}
 }
 
 func pinTestScheme(t *testing.T) *runtime.Scheme {
@@ -238,7 +227,9 @@ func pinOwnedPod(name, node, daemonSet string, uid types.UID, labels map[string]
 			NodeName:   node,
 			Containers: []corev1.Container{{Name: "openvswitch"}},
 		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "openvswitch", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		}},
 	}
 }
 
@@ -247,10 +238,8 @@ func newPinPass(backend model.DatabaseClient, writer model.Writer) *model.Pass {
 	state.Applied = &model.Snapshot{
 		ConfigHash: "config-old",
 		Bundle: model.Bundle{
-			OperatorVersion:  "1.0.0",
-			Version:          "1.16.0",
-			TemplateRevision: "template-1",
-			Digests:          map[string]string{"kubeovn": "sha256:old"},
+			OperatorVersion: "1.0.0",
+			Version:         "1.16.0",
 		},
 	}
 	return &model.Pass{
@@ -258,10 +247,8 @@ func newPinPass(backend model.DatabaseClient, writer model.Writer) *model.Pass {
 			Namespace: testNamespace,
 			UID:       "installation-uid",
 			Bundle: model.Bundle{
-				OperatorVersion:  "1.0.0",
-				Version:          "1.17.0",
-				TemplateRevision: "template-2",
-				Digests:          map[string]string{"kubeovn": "sha256:new"},
+				OperatorVersion: "1.0.0",
+				Version:         "1.17.0",
 			},
 		},
 		Writer: writer,
@@ -270,35 +257,26 @@ func newPinPass(backend model.DatabaseClient, writer model.Writer) *model.Pass {
 	}
 }
 
-func TestRequiresVersionPinComparesReleaseArtifacts(t *testing.T) {
-	applied := model.Bundle{
-		OperatorVersion:  "1.0.0",
-		Version:          "1.16.0",
-		TemplateRevision: "template-1",
-		Digests:          map[string]string{"kubeovn": "sha256:old"},
-	}
-	cases := []struct {
+func TestRequiresVersionPinOnlyForComponentVersion(t *testing.T) {
+	applied := &model.Snapshot{Bundle: model.Bundle{OperatorVersion: "v0.1.0", Version: "v1.17.5"}}
+	for _, tc := range []struct {
 		name     string
 		applied  *model.Snapshot
 		desired  model.Bundle
-		config   string
 		expected bool
 	}{
-		{name: "first adoption", expected: true},
-		{name: "identical", applied: &model.Snapshot{Bundle: applied, ConfigHash: "old"}, desired: applied, config: "old", expected: false},
-		{name: "operator only", applied: &model.Snapshot{Bundle: applied, ConfigHash: "old"}, desired: func() model.Bundle { b := applied; b.OperatorVersion = "1.1.0"; return b }(), config: "old", expected: false},
-		{name: "config only", applied: &model.Snapshot{Bundle: applied, ConfigHash: "old"}, desired: applied, config: "new", expected: false},
-		{name: "component version", applied: &model.Snapshot{Bundle: applied, ConfigHash: "old"}, desired: func() model.Bundle { b := applied; b.Version = "1.17.0"; return b }(), config: "old", expected: true},
-		{name: "template revision", applied: &model.Snapshot{Bundle: applied, ConfigHash: "old"}, desired: func() model.Bundle { b := applied; b.TemplateRevision = "template-2"; return b }(), config: "old", expected: true},
-		{name: "image digest", applied: &model.Snapshot{Bundle: applied, ConfigHash: "old"}, desired: func() model.Bundle { b := applied; b.Digests = map[string]string{"kubeovn": "sha256:new"}; return b }(), config: "old", expected: true},
-	}
-	for _, tc := range cases {
+		{name: "first adoption", desired: applied.Bundle, expected: true},
+		{name: "identical", applied: applied, desired: applied.Bundle},
+		{name: "operator only", applied: applied, desired: model.Bundle{OperatorVersion: "v0.2.0", Version: "v1.17.5"}},
+		{name: "compatibility only", applied: applied, desired: model.Bundle{
+			OperatorVersion: "v0.1.0", Version: "v1.17.5", Architectures: []string{"amd64", "arm64"},
+			MinimumAdoptVersion: "v1.16.23", UpgradeFrom: []string{"v1.17.4"},
+		}},
+		{name: "component version", applied: applied, desired: model.Bundle{OperatorVersion: "v0.1.0", Version: "v1.18.0"}, expected: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &model.Pass{RenderInput: model.RenderInput{Bundle: tc.desired}, State: model.NewState("uid")}
 			p.State.Applied = tc.applied
-			if tc.applied != nil {
-				p.State.Applied.ConfigHash = tc.config
-			}
 			if got := requiresVersionPin(p); got != tc.expected {
 				t.Fatalf("requiresVersionPin() = %t, want %t", got, tc.expected)
 			}
@@ -327,92 +305,60 @@ func TestListOVSTargetsFiltersByCurrentControllerUID(t *testing.T) {
 	deletion := metav1.Now()
 	terminating.DeletionTimestamp = &deletion
 	terminating.Finalizers = []string{"test"}
+	unready := pinOwnedPod("ovs-starting", "node-g", "ovs-ovn", "uid-ovs", nil)
+	unready.Status.ContainerStatuses[0].Ready = false
+	sidecar := pinOwnedPod("sidecar-only", "node-b", "ovs-ovn", "uid-ovs", nil)
+	sidecar.Status.ContainerStatuses[0].Name = "metrics"
+	pending := pinOwnedPod("ovs-pending", "node-f", "ovs-ovn", "uid-ovs", nil)
+	pending.Status.Phase = corev1.PodPending
 	ovsLabels := map[string]string{"app.kubernetes.io/name": "kube-ovn-ovs", "app": "ovs"}
 	client := fake.NewClientBuilder().WithScheme(pinTestScheme(t)).WithObjects(
 		pinDaemonSet("ovs-ovn", "uid-ovs", 2),
 		pinDaemonSet("ovs-ovn-dpdk", "uid-dpdk", 1),
 		pinDaemonSet("unrelated", "uid-unrelated", 5),
 		pinOwnedPod("ovs-a", "node-a", "ovs-ovn", "uid-ovs", nil),
-		terminating,
+		terminating, pending, sidecar, unready,
+		pinOwnedPod("unscheduled", "", "ovs-ovn", "uid-ovs", nil),
+		pinOwnedPod("wrong-name", "node-d", "ovs-ovn", "uid-dpdk", nil),
 		pinOwnedPod("ovs-old-uid", "node-c", "ovs-ovn", "uid-old", ovsLabels),
 		pinOwnedPod("ovs-unrelated", "node-e", "unrelated", "uid-unrelated", ovsLabels),
 		pinOwnedPod("dpdk-d", "node-d", "ovs-ovn-dpdk", "uid-dpdk", nil),
 	).Build()
 
-	groups, err := (&databaseClient{client: client}).listOVSTargets(t.Context(), testNamespace)
+	targets, err := (&databaseClient{client: client}).listOVSTargets(t.Context(), testNamespace)
 	if err != nil {
 		t.Fatalf("listOVSTargets() error = %v", err)
 	}
-	if len(groups) != 2 {
-		t.Fatalf("listOVSTargets() returned %d groups, want 2: %#v", len(groups), groups)
-	}
-	if groups[0].daemonSet != "ovs-ovn" || groups[0].desired != 2 || len(groups[0].targets) != 1 ||
-		groups[0].targets[0].pod.Name != "ovs-a" || groups[0].targets[0].node != "node-a" {
-		t.Fatalf("ovs-ovn group = %#v", groups[0])
-	}
-	if groups[1].daemonSet != "ovs-ovn-dpdk" || groups[1].desired != 1 || len(groups[1].targets) != 1 ||
-		groups[1].targets[0].pod.Name != "dpdk-d" || groups[1].targets[0].node != "node-d" {
-		t.Fatalf("ovs-ovn-dpdk group = %#v", groups[1])
+	if len(targets) != 2 || targets[0].pod.Name != "ovs-a" || targets[0].node != "node-a" ||
+		targets[1].pod.Name != "dpdk-d" || targets[1].node != "node-d" {
+		t.Fatalf("expected only ready OVS and DPDK containers, got %+v", targets)
 	}
 }
 
-func TestPinEnableEvaluatesCoveragePerDaemonSet(t *testing.T) {
-	t.Run("shared Nodes satisfy each DaemonSet", func(t *testing.T) {
-		backend := &pinBackendStub{
-			groups: pinGroups(
-				pinGroup("ovs-ovn", 2, pinNamedTarget("ovs-a", "node-a"), pinNamedTarget("ovs-b", "node-b")),
-				pinGroup("ovs-ovn-dpdk", 2, pinNamedTarget("dpdk-a", "node-a"), pinNamedTarget("dpdk-b", "node-b")),
-			),
-			values: map[string]string{"ovs-a": "true", "ovs-b": "true", "dpdk-a": "true", "dpdk-b": "true"},
-		}
-		p := newPinPass(backend, &pinWriterStub{})
+func TestPinEnableOnlyChecksReadyInstances(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(pinTestScheme(t)).WithObjects(
+		pinDaemonSet("ovs-ovn", "uid-ovs", 3),
+		pinDaemonSet("ovs-ovn-dpdk", "uid-dpdk", 2),
+		pinOwnedPod("ovs-a-1", "node-a", "ovs-ovn", "uid-ovs", nil),
+		pinOwnedPod("ovs-a-2", "node-a", "ovs-ovn", "uid-ovs", nil),
+		pinOwnedPod("dpdk-b", "node-b", "ovs-ovn-dpdk", "uid-dpdk", nil),
+	).Build()
+	backend := &pinClientBackend{client: c, values: map[string]string{"ovs-a-1": "true"}}
+	p := newPinPass(backend, &pinWriterStub{})
+	result, err := Pin(t.Context(), p, true)
+	if err != nil || !result.Done || !result.Changed || len(backend.writes) != 2 ||
+		backend.values["ovs-a-2"] != "true" || backend.values["dpdk-b"] != "true" {
+		t.Fatalf("Pin() result=%+v err=%v values=%v", result, err, backend.values)
+	}
+}
 
-		result, err := Pin(t.Context(), p, true)
-		if err != nil || !result.Done || result.Changed || backend.writes != 0 {
-			t.Fatalf("Pin() result=%+v err=%v writes=%d", result, err, backend.writes)
-		}
-	})
-
-	t.Run("empty optional group is allowed", func(t *testing.T) {
-		backend := &pinBackendStub{
-			groups: pinGroups(
-				pinGroup("ovs-ovn", 2, pinTarget("node-a"), pinTarget("node-b")),
-				pinGroup("ovs-ovn-dpdk", 0),
-			),
-			values: map[string]string{"ovs-node-a": "true", "ovs-node-b": "true"},
-		}
-		p := newPinPass(backend, &pinWriterStub{})
-
-		result, err := Pin(t.Context(), p, true)
-		if err != nil || !result.Done || backend.writes != 0 {
-			t.Fatalf("Pin() result=%+v err=%v writes=%d", result, err, backend.writes)
-		}
-	})
-
-	t.Run("duplicate targets do not satisfy unique Node coverage", func(t *testing.T) {
-		backend := &pinBackendStub{
-			groups: pinGroups(pinGroup("ovs-ovn", 2, pinNamedTarget("ovs-a-1", "node-a"), pinNamedTarget("ovs-a-2", "node-a"))),
-			values: map[string]string{"ovs-a-1": "true", "ovs-a-2": "true"},
-		}
-		p := newPinPass(backend, &pinWriterStub{})
-
-		result, err := Pin(t.Context(), p, true)
-		if err != nil || result.Done || result.Reason != "VersionPinPending" || result.After <= 0 ||
-			!strings.Contains(result.Message, "ovs-ovn has 1 of 2") {
-			t.Fatalf("Pin() result=%+v err=%v", result, err)
-		}
-	})
-
-	t.Run("missing matching DaemonSets keep requeue semantics", func(t *testing.T) {
-		backend := &pinBackendStub{}
-		p := newPinPass(backend, &pinWriterStub{})
-
-		result, err := Pin(t.Context(), p, true)
-		if err != nil || result.Done || result.Reason != "VersionPinPending" || result.After <= 0 ||
-			backend.reads != 0 || backend.writes != 0 {
-			t.Fatalf("Pin() result=%+v err=%v reads=%d writes=%d", result, err, backend.reads, backend.writes)
-		}
-	})
+func TestPinEnableWithoutReadyTargetsAllowsReconciliation(t *testing.T) {
+	backend := &pinBackendStub{}
+	p := newPinPass(backend, &pinWriterStub{})
+	result, err := Pin(t.Context(), p, true)
+	if err != nil || !result.Done || result.Changed || backend.reads != 0 || backend.writes != 0 {
+		t.Fatalf("Pin() result=%+v err=%v reads=%d writes=%d", result, err, backend.reads, backend.writes)
+	}
 }
 
 func TestPinEnableChecksWriterBeforeOVSWrites(t *testing.T) {
@@ -420,8 +366,8 @@ func TestPinEnableChecksWriterBeforeOVSWrites(t *testing.T) {
 
 	t.Run("Check blocks the journal before mutation", func(t *testing.T) {
 		backend := &pinBackendStub{
-			groups: pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
-			values: map[string]string{"ovs-node-a": "false"},
+			targets: []ovsTarget{pinTarget("node-a")},
+			values:  map[string]string{"ovs-node-a": "false"},
 		}
 		writer := &pinWriterStub{checkErr: sentinel, failCheckAt: 1}
 		p := newPinPass(backend, writer)
@@ -441,9 +387,9 @@ func TestPinEnableChecksWriterBeforeOVSWrites(t *testing.T) {
 	t.Run("later Check retains journal and skips remaining writes", func(t *testing.T) {
 		log := &pinEventLog{}
 		backend := &pinBackendStub{
-			log:    log,
-			groups: pinGroups(pinGroup("ovs-ovn", 2, pinTarget("node-a"), pinTarget("node-b"))),
-			values: map[string]string{"ovs-node-a": "", "ovs-node-b": "false"},
+			log:     log,
+			targets: []ovsTarget{pinTarget("node-a"), pinTarget("node-b")},
+			values:  map[string]string{"ovs-node-a": "", "ovs-node-b": "false"},
 		}
 		writer := &pinWriterStub{log: log, checkErr: sentinel, failCheckAt: 3}
 		p := newPinPass(backend, writer)
@@ -471,9 +417,9 @@ func TestPinEnableChecksWriterBeforeOVSWrites(t *testing.T) {
 func TestPinEnablePersistsOwnershipBeforeFirstWrite(t *testing.T) {
 	log := &pinEventLog{}
 	backend := &pinBackendStub{
-		log:    log,
-		groups: pinGroups(pinGroup("ovs-ovn", 2, pinTarget("node-a"), pinTarget("node-b"))),
-		values: map[string]string{"ovs-node-a": "", "ovs-node-b": "false"},
+		log:     log,
+		targets: []ovsTarget{pinTarget("node-a"), pinTarget("node-b")},
+		values:  map[string]string{"ovs-node-a": "", "ovs-node-b": "false"},
 	}
 	writer := &pinWriterStub{log: log}
 	p := newPinPass(backend, writer)
@@ -512,8 +458,8 @@ func TestPinEnablePersistsOwnershipBeforeFirstWrite(t *testing.T) {
 
 func TestPinEnableReusesAdministratorProtection(t *testing.T) {
 	backend := &pinBackendStub{
-		groups: pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
-		values: map[string]string{"ovs-node-a": "true"},
+		targets: []ovsTarget{pinTarget("node-a")},
+		values:  map[string]string{"ovs-node-a": "true"},
 	}
 	writer := &pinWriterStub{}
 	p := newPinPass(backend, writer)
@@ -538,10 +484,10 @@ func TestPinEnableReusesAdministratorProtection(t *testing.T) {
 	}
 }
 
-func TestPinEnableWaitsForDesiredOVSNodesAndResumes(t *testing.T) {
+func TestPinEnableIncludesNewReadyInstancesOnReentry(t *testing.T) {
 	backend := &pinBackendStub{
-		groups: pinGroups(pinGroup("ovs-ovn", 3, pinTarget("node-a"))),
-		values: map[string]string{"ovs-node-a": ""},
+		targets: []ovsTarget{pinTarget("node-a")},
+		values:  map[string]string{"ovs-node-a": ""},
 	}
 	writer := &pinWriterStub{}
 	p := newPinPass(backend, writer)
@@ -550,14 +496,14 @@ func TestPinEnableWaitsForDesiredOVSNodesAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pin() error = %v", err)
 	}
-	if result.Done || result.Reason != "VersionPinPending" || result.After <= 0 || !result.Changed {
-		t.Fatalf("pending Pin() result = %+v", result)
+	if !result.Done || !result.Changed {
+		t.Fatalf("first Pin() result = %+v", result)
 	}
 	if backend.writes != 1 || backend.values["ovs-node-a"] != "true" || writer.saves != 1 {
 		t.Fatalf("partial progress writes=%d saves=%d values=%#v", backend.writes, writer.saves, backend.values)
 	}
 
-	backend.groups = pinGroups(pinGroup("ovs-ovn", 3, pinTarget("node-a"), pinTarget("node-b"), pinTarget("node-c")))
+	backend.targets = []ovsTarget{pinTarget("node-a"), pinTarget("node-b"), pinTarget("node-c")}
 	backend.values["ovs-node-b"] = "false"
 	backend.values["ovs-node-c"] = ""
 	result, err = Pin(context.Background(), p, true)
@@ -578,8 +524,8 @@ func TestPinEnableWaitsForDesiredOVSNodesAndResumes(t *testing.T) {
 
 func TestPinEnablePreservesRecordedOriginalAcrossReentry(t *testing.T) {
 	backend := &pinBackendStub{
-		groups: pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
-		values: map[string]string{"ovs-node-a": "false"},
+		targets: []ovsTarget{pinTarget("node-a")},
+		values:  map[string]string{"ovs-node-a": "false"},
 	}
 	writer := &pinWriterStub{}
 	p := newPinPass(backend, writer)
@@ -608,7 +554,7 @@ func TestPinEnablePreservesRecordedOriginalAcrossReentry(t *testing.T) {
 
 func TestPinEnablePendingWhenReadBackDoesNotConverge(t *testing.T) {
 	backend := &pinBackendStub{
-		groups:          pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
+		targets:         []ovsTarget{pinTarget("node-a")},
 		values:          map[string]string{"ovs-node-a": "false"},
 		simulateNoWrite: true,
 	}
@@ -634,9 +580,9 @@ func TestPinEnablePropagatesPersistenceReadAndWriteFailures(t *testing.T) {
 	t.Run("persistence failure blocks write", func(t *testing.T) {
 		log := &pinEventLog{}
 		backend := &pinBackendStub{
-			log:    log,
-			groups: pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
-			values: map[string]string{"ovs-node-a": "false"},
+			log:     log,
+			targets: []ovsTarget{pinTarget("node-a")},
+			values:  map[string]string{"ovs-node-a": "false"},
 		}
 		writer := &pinWriterStub{log: log, err: sentinel}
 		p := newPinPass(backend, writer)
@@ -659,7 +605,7 @@ func TestPinEnablePropagatesPersistenceReadAndWriteFailures(t *testing.T) {
 
 	t.Run("initial read failure", func(t *testing.T) {
 		backend := &pinBackendStub{
-			groups:  pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
+			targets: []ovsTarget{pinTarget("node-a")},
 			readErr: sentinel,
 		}
 		writer := &pinWriterStub{}
@@ -676,7 +622,7 @@ func TestPinEnablePropagatesPersistenceReadAndWriteFailures(t *testing.T) {
 		log := &pinEventLog{}
 		backend := &pinBackendStub{
 			log:      log,
-			groups:   pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
+			targets:  []ovsTarget{pinTarget("node-a")},
 			values:   map[string]string{"ovs-node-a": "false"},
 			writeErr: sentinel,
 		}
@@ -692,7 +638,7 @@ func TestPinEnablePropagatesPersistenceReadAndWriteFailures(t *testing.T) {
 
 	t.Run("read-back failure", func(t *testing.T) {
 		backend := &pinBackendStub{
-			groups:        pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
+			targets:       []ovsTarget{pinTarget("node-a")},
 			values:        map[string]string{"ovs-node-a": "false"},
 			verifyReadErr: sentinel,
 		}
@@ -709,7 +655,7 @@ func TestPinEnablePropagatesPersistenceReadAndWriteFailures(t *testing.T) {
 
 func TestPinDisableRestoresOnlyRecordedNodes(t *testing.T) {
 	backend := &pinBackendStub{
-		groups: pinGroups(pinGroup("ovs-ovn", 3, pinTarget("node-a"), pinTarget("node-b"), pinTarget("node-d"))),
+		targets: []ovsTarget{pinTarget("node-a"), pinTarget("node-b"), pinTarget("node-d")},
 		values: map[string]string{
 			"ovs-node-a": "true",
 			"ovs-node-b": "true",
@@ -745,11 +691,29 @@ func TestPinDisableRestoresOnlyRecordedNodes(t *testing.T) {
 	}
 }
 
+func TestPinDisableKeepsOwnershipUntilRestoreVerified(t *testing.T) {
+	backend := &pinBackendStub{
+		targets:         []ovsTarget{pinTarget("node-a")},
+		values:          map[string]string{"ovs-node-a": "true"},
+		simulateNoWrite: true,
+	}
+	p := newPinPass(backend, &pinWriterStub{})
+	p.State.Upgrade[versionPinStateKey] = map[string]any{"node-a": "false"}
+	if _, err := Pin(t.Context(), p, false); err == nil || p.State.Upgrade[versionPinStateKey] == nil {
+		t.Fatalf("unverified restoration lost its checkpoint: state=%v err=%v", p.State.Upgrade, err)
+	}
+	backend.simulateNoWrite = false
+	result, err := Pin(t.Context(), p, false)
+	if err != nil || !result.Done || p.State.Upgrade[versionPinStateKey] != nil || backend.values["ovs-node-a"] != "false" {
+		t.Fatalf("restore retry result=%+v state=%v err=%v", result, p.State.Upgrade, err)
+	}
+}
+
 func TestPinDisableChecksWriterBeforeRestoreWrite(t *testing.T) {
 	sentinel := errors.New("dispatch blocked")
 	backend := &pinBackendStub{
-		groups: pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
-		values: map[string]string{"ovs-node-a": "true"},
+		targets: []ovsTarget{pinTarget("node-a")},
+		values:  map[string]string{"ovs-node-a": "true"},
 	}
 	writer := &pinWriterStub{checkErr: sentinel}
 	p := newPinPass(backend, writer)
@@ -806,11 +770,42 @@ func TestPinDisableIgnoresOldControllerAndUnrelatedPods(t *testing.T) {
 	}
 }
 
+func TestPinDisableDefersOnlyNodesOutsideConvergedPlacement(t *testing.T) {
+	backend := &pinBackendStub{values: map[string]string{"ovs-current": "true", "ovs-former": "true"}}
+	writer := &pinWriterStub{}
+	p := newPinPass(backend, writer)
+	p.Client = fake.NewClientBuilder().WithScheme(pinTestScheme(t)).WithObjects(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "current"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "former"}},
+	).Build()
+	p.OVSNodes = map[string]bool{"current": true}
+	p.State.Upgrade[versionPinStateKey] = map[string]any{"current": "false", "former": ""}
+	res, err := Pin(t.Context(), p, false)
+	if err != nil || res.Done || res.Reason != "VersionUnpinPending" || strings.Contains(res.Message, "former") {
+		t.Fatalf("missing current target: %+v, %v", res, err)
+	}
+	backend.targets = []ovsTarget{pinTarget("current")}
+	for i := range 2 {
+		res, err = Pin(t.Context(), p, false)
+		owned, _, loadErr := loadVersionPinState(p.State)
+		if err != nil || !res.Done || res.Reason != "VersionUnpinDeferred" || !strings.Contains(res.Message, "former") ||
+			loadErr != nil || len(owned) != 1 || owned["former"] != "" || writer.saves != 1 || backend.writes != 1 {
+			t.Fatalf("pass %d: %+v, %v, ownership=%v, %v, saves=%d writes=%d", i, res, err, owned, loadErr, writer.saves, backend.writes)
+		}
+	}
+	backend.targets = append(backend.targets, pinTarget("former"))
+	p.OVSNodes["former"] = true
+	res, err = Pin(t.Context(), p, false)
+	if err != nil || !res.Done || res.Reason != "" || backend.values["ovs-former"] != "" || p.State.Upgrade[versionPinStateKey] != nil {
+		t.Fatalf("deferred cleanup: %+v, %v, values=%v, state=%v", res, err, backend.values, p.State.Upgrade)
+	}
+}
+
 func TestPinDisableHandlesDeletedMissingAndPartiallyRestoredNodes(t *testing.T) {
 	t.Run("deleted Node is dropped", func(t *testing.T) {
 		backend := &pinBackendStub{
-			groups: pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
-			values: map[string]string{"ovs-node-a": "true"},
+			targets: []ovsTarget{pinTarget("node-a")},
+			values:  map[string]string{"ovs-node-a": "true"},
 		}
 		p := newPinPass(backend, &pinWriterStub{})
 		p.State.Upgrade[versionPinStateKey] = map[string]any{"node-a": "", "node-gone": "false"}
@@ -847,7 +842,7 @@ func TestPinDisableHandlesDeletedMissingAndPartiallyRestoredNodes(t *testing.T) 
 			t.Fatalf("cleanup wrote without OVS Pod: %#v", backend.writeCalls)
 		}
 
-		backend.groups = pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-wait")))
+		backend.targets = []ovsTarget{pinTarget("node-wait")}
 		result, err = Pin(context.Background(), p, false)
 		if err != nil || !result.Done || backend.values["ovs-node-wait"] != "false" {
 			t.Fatalf("resumed cleanup result=%+v err=%v values=%#v", result, err, backend.values)
@@ -856,8 +851,8 @@ func TestPinDisableHandlesDeletedMissingAndPartiallyRestoredNodes(t *testing.T) 
 
 	t.Run("partial restore persists remaining ownership", func(t *testing.T) {
 		backend := &pinBackendStub{
-			groups: pinGroups(pinGroup("ovs-ovn", 1, pinTarget("node-a"))),
-			values: map[string]string{"ovs-node-a": "true", "ovs-node-wait": "true"},
+			targets: []ovsTarget{pinTarget("node-a")},
+			values:  map[string]string{"ovs-node-a": "true", "ovs-node-wait": "true"},
 		}
 		writer := &pinWriterStub{}
 		p := newPinPass(backend, writer)
@@ -879,7 +874,7 @@ func TestPinDisableHandlesDeletedMissingAndPartiallyRestoredNodes(t *testing.T) 
 			t.Fatalf("partial restore values=%#v saves=%d", backend.values, writer.saves)
 		}
 
-		backend.groups = pinGroups(pinGroup("ovs-ovn", 2, pinTarget("node-a"), pinTarget("node-wait")))
+		backend.targets = []ovsTarget{pinTarget("node-a"), pinTarget("node-wait")}
 		result, err = Pin(context.Background(), p, false)
 		if err != nil || !result.Done {
 			t.Fatalf("resumed cleanup result=%+v err=%v", result, err)

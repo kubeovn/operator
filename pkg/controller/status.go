@@ -30,31 +30,38 @@ func section(parent map[string]any, key string) map[string]any {
 
 func pauseRelease(p *model.Pass) {
 	record := section(p.Status, "upgrade")
+	target := p.Bundle.Version
+	if issued := p.State.Release; issued != nil {
+		target = issued.Version
+	}
+	// A staged target has no issued checkpoint. Keep the prior completion
+	// only in the durable history until the target is resumed or withdrawn.
+	if p.State.Release == nil || record["phase"] == "Completed" {
+		record = map[string]any{}
+		p.Status["upgrade"] = record
+	}
+	record["fromVersion"], record["toVersion"] = p.State.Applied.Bundle.Version, target
 	record["phase"] = "Paused"
 	record["reason"] = "UpgradePaused"
-	record["message"] = "Keeping installed release while component upgrades are paused"
+	record["message"] = "Keeping installed release while component version changes are paused"
 	record["observedGeneration"] = p.Installation.GetGeneration()
 }
 
-func startUpgrade(p *model.Pass, changing bool) {
-	if p.Paused && str(p.Status, "upgrade", "phase") == "Paused" {
-		return
-	}
+func startUpgrade(p *model.Pass) {
 	u := section(p.Status, "upgrade")
-	id := hash([]any{p.UID, p.Config, p.Bundle, p.Installation.GetGeneration()})
+	// Topology can commit independently while a release is paused. Only a
+	// completed version change starts a new cycle for the same version pair.
+	previous := str(p.State.Upgrade, "completed", "attemptId")
+	id := hash([]any{p.UID, previous, p.State.Applied.Bundle.Version, p.Bundle.Version})
 	if u["attemptId"] != id {
 		u = map[string]any{
 			"attemptId": id, "startedTime": p.Now.Format(time.RFC3339),
 			"fromVersion": p.State.Applied.Bundle.Version, "toVersion": p.Bundle.Version,
-			"releaseProfileId": p.Bundle.ProfileID, "sourceImageDigest": p.State.Applied.Bundle.Digests["kubeovn"],
-			"targetImageDigest": p.Bundle.Digests["kubeovn"], "observedGeneration": p.Installation.GetGeneration(),
 		}
 		p.Status["upgrade"] = u
 	}
-	stage := "Rendering"
-	if changing {
-		stage = "VersionPinning"
-	}
+	u["observedGeneration"] = p.Installation.GetGeneration()
+	const stage = "VersionPinning"
 	u["phase"] = stage
 	delete(u, "reason")
 	delete(u, "message")
@@ -110,11 +117,8 @@ func commit(ctx context.Context, p *model.Pass) (model.Result, error) {
 		if topologyChanged(old.Bindings, snapshot.Bindings) {
 			snapshot.TopologyRevision++
 		}
-		if old.ConfigHash == snapshot.ConfigHash && sameRelease(old.Bundle, snapshot.Bundle) && snapshot.TopologyRevision == old.TopologyRevision {
+		if old.ConfigHash == snapshot.ConfigHash && old.Bundle.Version == snapshot.Bundle.Version && snapshot.TopologyRevision == old.TopologyRevision {
 			projectSnapshot(p)
-			if updating(p) || !p.Paused && str(p.Status, "upgrade", "phase") == "Paused" {
-				p.Status["upgrade"] = map[string]any{"phase": "Idle"}
-			}
 			return model.Result{Done: true}, nil
 		}
 		snapshot.Revision++
@@ -123,7 +127,7 @@ func commit(ctx context.Context, p *model.Pass) (model.Result, error) {
 		commitAdoption(p, len(snapshot.Bindings))
 	}
 	p.State.Applied = snapshot
-	if old != nil && (old.ConfigHash != snapshot.ConfigHash || !sameRelease(old.Bundle, snapshot.Bundle)) && str(p.Status, "upgrade", "phase") != "Paused" {
+	if old != nil && old.Bundle.Version != snapshot.Bundle.Version {
 		u := section(p.Status, "upgrade")
 		u["phase"] = "Completed"
 		u["completedTime"] = p.Now.Format(time.RFC3339)
@@ -169,7 +173,7 @@ func projectSnapshot(p *model.Pass) {
 		return
 	}
 	s := p.Status
-	s["currentVersion"], s["templateRevision"], s["imageDigest"] = snap.Bundle.Version, snap.Bundle.TemplateRevision, snap.Bundle.Digests["kubeovn"]
+	s["currentVersion"] = snap.Bundle.Version
 	s["appliedRevision"], s["appliedConfigHash"] = snap.Revision, snap.ConfigHash
 	c := section(s, "central")
 	c["layout"], c["mode"], c["replicas"], c["topologyRevision"] = "PerMember", model.CentralStatusMode(snap.Bindings), int64(len(snap.Bindings)), snap.TopologyRevision
@@ -189,9 +193,16 @@ func projectSnapshot(p *model.Pass) {
 	if s["upgrade"] == nil {
 		s["upgrade"] = map[string]any{"phase": "Idle"}
 	}
+	if p.State.Release != nil || !p.Managed && snap.Bundle.Version != p.Bundle.Version {
+		return
+	}
+	// A staged target has no issued release. Rebuild the last outcome before
+	// admission so revoking downgrade approval cannot leave a stale pause.
 	completed, _ := p.State.Upgrade["completed"].(map[string]any)
-	if completed["completedTime"] == snap.CompletedAt.Format(time.RFC3339) && p.Installation.GetGeneration() == snap.Generation && sameRelease(snap.Bundle, p.Bundle) && !releasePaused(p) {
+	if completed["phase"] == "Completed" && completed["toVersion"] == snap.Bundle.Version {
 		s["upgrade"] = runtime.DeepCopyJSON(completed)
+	} else if updating(p) || str(s, "upgrade", "phase") == "Paused" {
+		s["upgrade"] = map[string]any{"phase": "Idle"}
 	}
 }
 
@@ -209,9 +220,12 @@ func copyFields(src map[string]any, fields ...string) map[string]any {
 // coordinates and ServiceAccount pull-secret mapping stay in reconciliation
 // state.
 func adoptionStatus(src map[string]any) map[string]any {
-	out := copyFields(src, "phase", "targetVersion", "sourceImageDigest", "targetImageDigest",
+	out := copyFields(src, "phase", "targetVersion",
 		"observedGeneration", "reason", "lastCheckpoint", "sharedReplicasTarget", "currentMember",
 		"completedMembers", "detectedVersion", "driftSummary", "message", "planHash")
+	if digest := str(src, "sourceImageDigest"); digest != "" {
+		out["sourceImageDigest"] = digest
+	}
 	if imp, ok := src["configImport"].(map[string]any); ok {
 		out["configImport"] = copyFields(imp, "phase", "helmRevision", "sourceHash", "configHash")
 	}
@@ -229,7 +243,7 @@ func commitAdoption(p *model.Pass, count int) {
 			history[k] = v
 		}
 	}
-	history["targetVersion"], history["targetImageDigest"] = p.Bundle.Version, p.Bundle.Digests["kubeovn"]
+	history["targetVersion"] = p.Bundle.Version
 	history["phase"], history["lastCheckpoint"] = "Adopted", "Committed"
 	history["observedGeneration"] = p.Installation.GetGeneration()
 	history["sharedReplicasTarget"], history["completedMembers"] = int64(0), memberNames(count)
@@ -329,9 +343,8 @@ func (r *Reconciler) finish(ctx context.Context, w *writer, res model.Result, st
 	}
 	s := p.Status
 	for key, value := range map[string]string{
-		"operatorVersion":         r.bundle.OperatorVersion,
-		"desiredVersion":          r.bundle.Version,
-		"desiredTemplateRevision": r.bundle.TemplateRevision,
+		"operatorVersion": r.bundle.OperatorVersion,
+		"desiredVersion":  r.bundle.Version,
 	} {
 		if stepErr != nil && res.Reason == "RecoveryRequired" {
 			if _, exists := s[key]; exists {
@@ -364,24 +377,21 @@ func (r *Reconciler) finish(ctx context.Context, w *writer, res model.Result, st
 }
 
 var managedStatusFields = map[string]bool{
-	"observedGeneration":      true,
-	"operatorVersion":         true,
-	"desiredVersion":          true,
-	"desiredTemplateRevision": true,
-	"currentVersion":          true,
-	"appliedRevision":         true,
-	"templateRevision":        true,
-	"imageDigest":             true,
-	"bootstrap":               true,
-	"appliedConfigHash":       true,
-	"adoption":                true,
-	"central":                 true,
-	"tls":                     true,
-	"upgrade":                 true,
-	"components":              true,
-	"conditions":              true,
-	"uninstall":               true,
-	"reconciliation":          true,
+	"observedGeneration": true,
+	"operatorVersion":    true,
+	"desiredVersion":     true,
+	"currentVersion":     true,
+	"appliedRevision":    true,
+	"bootstrap":          true,
+	"appliedConfigHash":  true,
+	"adoption":           true,
+	"central":            true,
+	"tls":                true,
+	"upgrade":            true,
+	"components":         true,
+	"conditions":         true,
+	"uninstall":          true,
+	"reconciliation":     true,
 }
 
 // syncDurableReconciliation keeps the status being written anchored to the
@@ -426,13 +436,13 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 		if adopting(p) {
 			a := section(s, "adoption")
 			a["reason"], a["message"] = "UpgradePausePending", res.Message
-		} else if releasePaused(p) {
+		} else if p.ReleasePaused() {
+			pauseRelease(p)
 			u := section(s, "upgrade")
 			u["phase"], u["reason"], u["message"] = "ApplyingComponents", "UpgradePausePending", res.Message
-			u["observedGeneration"] = p.Installation.GetGeneration()
 		}
 	}
-	if p.State.Adopted || p.State.Adoption["networkWriteStarted"] == true {
+	if p.State.Adopted || p.State.Adoption["transferStarted"] == true {
 		adoptionMatches(p)
 	}
 	if a, ok := s["adoption"].(map[string]any); ok {
@@ -491,8 +501,13 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 	}
 	plannedInterruption := committed && observed && p.Managed && stepErr == nil && !res.Done &&
 		reason == dbFailure && plannedSingleRestart(p)
-	if committed && p.Managed && degraded && updating(p) && str(s, "upgrade", "reason") != "UpgradePausePending" && !plannedInterruption {
+	// Admission may block a resumed release before startUpgrade refreshes
+	// its phase. Keep the issued checkpoint and report the current blocker.
+	activeUpgrade := updating(p) && str(s, "upgrade", "reason") != "UpgradePausePending" ||
+		p.State.Release != nil && !p.Paused
+	if committed && p.Managed && degraded && activeUpgrade && !plannedInterruption {
 		u := section(s, "upgrade")
+		u["observedGeneration"] = p.Installation.GetGeneration()
 		u["phase"], u["reason"], u["message"] = "Failed", "UpgradeFailed", res.Message
 		if reason == "RecoveryRequired" {
 			u["phase"], u["reason"] = "ManualRecoveryRequired", reason
@@ -500,7 +515,9 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 	}
 	held := res.Reason == "UpgradePaused" || str(s, "upgrade", "phase") == "Paused" && p.Paused && res.Done
 	releaseOpen := p.State.Release != nil && str(s, "upgrade", "phase") != "Paused" && str(s, "adoption", "phase") != "Paused"
-	unsettled := p.State.Pending != nil || transition || res.Reason == "ReconciliationPausePending" || releaseOpen || updating(p)
+	// A workload fault may replace the pending reason during adoption.
+	unsettled := p.State.Pending != nil || transition || p.RolloutPending || res.Reason == "ReconciliationPausePending" ||
+		!p.Managed && !res.Done && verifyingAdoption(p) || releaseOpen || updating(p)
 	handoff := res.Done && res.Reason == "ReconciliationPaused" && p.State.Pending == nil && len(p.State.Move) == 0 && !model.AdoptionUnsettled(p.State.Adoption)
 	paused := !p.Managed && (!unsettled || handoff) && stepErr == nil
 	availableReason, availableMessage := reason, res.Message
@@ -549,14 +566,14 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 // A planned single-replica update interrupts both databases while the new
 // Pod starts. Do not excuse placement or identity conflicts during this wait.
 func plannedSingleRestart(p *model.Pass) bool {
-	return p.State.ActiveSlot == model.SlotName(0) && str(p.Status, "upgrade", "phase") == "CentralUpgrade" &&
+	return p.State.Applied != nil && p.State.ActiveSlot == model.SlotName(0) &&
 		len(p.Bindings) == 1 && len(p.State.Applied.Bindings) == 1 &&
 		!topologyChanged(p.State.Applied.Bindings, p.Bindings) && !topologyConflict(p)
 }
 
 func updating(p *model.Pass) bool {
 	switch str(p.Status, "upgrade", "phase") {
-	case "Rendering", "VersionPinning", "ApplyingComponents", "CentralUpgrade", "PostVerification", "ManualRecoveryRequired", "Failed":
+	case "VersionPinning", "ApplyingComponents", "CentralUpgrade", "PostVerification", "ManualRecoveryRequired", "Failed":
 		return true
 	}
 	return false
@@ -692,10 +709,14 @@ func appendStatusMessage(current, detail string) string {
 }
 
 func topologyMatches(p *model.Pass) bool {
-	if p.State.Applied == nil || len(p.State.Applied.Bindings) == 0 || len(p.Bindings) != len(p.State.Applied.Bindings) {
+	return p.State.Applied != nil && observationsMatchBindings(p, p.State.Applied.Bindings)
+}
+
+func observationsMatchBindings(p *model.Pass, bindings []model.Binding) bool {
+	if len(bindings) == 0 || len(p.Bindings) != len(bindings) {
 		return false
 	}
-	for i, b := range p.State.Applied.Bindings {
+	for i, b := range bindings {
 		o, ok := p.Observations[i]
 		pod := p.Pods[i]
 		if !ok || pod == nil || pod.DeletionTimestamp != nil || pod.UID == "" || o.PodUID != pod.UID ||

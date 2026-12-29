@@ -729,6 +729,29 @@ func TestApplyClearsRemovedManagedMetadataAndPreservesUnrelatedEntries(t *testin
 	}
 }
 
+func TestApplyRepairsDeploymentStrategyDrift(t *testing.T) {
+	t.Parallel()
+	target := desiredDeployment()
+	target.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType
+	live := target.DeepCopy()
+	live.UID = objectUID
+	surge := intstr.FromString("25%")
+	live.Spec.Strategy = appsv1.DeploymentStrategy{
+		Type:          appsv1.RollingUpdateDeploymentStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateDeployment{MaxSurge: &surge},
+	}
+	c := newClient(t, live)
+	for _, wantChanged := range []bool{true, false} {
+		got, changed, err := Apply(t.Context(), c, target, target.DeepCopy(), objectUID, false)
+		if err != nil || changed != wantChanged {
+			t.Fatalf("Apply() changed=%t, want %t, err=%v", changed, wantChanged, err)
+		}
+		if strategy := got.(*appsv1.Deployment).Spec.Strategy; strategy != target.Spec.Strategy {
+			t.Fatalf("strategy = %#v, want Recreate without rollingUpdate", strategy)
+		}
+	}
+}
+
 func TestApplyDaemonSetClearsIncompatibleUpdateStrategy(t *testing.T) {
 	t.Parallel()
 	maxUnavailable := intstr.FromInt32(1)

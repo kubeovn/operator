@@ -57,14 +57,6 @@ func parseRunOptions(args []string, stderr io.Writer, getenv func(string) string
 	flags.StringVar(&opts.HealthProbeBindAddress, "health-probe-bind-address", opts.HealthProbeBindAddress, "Address for the /healthz and /readyz endpoints")
 	flags.BoolVar(&opts.LeaderElection, "leader-elect", opts.LeaderElection, "Elect one Network Controller before dispatching network changes")
 	flags.StringVar(&opts.ReleasePath, "release", opts.ReleasePath, "Path to the component release manifest")
-	flags.Func("bundle", "Deprecated alias for --release", func(path string) error {
-		// Older Helm and OLM Deployments keep this argument during image-only upgrades.
-		if path == "/etc/kube-ovn-operator/bundle.json" {
-			path = DefaultReleasePath
-		}
-		opts.ReleasePath = path
-		return nil
-	})
 	if err := flags.Parse(args); err != nil {
 		return Options{}, err
 	}

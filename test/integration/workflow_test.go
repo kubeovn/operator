@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -252,7 +251,7 @@ func workflowSpec() map[string]any {
 		"config": map[string]any{
 			"namespace": workflowNamespace,
 			"image": map[string]any{
-				"registry": "registry.example.test",
+				"registry": "registry.example.test:5000",
 				"repositories": map[string]any{
 					"kubeovn": "kubeovn/kube-ovn",
 					"natGw":   "kubeovn/vpc-nat-gateway",
@@ -268,15 +267,8 @@ func workflowSpec() map[string]any {
 
 func workflowBundle() model.Bundle {
 	return model.Bundle{
-		OperatorVersion:  "v0.1.0",
-		Version:          "v1.18.0",
-		TemplateRevision: "workflow-revision",
-		ProfileID:        "workflow-profile",
-		Digests: map[string]string{
-			"kubeovn": "sha256:" + strings.Repeat("a", 64),
-			"natGw":   "sha256:" + strings.Repeat("b", 64),
-			"dpdk":    "sha256:" + strings.Repeat("c", 64),
-		},
+		OperatorVersion:     "v0.1.0",
+		Version:             "v1.18.0",
 		Architectures:       []string{"amd64"},
 		UpgradeFrom:         []string{"v1.17.2"},
 		MinimumAdoptVersion: "v1.16.23",
@@ -491,8 +483,18 @@ func assertWorkflowRendered(ctx context.Context, t *testing.T, env *testEnvironm
 	if err := c.Get(ctx, client.ObjectKey{Name: "kube-ovn-controller", Namespace: workflowNamespace}, &controllerDeployment); err != nil {
 		t.Fatalf("get Controller Deployment: %v", err)
 	}
-	if !workflowHasImage(&controllerDeployment, "registry.example.test/kubeovn/kube-ovn@sha256:"+strings.Repeat("a", 64)) {
-		t.Fatal("Controller Deployment does not use the configured registry and immutable image digest")
+	image := "registry.example.test:5000/kubeovn/kube-ovn:" + workflowBundle().Version
+	for _, deployment := range []*appsv1.Deployment{&controllerDeployment, &central} {
+		if !workflowHasImage(deployment, image) {
+			t.Fatalf("Deployment %s does not use %s", deployment.Name, image)
+		}
+	}
+	var natConfig corev1.ConfigMap
+	if err := c.Get(ctx, client.ObjectKey{Name: "ovn-vpc-nat-config", Namespace: workflowNamespace}, &natConfig); err != nil {
+		t.Fatalf("read NAT gateway config: %v", err)
+	}
+	if want := "registry.example.test:5000/kubeovn/vpc-nat-gateway:" + workflowBundle().Version; natConfig.Data["image"] != want {
+		t.Fatalf("NAT gateway image = %q, want %q", natConfig.Data["image"], want)
 	}
 	if !workflowHasContainerArg(&controllerDeployment, "--enable-anp=false") ||
 		workflowHasContainerArg(&controllerDeployment, "--enable-anp=true") {

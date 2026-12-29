@@ -106,9 +106,12 @@ func installImportedSource(ctx context.Context, p *model.Pass, source *helmimpor
 	state["sourceHash"] = sourceHash
 	state["configHash"] = configHash
 	state["detectedVersion"] = source.Version
-	state["sourceImageDigest"] = source.ImageDigest
+	if source.ImageDigest != "" {
+		state["sourceImageDigest"] = source.ImageDigest
+	} else {
+		delete(state, "sourceImageDigest")
+	}
 	state["targetVersion"] = p.Bundle.Version
-	state["targetImageDigest"] = p.Bundle.Digests["kubeovn"]
 	state[adoptionImportedConfig] = deepCopyMap(resolved)
 	state[adoptionConfigImport] = map[string]any{
 		"phase":        "Pending",
@@ -357,10 +360,7 @@ func continueImport(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if p.Bundle.Version != "" {
 		state["targetVersion"] = p.Bundle.Version
 	}
-	if p.Bundle.Digests["kubeovn"] != "" {
-		state["targetImageDigest"] = p.Bundle.Digests["kubeovn"]
-	}
-	if mapBool(state, adoptionNetworkWriteStarted) && !requestCoordinatesMatch(p) {
+	if transferStarted(p) && !requestCoordinatesMatch(p) {
 		state["message"] = fmt.Sprintf("Continuing recorded source %s/%s; edits to spec.adoption do not redirect an active transfer",
 			mapString(state, "releaseNamespace"), mapString(state, "releaseName"))
 	}
@@ -526,7 +526,10 @@ func finishPrepare(ctx context.Context, p *model.Pass) (model.Result, error) {
 		} else {
 			nodes := &corev1.NodeList{}
 			if err = p.Client.List(ctx, nodes); err == nil {
-				err = release.Validate(p.Bundle, nil, source, nodes.Items)
+				err = release.Validate(p.Bundle, source, nodes.Items)
+			}
+			if err == nil {
+				err = release.ValidateDPDK(p.Config, nodes.Items)
 			}
 			if err == nil {
 				_, err = release.Images(p.Bundle, p.Config)
@@ -607,7 +610,7 @@ func verifyAdoptionRequest(p *model.Pass) (string, string, error) {
 	}
 	if recordedName != "" || recordedNamespace != "" {
 		if mode != "Adopt" || name != recordedName || namespace != recordedNamespace {
-			return "", "", errors.New("spec.adoption changed before network transfer; retire this unused request and create a fresh one")
+			return "", "", fmt.Errorf("spec.adoption changed before network transfer; restore Adopt for Helm release %s/%s to resume", recordedNamespace, recordedName)
 		}
 		return recordedName, recordedNamespace, nil
 	}

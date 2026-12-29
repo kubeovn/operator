@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,24 +13,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/config"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-func testDigest(character string) string {
-	return "sha256:" + strings.Repeat(character, 64)
-}
-
 func testBundle() model.Bundle {
 	return model.Bundle{
-		OperatorVersion:  "v0.1.0",
-		Version:          "v1.18.0",
-		TemplateRevision: "rev-2026-12",
-		ProfileID:        "kube-ovn-v1.18-hostpath-geneve",
-		Digests: map[string]string{
-			ComponentKubeOVN:    testDigest("a"),
-			ComponentNatGateway: testDigest("b"),
-			ComponentDPDK:       testDigest("c"),
-		},
+		OperatorVersion:     "v0.1.0",
+		Version:             "v1.18.0",
 		Architectures:       []string{"amd64", "arm64"},
 		UpgradeFrom:         []string{"v1.17.2"},
 		MinimumAdoptVersion: "v1.16.23",
@@ -55,13 +46,6 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
 	raw := `{
   "operatorVersion": " v0.1.0 ",
   "version": "v1.18.0",
-  "templateRevision": "rev-2026-12",
-  "profileID": "kube-ovn-v1.18-hostpath-geneve",
-  "digests": {
-    "kubeovn": "` + testDigest("a") + `",
-    "natGw": "` + testDigest("b") + `",
-    "dpdk": "` + testDigest("c") + `"
-  },
   "architectures": ["ARM64", "amd64", "amd64"],
   "upgradeFrom": ["v1.17.2", "v1.17.2"],
   "minimumAdoptVersion": " v1.16.23 "
@@ -73,7 +57,7 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if bundle.OperatorVersion != "v0.1.0" || bundle.ProfileID != "kube-ovn-v1.18-hostpath-geneve" {
+	if bundle.OperatorVersion != "v0.1.0" || bundle.Version != "v1.18.0" {
 		t.Fatalf("bundle metadata = %#v", bundle)
 	}
 	if !slices.Equal(bundle.Architectures, []string{"amd64", "arm64"}) {
@@ -98,7 +82,7 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(canonical JSON as YAML) error = %v", err)
 	}
-	if fromJSON.Version != bundle.Version || fromJSON.Digests[ComponentDPDK] != testDigest("c") {
+	if !reflect.DeepEqual(fromJSON, bundle) {
 		t.Fatalf("round trip = %#v", fromJSON)
 	}
 }
@@ -115,12 +99,9 @@ func TestDecodeRejectsUnsafeBundleInputs(t *testing.T) {
 	}{
 		{name: "empty", raw: " \n"},
 		{name: "unknown field", raw: strings.Replace(string(validJSON), `{`, `{"unexpected":true,`, 1)},
-		{name: "obsolete adoption list", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"adoptFrom":["v1.16.23"]`, 1)},
 		{name: "trailing document", raw: string(validJSON) + "\n" + string(validJSON)},
 		{name: "missing version", raw: strings.Replace(string(validJSON), `"version":"v1.18.0",`, ``, 1)},
-		{name: "missing digest", raw: strings.Replace(string(validJSON), `"dpdk":"`+testDigest("c")+`"`, `"dpdk":""`, 1)},
-		{name: "uppercase digest", raw: strings.Replace(string(validJSON), `"kubeovn":"`+testDigest("a")+`"`, `"kubeovn":"sha256:`+strings.Repeat("A", 64)+`"`, 1)},
-		{name: "unknown digest", raw: strings.Replace(string(validJSON), `"dpdk":`, `"unknown":`, 1)},
+		{name: "missing operator version", raw: strings.Replace(string(validJSON), `"operatorVersion":"v0.1.0",`, ``, 1)},
 		{name: "empty architectures", raw: strings.Replace(string(validJSON), `"architectures":["amd64","arm64"]`, `"architectures":[]`, 1)},
 		{name: "whitespace version", raw: strings.Replace(string(validJSON), `"version":"v1.18.0"`, `"version":"v1.18.0 bad"`, 1)},
 		{name: "non-semantic minimum adoption version", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.16"`, 1)},
@@ -148,7 +129,7 @@ func TestWriteFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if loaded.Version != bundle.Version || loaded.Digests[ComponentKubeOVN] != bundle.Digests[ComponentKubeOVN] {
+	if !reflect.DeepEqual(loaded, bundle) {
 		t.Fatalf("loaded = %#v, want %#v", loaded, bundle)
 	}
 	entries, err := os.ReadDir(filepath.Dir(path))
@@ -160,7 +141,7 @@ func TestWriteFileRoundTrip(t *testing.T) {
 	}
 }
 
-func TestImagesResolvesImmutableReferences(t *testing.T) {
+func TestImagesResolvesVersionTags(t *testing.T) {
 	bundle := testBundle()
 	cfg := map[string]any{
 		"image": map[string]any{
@@ -177,17 +158,38 @@ func TestImagesResolvesImmutableReferences(t *testing.T) {
 		t.Fatalf("Images() error = %v", err)
 	}
 	wants := map[string]string{
-		ComponentKubeOVN:    "registry.example:5000/kubeovn/kube-ovn@" + testDigest("a"),
-		ComponentNatGateway: "registry.example:5000/kubeovn/vpc-nat-gateway@" + testDigest("b"),
-		ComponentDPDK:       "registry.example:5000/kubeovn/kube-ovn@" + testDigest("c"),
+		ComponentKubeOVN:    "registry.example:5000/kubeovn/kube-ovn:v1.18.0",
+		ComponentNatGateway: "registry.example:5000/kubeovn/vpc-nat-gateway:v1.18.0",
+		ComponentDPDK:       "registry.example:5000/kubeovn/kube-ovn:v1.18.0-dpdk-x86",
 	}
 	for name, want := range wants {
 		if images[name] != want {
 			t.Errorf("images[%q] = %q, want %q", name, images[name], want)
 		}
 	}
-	if got := bundle.Digests[ComponentKubeOVN]; got != testDigest("a") {
-		t.Fatalf("Images mutated bundle digests: %q", got)
+}
+
+func TestVersionIsValidForWorkloadLabelsAndImageTags(t *testing.T) {
+	bundle := testBundle()
+	bundle.MinimumAdoptVersion = ""
+	cfg := imageConfig("docker.io", "kubeovn/kube-ovn", "kubeovn/vpc-nat-gateway")
+	for _, v := range []string{"-dev", ".test", "a/b", "v1.18.0+build", "a@b", "a:b", "_dev", "dev.", "dev-", "dev_"} {
+		bundle.Version = v
+		var profile *ProfileError
+		if _, err := Normalize(bundle); !errors.As(err, &profile) || profile.Field != "version" {
+			t.Errorf("Normalize(version=%q) = %v, want version error", v, err)
+		}
+	}
+	bundle = testBundle()
+	const prefix = "v1.18.1-"
+	bundle.Version = prefix + strings.Repeat("x", 63-len(prefix))
+	images, err := Images(bundle, cfg)
+	if err != nil || images[ComponentDPDK] != "docker.io/kubeovn/kube-ovn:"+bundle.Version+"-dpdk-x86" {
+		t.Fatalf("Images(longest version) = %v, %v", images, err)
+	}
+	bundle.Version += "x"
+	if _, err := Normalize(bundle); !errors.Is(err, ErrUnsupportedReleaseProfile) || !strings.Contains(err.Error(), "app.kubernetes.io/version") {
+		t.Fatalf("Normalize(64-character version) = %v, want version label error", err)
 	}
 }
 
@@ -202,7 +204,7 @@ func TestImagesRejectsInvalidLocations(t *testing.T) {
 		{name: "missing main repository", cfg: imageConfig("registry.example", "", "vpc-nat-gateway"), path: "spec.config.image.repositories.kubeovn"},
 		{name: "missing nat repository", cfg: imageConfig("registry.example", "kube-ovn", ""), path: "spec.config.image.repositories.natGw"},
 		{name: "repository with tag", cfg: imageConfig("registry.example", "kube-ovn:v1", "vpc-nat-gateway"), path: "spec.config.image.repositories.kubeovn"},
-		{name: "repository with digest", cfg: imageConfig("registry.example", "kube-ovn@"+testDigest("a"), "vpc-nat-gateway"), path: "spec.config.image.repositories.kubeovn"},
+		{name: "repository with digest", cfg: imageConfig("registry.example", "kube-ovn@sha256:"+strings.Repeat("a", 64), "vpc-nat-gateway"), path: "spec.config.image.repositories.kubeovn"},
 		{name: "non-string registry", cfg: map[string]any{"image": map[string]any{"registry": int64(1)}}, path: "spec.config.image.registry"},
 	}
 	for _, test := range tests {
@@ -231,19 +233,74 @@ func imageConfig(registry, mainRepo, natRepo string) map[string]any {
 
 func TestValidateChecksNodeArchitectures(t *testing.T) {
 	bundle := testBundle()
-	if err := Validate(bundle, nil, "", testNodes("amd64", "arm64")); err != nil {
+	if err := Validate(bundle, "", testNodes("amd64", "arm64")); err != nil {
 		t.Fatalf("Validate() matching nodes error = %v", err)
 	}
-	if err := Validate(bundle, nil, "", nil); err != nil {
+	if err := Validate(bundle, "", nil); err != nil {
 		t.Fatalf("Validate() without nodes error = %v", err)
 	}
-	err := Validate(bundle, nil, "", testNodes("amd64", "ppc64le"))
+	err := Validate(bundle, "", testNodes("amd64", "ppc64le"))
 	if !errors.Is(err, ErrUnsupportedReleaseProfile) {
 		t.Fatalf("Validate() unsupported architecture error = %v", err)
 	}
-	err = Validate(bundle, nil, "", testNodes(""))
+	err = Validate(bundle, "", testNodes(""))
 	if err == nil || !strings.Contains(err.Error(), "architecture is unknown") {
 		t.Fatalf("Validate() unknown architecture error = %v", err)
+	}
+}
+
+func TestValidateDPDKOnMixedArchitectures(t *testing.T) {
+	nodes := testNodes("amd64", "arm64")
+	nodes[0].Labels = map[string]string{"ovn.kubernetes.io/ovs_dp_type": "userspace"}
+	cfg := map[string]any{"ovsOvn": map[string]any{"dpdkHybrid": map[string]any{"enabled": true}}}
+	if err := ValidateDPDK(cfg, nodes); err != nil {
+		t.Fatalf("arm64 kernel datapath should remain available: %v", err)
+	}
+	nodes[1].Labels = nodes[0].Labels
+	if err := ValidateDPDK(cfg, nodes); !errors.Is(err, ErrUnsupportedReleaseProfile) || !strings.Contains(err.Error(), nodes[1].Name) {
+		t.Fatalf("expected an unsupported DPDK node, got %v", err)
+	}
+	if err := ValidateDPDK(nil, nodes); err != nil {
+		t.Fatalf("DPDK disabled: %v", err)
+	}
+}
+
+func TestValidateDPDKEffectiveSelector(t *testing.T) {
+	const datapath = "ovn.kubernetes.io/ovs_dp_type"
+	arm := map[string]any{corev1.LabelArchStable: "arm64"}
+	x86 := map[string]any{corev1.LabelArchStable: "amd64"}
+	for _, tc := range []struct {
+		name             string
+		global, selector map[string]any
+		enabled          bool
+		invalidKey       string
+	}{
+		{"explicit arm64", nil, arm, true, corev1.LabelArchStable},
+		{"inherited arm64", arm, nil, true, corev1.LabelArchStable},
+		{"explicit amd64 overrides global", arm, x86, true, ""},
+		{"empty selector overrides global", arm, map[string]any{}, true, ""},
+		{"kernel only", nil, arm, false, ""},
+		{"userspace selector excludes kernel", nil, map[string]any{datapath: "userspace"}, true, datapath},
+		{"inherited kernel selector excludes userspace", map[string]any{datapath: "kernel"}, nil, true, datapath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Resolve(map[string]any{
+				"global": map[string]any{"nodeSelector": tc.global},
+				"ovsOvn": map[string]any{"nodeSelector": tc.selector, "dpdkHybrid": map[string]any{"enabled": tc.enabled}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = ValidateDPDK(cfg, testNodes("amd64"))
+			if tc.invalidKey != "" {
+				var profile *ProfileError
+				if !errors.As(err, &profile) || profile.Field != "spec.config.ovsOvn.nodeSelector."+tc.invalidKey {
+					t.Fatalf("ValidateDPDK() = %v, want selector error for %s", err, tc.invalidKey)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -251,7 +308,7 @@ func TestValidateAdoptionQualification(t *testing.T) {
 	bundle := testBundle()
 	nodes := testNodes("amd64")
 	for _, source := range []string{"v1.16.23", "v1.17.5", "v1.18.0"} {
-		if err := Validate(bundle, nil, source, nodes); err != nil {
+		if err := Validate(bundle, source, nodes); err != nil {
 			t.Fatalf("Validate(adopt %s) error = %v", source, err)
 		}
 	}
@@ -261,7 +318,7 @@ func TestValidateAdoptionQualification(t *testing.T) {
 		{"unknown", "stable semantic version"},
 		{"v1.19.0", `downgrade to "v1.18.0"`},
 	} {
-		err := Validate(bundle, nil, tc.source, nodes)
+		err := Validate(bundle, tc.source, nodes)
 		var profile *ProfileError
 		if !errors.Is(err, ErrUnsupportedReleaseProfile) || !errors.As(err, &profile) ||
 			profile.Field != "source.version" || profile.Value != tc.source || !strings.Contains(profile.Message, tc.reason) {
@@ -271,60 +328,39 @@ func TestValidateAdoptionQualification(t *testing.T) {
 
 	noAdoption := bundle
 	noAdoption.MinimumAdoptVersion = ""
-	if err := Validate(noAdoption, nil, "", nodes); err != nil {
+	if err := Validate(noAdoption, "", nodes); err != nil {
 		t.Fatalf("Validate(install without minimum) error = %v", err)
 	}
-	if err := Validate(noAdoption, nil, "v1.18.0", nodes); !errors.Is(err, ErrUnsupportedReleaseProfile) ||
+	if err := Validate(noAdoption, "v1.18.0", nodes); !errors.Is(err, ErrUnsupportedReleaseProfile) ||
 		!strings.Contains(err.Error(), "minimumAdoptVersion is unset") {
 		t.Fatalf("Validate(adoption without minimum) error = %v", err)
 	}
 }
 
 func TestValidateManagedTransitions(t *testing.T) {
-	previous := &model.Snapshot{Bundle: testBundle()}
-	previous.Bundle.Version = "v1.17.2"
-	previous.Bundle.TemplateRevision = "rev-previous"
-	previous.Bundle.Digests = map[string]string{
-		ComponentKubeOVN:    testDigest("1"),
-		ComponentNatGateway: testDigest("2"),
-		ComponentDPDK:       testDigest("3"),
-	}
-	nodes := testNodes("amd64")
-	if err := Validate(testBundle(), previous, "", nodes); err != nil {
-		t.Fatalf("Validate(qualified upgrade) error = %v", err)
-	}
-
-	unqualified := testBundle()
-	unqualified.UpgradeFrom = nil
-	err := Validate(unqualified, previous, "", nodes)
-	if !errors.Is(err, ErrUnsupportedReleaseProfile) {
-		t.Fatalf("Validate(unqualified upgrade) error = %v", err)
-	}
-
-	previousHigh := &model.Snapshot{Bundle: testBundle()}
-	targetLow := testBundle()
-	targetLow.Version = "v1.17.2"
-	targetLow.UpgradeFrom = []string{"v1.18.0"}
-	if err := Validate(targetLow, previousHigh, "", nodes); err == nil || !strings.Contains(err.Error(), "downgrade") {
-		t.Fatalf("Validate(downgrade) error = %v", err)
-	}
-
-	sameVersion := testBundle()
-	sameVersion.TemplateRevision = "rev-next"
-	sameVersion.UpgradeFrom = []string{"v1.18.0"}
-	if err := Validate(sameVersion, previousHigh, "", nodes); err != nil {
-		t.Fatalf("Validate(same-version qualified template transition) error = %v", err)
-	}
-	sameVersion.UpgradeFrom = nil
-	if err := Validate(sameVersion, previousHigh, "", nodes); !errors.Is(err, ErrUnsupportedReleaseProfile) {
-		t.Fatalf("Validate(same-version unqualified template transition) error = %v", err)
-	}
-
-	equivalent := testBundle()
-	equivalent.OperatorVersion = "v0.2.0"
-	equivalent.ProfileID = "rebuilt-profile"
-	equivalent.UpgradeFrom = nil
-	if err := Validate(equivalent, previousHigh, "", nodes); err != nil {
-		t.Fatalf("Validate(equivalent effective release) error = %v", err)
+	for _, tc := range []struct {
+		name, from, to string
+		allowDowngrade bool
+		wantErr        error
+	}{
+		{"missing applied version", "", "v1.18.0", true, ErrUnsupportedReleaseProfile},
+		{"qualified upgrade", "v1.17.2", "v1.18.0", false, nil},
+		{"unqualified upgrade", "v1.17.3", "v1.18.0", false, ErrUnsupportedReleaseProfile},
+		{"downgrade permission cannot authorize an upgrade", "v1.17.3", "v1.18.0", true, ErrUnsupportedReleaseProfile},
+		{"same version", "v1.18.0", "v1.18.0", false, nil},
+		{"same version with permission", "v1.18.0", "v1.18.0", true, nil},
+		{"upgradeFrom cannot authorize downgrade", "v1.17.2", "v1.17.1", false, ErrDowngradeNotSupported},
+		{"authorized downgrade", "v1.18.0", "v1.17.5", true, nil},
+		{"prerelease is lower", "v1.18.0", "v1.18.0-rc.1", false, ErrDowngradeNotSupported},
+		{"unknown target", "v1.18.0", "master", true, ErrUnsupportedReleaseProfile},
+		{"unknown source", "master", "v1.17.5", true, ErrUnsupportedReleaseProfile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := testBundle()
+			target.Version = tc.to
+			if err := ValidateTransition(tc.from, target, tc.allowDowngrade); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ValidateTransition() = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }

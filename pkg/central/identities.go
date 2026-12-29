@@ -49,7 +49,7 @@ func learnNativeBinding(ctx context.Context, p *model.Pass, slot int, b model.Bi
 		!databaseHealthy(o.SB, b.SBCID, b.SBSID, b.Address) {
 		return b, false, nil
 	}
-	if err := verifyBindingNode(ctx, p, b); err != nil {
+	if err := VerifyBindingNode(ctx, p, b); err != nil {
 		return b, false, err
 	}
 	return b, true, nil
@@ -85,7 +85,7 @@ func RefreshRejoinedMember(ctx context.Context, p *model.Pass) error {
 			return nil
 		}
 		for _, binding := range candidate {
-			if err := verifyBindingNode(ctx, p, binding); err != nil {
+			if err := VerifyBindingNode(ctx, p, binding); err != nil {
 				return err
 			}
 		}
@@ -95,8 +95,8 @@ func RefreshRejoinedMember(ctx context.Context, p *model.Pass) error {
 	return nil
 }
 
-// A recreated Node may have the same name, address and device number.
-func verifyBindingNode(ctx context.Context, p *model.Pass, b model.Binding) error {
+// VerifyBindingNode checks the bound UID and address before a Central update.
+func VerifyBindingNode(ctx context.Context, p *model.Pass, b model.Binding) error {
 	node := &corev1.Node{}
 	if err := p.Client.Get(ctx, client.ObjectKey{Name: b.Node}, node); err != nil {
 		return fmt.Errorf("read bound Node %s: %w", b.Node, err)

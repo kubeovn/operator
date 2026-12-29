@@ -130,12 +130,22 @@ func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 		t.Fatalf("duplicate commit: %+v %v", result, err)
 	}
 	next.Config["controller"] = map[string]any{"replicas": int64(2)}
-	startUpgrade(next.Pass, false)
+	if res, err := beginTransition(ctx, next.Pass); err != nil || !res.Done {
+		t.Fatalf("configuration change started a version transition: %+v %v", res, err)
+	}
 	if _, err := commit(ctx, next.Pass); err != nil {
 		t.Fatal(err)
 	}
 	if next.State.Applied.Revision != 2 || next.State.Applied.TopologyRevision != 1 {
 		t.Fatal("configuration changed the topology revision")
+	}
+	if str(next.Status, "upgrade", "phase") != "Idle" || next.State.Upgrade["completed"] != nil {
+		t.Fatalf("configuration changed upgrade history: %v", next.Status["upgrade"])
+	}
+	next.Bundle.Version = "v1.19.0"
+	startUpgrade(next.Pass)
+	if _, err := commit(ctx, next.Pass); err != nil {
+		t.Fatal(err)
 	}
 	completed := str(next.Status, "upgrade", "completedTime")
 	if completed == "" {
@@ -148,7 +158,7 @@ func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 	if _, err := commit(ctx, next.Pass); err != nil {
 		t.Fatal(err)
 	}
-	if next.State.Applied.Revision != 3 || next.State.Applied.TopologyRevision != 2 || str(next.Status, "upgrade", "completedTime") != completed {
+	if next.State.Applied.Revision != 4 || next.State.Applied.TopologyRevision != 2 || str(next.Status, "upgrade", "completedTime") != completed {
 		t.Fatal("member replacement must not complete another release upgrade")
 	}
 	assertNoJournalConfigMaps(t, reconciler.client)
@@ -262,6 +272,31 @@ func TestCoreAvailableChecksEveryOVSGroup(t *testing.T) {
 				t.Fatalf("coreAvailable() = %t, want %t", got, test.want)
 			}
 		})
+	}
+}
+
+func TestUpgradeAttemptAfterDowngrade(t *testing.T) {
+	p := statusOnlyPass()
+	p.State.Applied.Bundle.Version = "v1.17.5"
+	p.State.Applied.Revision = 1
+	p.Bundle.Version = "v1.18.0"
+	startUpgrade(p)
+	first := str(p.Status, "upgrade", "attemptId")
+
+	// A member replacement can finish while the release is paused.
+	p.State.Applied.Revision++
+	p.State.Applied.TopologyRevision++
+	startUpgrade(p)
+	if next := str(p.Status, "upgrade", "attemptId"); next == "" || next != first {
+		t.Fatalf("a topology commit changed the active upgrade ID from %q to %q", first, next)
+	}
+
+	// The upgrade and a subsequent authorized downgrade both committed.
+	p.State.Applied.Revision += 2
+	p.State.Upgrade = map[string]any{"completed": map[string]any{"phase": "Completed", "attemptId": "downgrade", "toVersion": "v1.17.5"}}
+	startUpgrade(p)
+	if next := str(p.Status, "upgrade", "attemptId"); next == "" || next == first {
+		t.Fatalf("a later upgrade reused attempt ID %q", first)
 	}
 }
 

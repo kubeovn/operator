@@ -1,4 +1,4 @@
-// Command verify-release validates a release profile before image assembly.
+// Command verify-release validates a release manifest before image assembly.
 package main
 
 import (
@@ -64,7 +64,7 @@ func run(args []string, stdout, stderr io.Writer, execute commandExecutor) int {
 			return 1
 		}
 	}
-	fmt.Fprintf(stdout, "Operator %s, Kube-OVN %s, profile %s\n", bundle.OperatorVersion, bundle.Version, bundle.ProfileID)
+	fmt.Fprintf(stdout, "Operator %s, Kube-OVN %s\n", bundle.OperatorVersion, bundle.Version)
 	return 0
 }
 

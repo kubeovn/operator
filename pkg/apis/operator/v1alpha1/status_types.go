@@ -122,9 +122,8 @@ type NodeOverrideRecord struct {
 
 // UpgradeState records a managed release transition and its completed status snapshot.
 type UpgradeState struct {
-	ReleaseConfig JSONObject        `json:"releaseConfig"`
-	VersionPin    map[string]string `json:"versionPin"`
-	Completed     *UpgradeStatus    `json:"completed,omitempty"`
+	VersionPin map[string]string `json:"versionPin"`
+	Completed  *UpgradeStatus    `json:"completed,omitempty"`
 }
 
 func (in UpgradeState) MarshalJSON() ([]byte, error) {
@@ -186,16 +185,13 @@ func (in AppliedSnapshot) MarshalJSON() ([]byte, error) {
 	return marshalWithoutNulls(alias(in))
 }
 
-// ReleaseBundle is the immutable packaged component release bundle state.
+// ReleaseBundle records the Kube-OVN version and compatibility settings of an Operator build.
 type ReleaseBundle struct {
-	OperatorVersion     string            `json:"operatorVersion,omitempty"`
-	Version             string            `json:"version,omitempty"`
-	TemplateRevision    string            `json:"templateRevision,omitempty"`
-	ProfileID           string            `json:"profileID,omitempty"`
-	Digests             map[string]string `json:"digests"`
-	Architectures       []string          `json:"architectures"`
-	UpgradeFrom         []string          `json:"upgradeFrom"`
-	MinimumAdoptVersion string            `json:"minimumAdoptVersion,omitempty"`
+	OperatorVersion     string   `json:"operatorVersion,omitempty"`
+	Version             string   `json:"version,omitempty"`
+	Architectures       []string `json:"architectures"`
+	UpgradeFrom         []string `json:"upgradeFrom"`
+	MinimumAdoptVersion string   `json:"minimumAdoptVersion,omitempty"`
 }
 
 func (in ReleaseBundle) MarshalJSON() ([]byte, error) {
@@ -226,13 +222,14 @@ func (in MemberBinding) MarshalJSON() ([]byte, error) {
 
 // InventoryEntry is one verified owned resource identity and its managed fields.
 type InventoryEntry struct {
-	APIVersion string    `json:"apiVersion,omitempty"`
-	Kind       string    `json:"kind,omitempty"`
-	Namespace  string    `json:"namespace,omitempty"`
-	Name       string    `json:"name,omitempty"`
-	UID        types.UID `json:"uid,omitempty"`
-	Managed    []byte    `json:"managed"`
-	Retain     bool      `json:"retain,omitempty"`
+	APIVersion        string    `json:"apiVersion,omitempty"`
+	Kind              string    `json:"kind,omitempty"`
+	Namespace         string    `json:"namespace,omitempty"`
+	Name              string    `json:"name,omitempty"`
+	UID               types.UID `json:"uid,omitempty"`
+	RolloutGeneration int64     `json:"rolloutGeneration,omitempty"`
+	Managed           []byte    `json:"managed"`
+	Retain            bool      `json:"retain,omitempty"`
 }
 
 func (in InventoryEntry) MarshalJSON() ([]byte, error) {

@@ -53,7 +53,7 @@ func TestSyncAdoptionStatusWithholdsPlanHashWhilePreTransferTargetIsUnsupported(
 	delete(state, adoptionTransferStarted)
 	state[adoptionNetworkWriteStarted] = true
 	syncAdoptionStatus(p)
-	assertPlanHashProjected(t, p, "plan-hash")
+	assertNoPlanHashProjected(t, p)
 	assertPlanRecordPreserved(t, p, originalPlan, "plan-hash")
 
 	delete(state, adoptionPlan)

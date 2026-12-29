@@ -120,6 +120,16 @@ func TestStandaloneRestartReportsDatabaseAvailability(t *testing.T) {
 	}
 }
 
+func TestPlannedSingleRestartDuringNormalReconciliation(t *testing.T) {
+	p := singleRestartPass(1)
+	p.Status["upgrade"] = map[string]any{"phase": "Idle"}
+	report(p, model.Result{Reason: "CentralUpdatePending"}, nil)
+	checkSingleRestartConditions(t, p, "CentralQuorumLost", "True")
+	if u := singleRestartUpgrade(t, p); u["phase"] != "Idle" {
+		t.Fatalf("configuration change started an upgrade: %#v", u)
+	}
+}
+
 func TestPlannedSingleVoterRestartKeepsUpgradeProgressing(t *testing.T) {
 	tests := []struct {
 		name   string

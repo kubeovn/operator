@@ -189,6 +189,9 @@ class Cluster:
                     "E2E_NETWORK_IMAGE", "docker.io/rancher/mirrored-library-busybox:1.36.1")
             if suite == "upgrade":
                 profile["E2E_UPGRADE_IMAGE"] = os.environ["E2E_UPGRADE_IMAGE"]
+                # Pin the expected workload names with the image pair. The
+                # default same-version fixture requires equivalent templates.
+                profile["E2E_EXPECTED_TEMPLATE_CHANGES"] = os.getenv("E2E_EXPECTED_TEMPLATE_CHANGES", "")
             run("bash", SCRIPTS / "load-images.sh")
             if record["stage"] == "init":
                 record["stage"] = "loaded"

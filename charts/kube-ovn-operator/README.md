@@ -115,6 +115,8 @@ The hook has annotations `helm.sh/hook: post-install`, `helm.sh/resource-policy:
 
 ### Upgrade and update CRDs explicitly
 
+The selected Operator image supplies the Kube-OVN version. Check that your registry serves the required component tags. `spec.upgrade.paused` allows normal same-version reconciliation.
+
 Before applying the CRDs, run `kubectl get kubeovninstallation cluster --ignore-not-found -o yaml`. If the command succeeds with no output, skip this check. Otherwise, inspect the stored `spec.config` on the existing Installation. Earlier CRDs could accept invalid strings.
 
 - If present, `networking.pods.nicType` must be `veth-pair`, `offload-port` or `dpdk-port`.

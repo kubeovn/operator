@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
@@ -50,7 +51,10 @@ func Reconcile(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if p.State.Applied == nil {
 		return reconcileBootstrap(ctx, p)
 	}
-	return reconcileManaged(ctx, p)
+	if err := RefreshRejoinedMember(ctx, p); err != nil {
+		return recoveryResult(err.Error()), nil
+	}
+	return ReconcileBoundDeployments(ctx, p)
 }
 
 func ensureStateMaps(state *model.State) {
@@ -248,7 +252,7 @@ func prepareJoinBindings(ctx context.Context, p *model.Pass) error {
 }
 
 func checkFreshStorage(ctx context.Context, p *model.Pass, binding model.Binding) (string, error) {
-	if err := verifyBindingNode(ctx, p, binding); err != nil {
+	if err := VerifyBindingNode(ctx, p, binding); err != nil {
 		return "", err
 	}
 	host, err := inspectBindingHost(ctx, p, binding)
@@ -317,10 +321,9 @@ func completeBootstrap(ctx context.Context, p *model.Pass) (model.Result, error)
 	return model.Result{Done: true, Changed: true, Reason: "CentralReady", Message: "Central databases are ready"}, nil
 }
 
-func reconcileManaged(ctx context.Context, p *model.Pass) (model.Result, error) {
-	if err := RefreshRejoinedMember(ctx, p); err != nil {
-		return recoveryResult(err.Error()), nil
-	}
+// ReconcileBoundDeployments rolls out Central on the recorded bindings. During
+// final adoption verification there is no applied topology to replace yet.
+func ReconcileBoundDeployments(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if err := checkCommittedIdentities(p); err != nil {
 		return recoveryResult(err.Error()), nil
 	}
@@ -329,12 +332,14 @@ func reconcileManaged(ctx context.Context, p *model.Pass) (model.Result, error) 
 		if !ok || slot >= len(p.State.Bindings) {
 			return recoveryResult(fmt.Sprintf("unknown active Central slot %q", p.State.ActiveSlot)), nil
 		}
-		if result, moved, err := reconcileMemberMove(ctx, p, slot); err != nil || moved {
-			return result, err
+		if p.State.Applied != nil {
+			if result, moved, err := reconcileMemberMove(ctx, p, slot); err != nil || moved {
+				return result, err
+			}
 		}
 		return reconcileActiveSlot(ctx, p, slot)
 	}
-	if topologyPendingPublication(p) {
+	if p.State.Applied == nil || topologyPendingPublication(p) {
 		return reconcileHealthyOrRecover(ctx, p)
 	}
 	for slot := range p.State.Bindings {
@@ -384,18 +389,29 @@ func reconcileActiveSlot(ctx context.Context, p *model.Pass, slot int) (model.Re
 	if live == nil || deploymentReplicas(live) == 0 {
 		return recoverMissingDeployments(ctx, p, []int{slot})
 	}
-	changed, err := ensureSlotDeployment(ctx, p, slot, 1)
-	if err != nil {
-		return model.Result{}, err
-	}
-	if changed {
-		return changedResult(reasonUpdatePending, fmt.Sprintf("updating Central slot %s", model.SlotName(slot))), nil
-	}
 	binding, err := workingBinding(p, slot)
 	if err != nil {
 		return recoveryResult(err.Error()), nil
 	}
-	if !slotHealthy(p, slot, binding) {
+	if err := VerifyBindingNode(ctx, p, binding); err != nil {
+		return recoveryResult(err.Error()), nil
+	}
+	// The previous Pod may still report healthy before the Deployment
+	// controller observes the new template.
+	ready := live.Status.ObservedGeneration >= live.Generation && live.Status.UpdatedReplicas >= 1 &&
+		live.Status.AvailableReplicas >= 1 && slotHealthy(p, slot, binding)
+	// If a peer failed while this slot recovered, retire the completed step
+	// first so the next pass can apply any correction to the failed peer.
+	if !ready || allHealthy(p, p.State.Bindings) {
+		changed, err := ensureSlotDeployment(ctx, p, slot, 1)
+		if err != nil {
+			return model.Result{}, err
+		}
+		if changed {
+			return changedResult(reasonUpdatePending, fmt.Sprintf("updating Central slot %s", model.SlotName(slot))), nil
+		}
+	}
+	if !ready {
 		return pendingResult(reasonUpdatePending, fmt.Sprintf("waiting for Central slot %s to become ready", model.SlotName(slot))), nil
 	}
 	if problem := identityProblem(p, slot, binding); problem != "" {
@@ -478,6 +494,11 @@ func reconcileTemplateUpdates(ctx context.Context, p *model.Pass) (model.Result,
 		p.State.ActiveSlot = ""
 		return model.Result{Done: true}, nil
 	}
+	// Healthy local voters can still disagree on membership or leadership.
+	// Gate only a new disruption so an unavailable slot can still be repaired.
+	if len(p.State.Bindings) == 3 && !health.RaftGroupsConverged(p, p.State.Bindings) {
+		return pendingResult(reasonUnavailable, "waiting for both Central Raft groups to confirm the expected voters and a leader before rollout"), nil
+	}
 	slot := differences[0]
 	if err := p.Writer.Check(ctx); err != nil {
 		return model.Result{}, err
@@ -543,7 +564,7 @@ func CheckRestart(ctx context.Context, p *model.Pass, b model.Binding) (bool, er
 	if b.StorageID == "" || b.Standalone && b.HasRaftIDs() || !b.Standalone && !bindingHasIdentities(b) {
 		return false, fmt.Errorf("incomplete Central storage or database identity on Node %s", b.Node)
 	}
-	if err := verifyBindingNode(ctx, p, b); err != nil {
+	if err := VerifyBindingNode(ctx, p, b); err != nil {
 		return false, err
 	}
 	host, err := inspectBindingHost(ctx, p, b)

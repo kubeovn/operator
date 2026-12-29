@@ -160,7 +160,7 @@ func observedPodVersion(pod *corev1.Pod, workloadName string, known map[string]s
 	if version := known[imageIDDigest(status.ImageID)]; version != "" {
 		candidates = append(candidates, version)
 	}
-	if tag := versionFromImage(container.Image); versionTag(tag) {
+	if tag := versionFromImage(workloadName, container.Image); versionTag(tag) {
 		candidates = append(candidates, tag)
 	}
 	version := ""
@@ -196,17 +196,34 @@ func primaryPodContainer(spec *corev1.PodSpec, workloadName string) *corev1.Cont
 	if spec == nil {
 		return nil
 	}
-	if workloadName != "" {
-		for i := range spec.Containers {
-			if spec.Containers[i].Name == workloadName {
-				return &spec.Containers[i]
-			}
+	if len(spec.Containers) == 1 {
+		return &spec.Containers[0]
+	}
+	// Admission can prepend sidecars. Prefer the rendered primary container
+	// name over a workload-name match and never infer it from list order.
+	name := workloadName
+	switch {
+	case workloadName == "ovs-ovn" || workloadName == "ovs-ovn-dpdk":
+		name = "openvswitch"
+	case workloadName == "kube-ovn-cni":
+		name = "cni-server"
+	case workloadName == "kube-ovn-pinger":
+		name = "pinger"
+	case isCentralDeploymentName(workloadName):
+		name = "ovn-central"
+	}
+	var fallback *corev1.Container
+	for i := range spec.Containers {
+		c := &spec.Containers[i]
+		if c.Name == name {
+			return c
+		}
+		// Split-process Helm layouts can name their manager "central".
+		if c.Name == workloadName || workloadName == "ovn-central" && c.Name == "central" {
+			fallback = c
 		}
 	}
-	if len(spec.Containers) == 0 {
-		return nil
-	}
-	return &spec.Containers[0]
+	return fallback
 }
 
 func podContainerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
@@ -265,78 +282,30 @@ func validSHA256Digest(digest string) bool {
 	return true
 }
 
-type digestVersion struct {
-	version  string
-	conflict bool
-}
-
+// Only a Helm source carries verified digest-to-version evidence. A runtime
+// image ID alone does not identify a release across architectures.
 func knownImageVersions(p *model.Pass) map[string]string {
-	catalog := map[string]*digestVersion{}
-	add := func(digest, version string) {
-		digest = imageIDDigest(digest)
-		version = strings.TrimSpace(version)
+	if p == nil {
+		return nil
+	}
+	known := map[string]string{}
+	add := func(adoption map[string]any) {
+		digest := imageIDDigest(asString(adoption["sourceImageDigest"]))
+		version := strings.TrimSpace(asString(adoption["detectedVersion"]))
 		if digest == "" || version == "" {
 			return
 		}
-		existing := catalog[digest]
-		if existing == nil {
-			catalog[digest] = &digestVersion{version: version}
+		if previous, exists := known[digest]; exists && previous != version {
+			// Keep a conflicting digest unknown even if another record repeats a version.
+			known[digest] = ""
 			return
 		}
-		if existing.version != version {
-			existing.conflict = true
-		}
+		known[digest] = version
 	}
-	addBundle := func(bundle model.Bundle) {
-		for _, digest := range bundle.Digests {
-			add(digest, bundle.Version)
-		}
+	if p.State != nil {
+		add(p.State.Adoption)
+		add(p.State.LastAdoption)
 	}
-	if p != nil {
-		addBundle(p.Bundle)
-		if p.State != nil {
-			if p.State.Applied != nil {
-				addBundle(p.State.Applied.Bundle)
-			}
-			if p.State.Release != nil {
-				addBundle(*p.State.Release)
-			}
-			addAdoptionDigests(add, p.State.Adoption, p.Bundle.Version)
-			addAdoptionDigests(add, p.State.LastAdoption, p.Bundle.Version)
-			if completed, ok := p.State.Upgrade["completed"].(map[string]any); ok {
-				add(asString(completed["sourceImageDigest"]), asString(completed["fromVersion"]))
-				add(asString(completed["targetImageDigest"]), asString(completed["toVersion"]))
-			}
-		}
-		if p.Status != nil {
-			add(asString(p.Status["imageDigest"]), asString(p.Status["currentVersion"]))
-			upgrade := asMap(p.Status["upgrade"])
-			add(asString(upgrade["sourceImageDigest"]), asString(upgrade["fromVersion"]))
-			add(asString(upgrade["targetImageDigest"]), asString(upgrade["toVersion"]))
-			adoption := asMap(p.Status["adoption"])
-			addAdoptionDigests(add, adoption, p.Bundle.Version)
-		}
-	}
-	known := make(map[string]string, len(catalog))
-	for digest, entry := range catalog {
-		if !entry.conflict {
-			known[digest] = entry.version
-		}
-	}
+	add(asMap(p.Status["adoption"]))
 	return known
-}
-
-func addAdoptionDigests(add func(string, string), state map[string]any, fallbackVersion string) {
-	if len(state) == 0 {
-		return
-	}
-	// A source digest without its observed version is not enough to infer
-	// which version the old Pods run. The target belongs to this bundle and
-	// may safely use its fallback version.
-	add(asString(state["sourceImageDigest"]), asString(state["detectedVersion"]))
-	targetVersion := asString(state["targetVersion"])
-	if targetVersion == "" {
-		targetVersion = fallbackVersion
-	}
-	add(asString(state["targetImageDigest"]), targetVersion)
 }

@@ -29,8 +29,7 @@ type previewPlan struct {
 	SourceVersion     string               `json:"sourceVersion"`
 	TargetVersion     string               `json:"targetVersion"`
 	VersionChanged    bool                 `json:"versionChanged"`
-	SourceImageDigest string               `json:"sourceImageDigest"`
-	TargetImageDigest string               `json:"targetImageDigest"`
+	SourceImageDigest string               `json:"sourceImageDigest,omitempty"`
 	SourceImages      map[string]string    `json:"sourceImages,omitempty"`
 	TargetImages      map[string]string    `json:"targetImages,omitempty"`
 	ImageChanges      []previewImageChange `json:"imageChanges,omitempty"`
@@ -209,7 +208,6 @@ func buildPreview(ctx context.Context, p *model.Pass) (previewPlan, error) {
 		TargetVersion:     targetVersion,
 		VersionChanged:    sourceVersion != "" && targetVersion != "" && sourceVersion != targetVersion,
 		SourceImageDigest: adoptString(p, "sourceImageDigest"),
-		TargetImageDigest: p.Bundle.Digests["kubeovn"],
 		SourceImages:      sourceImages,
 		TargetImages:      targetImages,
 		ImageChanges:      imageChanges,

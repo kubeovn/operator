@@ -29,50 +29,27 @@ type ovsTarget struct {
 	pod       *corev1.Pod
 	container string
 	node      string
-	running   bool
 }
-
-type ovsTargetGroup struct {
-	daemonSet string
-	desired   int
-	targets   []ovsTarget
-}
-
-var ovsDaemonSetNames = [...]string{"ovs-ovn", "ovs-ovn-dpdk"}
 
 type versionPinBackend interface {
-	listOVSTargets(ctx context.Context, namespace string) ([]ovsTargetGroup, error)
+	listOVSTargets(ctx context.Context, namespace string) ([]ovsTarget, error)
 	readVersionPin(ctx context.Context, target ovsTarget) (string, error)
 	writeVersionPin(ctx context.Context, target ovsTarget, value string) error
 }
 
-func (d *databaseClient) listOVSTargets(ctx context.Context, namespace string) ([]ovsTargetGroup, error) {
+func (d *databaseClient) listOVSTargets(ctx context.Context, namespace string) ([]ovsTarget, error) {
 	daemonsets := &appsv1.DaemonSetList{}
 	if err := d.client.List(ctx, daemonsets, ctrlclient.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("list OVS DaemonSets in %s: %w", namespace, err)
 	}
-	byName := make(map[string]*appsv1.DaemonSet, len(ovsDaemonSetNames))
+	owners := make(map[types.UID]string)
 	for i := range daemonsets.Items {
-		daemonset := &daemonsets.Items[i]
-		switch daemonset.Name {
-		case "ovs-ovn", "ovs-ovn-dpdk":
-			byName[daemonset.Name] = daemonset
+		ds := &daemonsets.Items[i]
+		if ds.UID != "" && (ds.Name == "ovs-ovn" || ds.Name == "ovs-ovn-dpdk") {
+			owners[ds.UID] = ds.Name
 		}
 	}
-	groups := make([]ovsTargetGroup, 0, len(byName))
-	groupByUID := make(map[types.UID]int, len(byName))
-	for _, name := range ovsDaemonSetNames {
-		daemonset, ok := byName[name]
-		if !ok {
-			continue
-		}
-		desired := max(int(daemonset.Status.DesiredNumberScheduled), 0)
-		groups = append(groups, ovsTargetGroup{daemonSet: daemonset.Name, desired: desired})
-		if daemonset.UID != "" {
-			groupByUID[daemonset.UID] = len(groups) - 1
-		}
-	}
-	if len(groups) == 0 {
+	if len(owners) == 0 {
 		return nil, nil
 	}
 
@@ -80,41 +57,34 @@ func (d *databaseClient) listOVSTargets(ctx context.Context, namespace string) (
 	if err := d.client.List(ctx, pods, ctrlclient.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("list OVS Pods in %s: %w", namespace, err)
 	}
+	// Waiting for every scheduled Pod would block the very template update
+	// needed to recover from a failed image pull or an unschedulable request.
+	var targets []ovsTarget
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil {
+		if !podRunning(pod) || pod.Spec.NodeName == "" {
 			continue
 		}
 		controller := metav1.GetControllerOf(pod)
-		if controller == nil || controller.Kind != "DaemonSet" {
+		if controller == nil || controller.Kind != "DaemonSet" || owners[controller.UID] != controller.Name {
 			continue
 		}
-		index, ok := groupByUID[controller.UID]
-		if !ok || controller.Name != groups[index].daemonSet {
-			continue
+		// Running alone can mean only a sidecar is up, or OVS is still
+		// starting and its database socket is unavailable.
+		const container = "openvswitch"
+		if slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool {
+			return s.Name == container && s.State.Running != nil && s.Ready
+		}) {
+			targets = append(targets, ovsTarget{pod: pod, container: container, node: pod.Spec.NodeName})
 		}
-		container := selectContainer(pod, "openvswitch")
-		if container == "" {
-			continue
-		}
-		node := pod.Spec.NodeName
-		groups[index].targets = append(groups[index].targets, ovsTarget{
-			pod:       pod.DeepCopy(),
-			container: container,
-			node:      node,
-			running:   podRunning(pod) && node != "",
-		})
 	}
-
-	for i := range groups {
-		slices.SortFunc(groups[i].targets, func(a, b ovsTarget) int {
-			if cmp := strings.Compare(a.node, b.node); cmp != 0 {
-				return cmp
-			}
-			return strings.Compare(a.pod.Name, b.pod.Name)
-		})
-	}
-	return groups, nil
+	slices.SortFunc(targets, func(a, b ovsTarget) int {
+		if cmp := strings.Compare(a.node, b.node); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.pod.Name, b.pod.Name)
+	})
+	return targets, nil
 }
 
 func (d *databaseClient) readVersionPin(ctx context.Context, target ovsTarget) (string, error) {
@@ -135,10 +105,6 @@ func (d *databaseClient) writeVersionPin(ctx context.Context, target ovsTarget, 
 	if target.pod == nil || target.container == "" {
 		return errors.New("write OVS version pin target: missing Pod or container")
 	}
-	value, err := normalizePinValue(value)
-	if err != nil {
-		return fmt.Errorf("write OVS version pin on Node %s: %w", target.node, err)
-	}
 	command := versionPinCommand(value)
 	if command == nil {
 		return fmt.Errorf("write OVS version pin on Node %s: unsupported value %q", target.node, value)
@@ -146,14 +112,18 @@ func (d *databaseClient) writeVersionPin(ctx context.Context, target ovsTarget, 
 	if _, err := d.run(ctx, target.pod, target.container, command...); err != nil {
 		return fmt.Errorf("write OVS version pin %q on Node %s Pod %s: %w", value, target.node, target.pod.Name, err)
 	}
-	observed, err := d.readVersionPin(ctx, target)
-	if err != nil {
-		return err
-	}
-	if observed != value {
-		return fmt.Errorf("verify OVS version pin on Node %s Pod %s: expected %q, observed %q", target.node, target.pod.Name, value, observed)
-	}
 	return nil
+}
+
+// Verify through the same backend for both protection and restoration.
+func writeAndReadVersionPin(ctx context.Context, p *model.Pass, backend versionPinBackend, target ovsTarget, value string) (string, error) {
+	if err := checkPinWriter(ctx, p); err != nil {
+		return "", err
+	}
+	if err := backend.writeVersionPin(ctx, target, value); err != nil {
+		return "", err
+	}
+	return backend.readVersionPin(ctx, target)
 }
 
 func versionPinCommand(value string) []string {
@@ -180,7 +150,7 @@ func normalizePinValue(raw string) (string, error) {
 	return value, nil
 }
 
-// Pin enables version-skew protection before a component release changes and
+// Pin enables version-skew protection before the Kube-OVN version changes and
 // removes only controls this Operator recorded as its own. Configuration-only
 // changes skip version preparation. The journal records ownership before the
 // first OVS write so a restart can safely resume or clean it up.
@@ -210,14 +180,7 @@ func requiresVersionPin(p *model.Pass) bool {
 	if p.State == nil || p.State.Applied == nil {
 		return true
 	}
-	applied := p.State.Applied.Bundle
-	if applied.Version != p.Bundle.Version || applied.TemplateRevision != p.Bundle.TemplateRevision {
-		return true
-	}
-	if !maps.Equal(applied.Digests, p.Bundle.Digests) {
-		return true
-	}
-	return false
+	return p.State.Applied.Bundle.Version != p.Bundle.Version
 }
 
 func operandNamespace(p *model.Pass) string {
@@ -237,28 +200,16 @@ func enableVersionPin(ctx context.Context, p *model.Pass, backend versionPinBack
 	}
 	owned = maps.Clone(owned)
 
-	groups, err := backend.listOVSTargets(ctx, namespace)
+	targets, err := backend.listOVSTargets(ctx, namespace)
 	if err != nil {
 		return model.Result{}, err
 	}
-	if len(groups) == 0 {
-		return pinPending("waiting for OVS DaemonSets before version skew", false), nil
-	}
-	targets := flattenOVSTargets(groups)
-
 	stateChanged := false
 	writes := make([]ovsTarget, 0, len(targets))
 	for _, target := range targets {
-		if !target.running || target.node == "" {
-			continue
-		}
 		value, err := backend.readVersionPin(ctx, target)
 		if err != nil {
 			return model.Result{}, err
-		}
-		value, err = normalizePinValue(value)
-		if err != nil {
-			return model.Result{}, fmt.Errorf("read OVS version pin on Node %s: %w", target.node, err)
 		}
 		if value == "true" {
 			continue
@@ -271,96 +222,26 @@ func enableVersionPin(ctx context.Context, p *model.Pass, backend versionPinBack
 	}
 
 	if stateChanged {
-		if err := saveVersionPinState(ctx, p, owned, true); err != nil {
+		if err := saveVersionPinState(ctx, p, owned); err != nil {
 			return model.Result{}, err
 		}
 	}
 
-	wrote := false
 	for _, target := range writes {
-		if err := checkPinWriter(ctx, p); err != nil {
+		value, err := writeAndReadVersionPin(ctx, p, backend, target, "true")
+		if err != nil {
 			return model.Result{}, err
 		}
-		if err := backend.writeVersionPin(ctx, target, "true"); err != nil {
-			return model.Result{}, err
-		}
-		wrote = true
-	}
-
-	pinnedByGroup, verified, err := verifyEnabledPins(ctx, backend, groups)
-	if err != nil {
-		return model.Result{}, err
-	}
-	changed := stateChanged || wrote
-	if !verified {
-		return pinPending("waiting for OVS version protection read-back to converge", changed), nil
-	}
-
-	var uncovered []string
-	for i := range groups {
-		if len(pinnedByGroup[i]) < groups[i].desired {
-			uncovered = append(uncovered, fmt.Sprintf("%s has %d of %d verified OVS Nodes", groups[i].daemonSet, len(pinnedByGroup[i]), groups[i].desired))
+		if value != "true" {
+			return model.Result{
+				Changed: true,
+				Reason:  "VersionPinPending",
+				Message: fmt.Sprintf("waiting for OVS version protection on Node %s", target.node),
+				After:   pinRequeueDelay,
+			}, nil
 		}
 	}
-	if len(uncovered) > 0 {
-		return pinPending("waiting for OVS version protection coverage: "+strings.Join(uncovered, "; "), changed), nil
-	}
-	return model.Result{Done: true, Changed: changed}, nil
-}
-
-func flattenOVSTargets(groups []ovsTargetGroup) []ovsTarget {
-	count := 0
-	for i := range groups {
-		count += len(groups[i].targets)
-	}
-	targets := make([]ovsTarget, 0, count)
-	for i := range groups {
-		targets = append(targets, groups[i].targets...)
-	}
-	slices.SortFunc(targets, func(a, b ovsTarget) int {
-		if cmp := strings.Compare(a.node, b.node); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(a.pod.Name, b.pod.Name)
-	})
-	return targets
-}
-
-func verifyEnabledPins(ctx context.Context, backend versionPinBackend, groups []ovsTargetGroup) ([]map[string]bool, bool, error) {
-	pinnedByGroup := make([]map[string]bool, len(groups))
-	verified := true
-	for i := range groups {
-		pinnedNodes := make(map[string]bool)
-		for _, target := range groups[i].targets {
-			if !target.running || target.node == "" {
-				continue
-			}
-			value, err := backend.readVersionPin(ctx, target)
-			if err != nil {
-				return nil, false, err
-			}
-			value, err = normalizePinValue(value)
-			if err != nil {
-				return nil, false, fmt.Errorf("read OVS version pin on Node %s: %w", target.node, err)
-			}
-			if value != "true" {
-				verified = false
-				continue
-			}
-			pinnedNodes[target.node] = true
-		}
-		pinnedByGroup[i] = pinnedNodes
-	}
-	return pinnedByGroup, verified, nil
-}
-
-func pinPending(message string, changed bool) model.Result {
-	return model.Result{
-		Changed: changed,
-		Reason:  "VersionPinPending",
-		Message: message,
-		After:   pinRequeueDelay,
-	}
+	return model.Result{Done: true, Changed: len(writes) > 0}, nil
 }
 
 func disableVersionPin(ctx context.Context, p *model.Pass, backend versionPinBackend, namespace string) (model.Result, error) {
@@ -370,7 +251,7 @@ func disableVersionPin(ctx context.Context, p *model.Pass, backend versionPinBac
 	}
 	if len(owned) == 0 {
 		if hadState {
-			if err := saveVersionPinState(ctx, p, map[string]string{}, false); err != nil {
+			if err := saveVersionPinState(ctx, p, nil); err != nil {
 				return model.Result{}, err
 			}
 			return model.Result{Done: true, Changed: true}, nil
@@ -378,19 +259,14 @@ func disableVersionPin(ctx context.Context, p *model.Pass, backend versionPinBac
 		return model.Result{Done: true}, nil
 	}
 
-	groups, err := backend.listOVSTargets(ctx, namespace)
+	targets, err := backend.listOVSTargets(ctx, namespace)
 	if err != nil {
 		return model.Result{}, err
 	}
 	byNode := make(map[string]ovsTarget)
-	for i := range groups {
-		for _, target := range groups[i].targets {
-			if !target.running || target.node == "" {
-				continue
-			}
-			if _, exists := byNode[target.node]; !exists {
-				byNode[target.node] = target
-			}
+	for _, target := range targets {
+		if _, exists := byNode[target.node]; !exists {
+			byNode[target.node] = target
 		}
 	}
 
@@ -409,46 +285,45 @@ func disableVersionPin(ctx context.Context, p *model.Pass, backend versionPinBac
 				changed = true
 				continue
 			}
-			pending = append(pending, node)
+			// After workload convergence a Node outside both OVS DaemonSets
+			// has no Pod to exec into. Keep its original value for re-entry.
+			if p.OVSNodes == nil || p.OVSNodes[node] {
+				pending = append(pending, node)
+			}
 			continue
 		}
-		previous, err := normalizePinValue(owned[node])
-		if err != nil {
-			return model.Result{}, fmt.Errorf("restore OVS version pin on Node %s: %w", node, err)
-		}
+		previous := owned[node]
 		value, err := backend.readVersionPin(ctx, target)
 		if err != nil {
 			return model.Result{}, err
 		}
-		value, err = normalizePinValue(value)
-		if err != nil {
-			return model.Result{}, fmt.Errorf("read OVS version pin on Node %s: %w", node, err)
-		}
 		if value != previous {
-			if err := checkPinWriter(ctx, p); err != nil {
+			observed, err := writeAndReadVersionPin(ctx, p, backend, target, previous)
+			if err != nil {
 				return model.Result{}, err
 			}
-			if err := backend.writeVersionPin(ctx, target, previous); err != nil {
-				return model.Result{}, err
+			if observed != previous {
+				return model.Result{}, fmt.Errorf("restore OVS version pin on Node %s: expected %q, observed %q", node, previous, observed)
 			}
 		}
 		delete(remaining, node)
 		changed = true
 	}
 
-	if len(pending) > 0 {
-		if changed {
-			if err := saveVersionPinState(ctx, p, remaining, true); err != nil {
-				return model.Result{}, err
-			}
+	if changed {
+		if err := saveVersionPinState(ctx, p, remaining); err != nil {
+			return model.Result{}, err
 		}
-		message := fmt.Sprintf("waiting for running OVS Pods to restore version protection on Nodes %s", strings.Join(pending, ", "))
+	}
+	if len(pending) > 0 {
+		message := fmt.Sprintf("waiting for ready OVS containers to restore version protection on Nodes %s", strings.Join(pending, ", "))
 		return model.Result{Changed: changed, Reason: "VersionUnpinPending", Message: message, After: pinRequeueDelay}, nil
 	}
-	if err := saveVersionPinState(ctx, p, map[string]string{}, false); err != nil {
-		return model.Result{}, err
+	if len(remaining) > 0 {
+		message := fmt.Sprintf("OVS version protection will be restored when OVS returns to Nodes %s", strings.Join(sortedPinNodes(remaining), ", "))
+		return model.Result{Done: true, Changed: changed, Reason: "VersionUnpinDeferred", Message: message}, nil
 	}
-	return model.Result{Done: true, Changed: changed || hadState}, nil
+	return model.Result{Done: true, Changed: changed}, nil
 }
 
 func nodeDeleted(ctx context.Context, c ctrlclient.Client, name string) (bool, error) {
@@ -506,7 +381,7 @@ func loadVersionPinState(state *model.State) (map[string]string, bool, error) {
 	return owned, true, nil
 }
 
-func saveVersionPinState(ctx context.Context, p *model.Pass, owned map[string]string, keep bool) error {
+func saveVersionPinState(ctx context.Context, p *model.Pass, owned map[string]string) error {
 	if p.State == nil {
 		return errors.New("persist OVS version pin state: missing reconciliation state")
 	}
@@ -518,7 +393,7 @@ func saveVersionPinState(ctx context.Context, p *model.Pass, owned map[string]st
 	if p.State.Upgrade == nil {
 		p.State.Upgrade = map[string]any{}
 	}
-	if !keep || len(owned) == 0 {
+	if len(owned) == 0 {
 		delete(p.State.Upgrade, versionPinStateKey)
 	} else {
 		values := make(map[string]any, len(owned))

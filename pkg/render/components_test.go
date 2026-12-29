@@ -393,6 +393,46 @@ func TestComponentsOverrides(t *testing.T) {
 	}
 }
 
+func TestServiceAccountPullReferenceRollout(t *testing.T) {
+	const key = model.Group + "/image-pull-refs-hash"
+	in := centralInput(t, 3)
+	in.Legacy = true
+	in.AccountPullSecrets = map[string]bool{"ovn-ovs": true}
+	ovs := in.Config["ovsOvn"].(componentConfig)
+	ovs["updateStrategy"] = componentConfig{"type": "OnDelete"}
+	ovs["podAnnotations"] = componentConfig{"audit": "keep"}
+	renderHash := func(names []any) string {
+		t.Helper()
+		if names == nil {
+			delete(in.Config, "image")
+		} else {
+			in.Config["image"] = componentConfig{"pullSecrets": names}
+		}
+		workloads := renderComponents(t, in)
+		ds := workloads["ovs-ovn"].object.(*appsv1.DaemonSet)
+		if ds.Spec.UpdateStrategy.Type != appsv1.OnDeleteDaemonSetStrategyType || ds.Spec.Template.Annotations["audit"] != "keep" {
+			t.Fatal("ServiceAccount pull settings changed the rollout strategy or unrelated annotations")
+		}
+		hash := ds.Spec.Template.Annotations[key]
+		central := centralDeployment(t, in, 0, 1)
+		if hash == "" || central.Spec.Template.Annotations[key] != hash ||
+			len(central.Spec.Template.Spec.ImagePullSecrets) != 0 || len(ds.Spec.Template.Spec.ImagePullSecrets) != 0 {
+			t.Fatal("expected the same hash and inherited pull references on all ovn-ovs templates")
+		}
+		direct := workloads["kube-ovn-controller"].template
+		if _, ok := direct.Annotations[key]; ok || len(direct.Spec.ImagePullSecrets) != len(names) {
+			t.Fatal("unrelated Pod template lost its own pull reference placement")
+		}
+		return hash
+	}
+	original := renderHash([]any{"old"})
+	updated := renderHash([]any{"new"})
+	cleared := renderHash([]any{})
+	if original == updated || updated == cleared || cleared != renderHash(nil) || renderHash([]any{"old"}) != original {
+		t.Fatal("the annotation should change only with the managed pull reference names")
+	}
+}
+
 func TestComponentsAddressFamiliesAndTLS(t *testing.T) {
 	for _, tc := range []struct {
 		stack, prefix, target string
@@ -499,7 +539,7 @@ func TestComponentsAddressFamiliesAndTLS(t *testing.T) {
 			}
 			c := dpdk.Containers[0]
 			env := centralEnv(t, c)
-			if dpdk.NodeSelector[key] != "userspace" || env["DPDK_TUNNEL_IFACE"] != "br-tun" ||
+			if dpdk.NodeSelector[key] != "userspace" || dpdk.NodeSelector[corev1.LabelArchStable] != "amd64" || env["DPDK_TUNNEL_IFACE"] != "br-tun" ||
 				env["OVN_SB_ADDR"] != "ssl:[fd99::f]:6642,ssl:[fd99::2]:6642,ssl:[fd99::4]:6642" || c.ImagePullPolicy != corev1.PullNever {
 				t.Fatal("incorrect DPDK parameters")
 			}
@@ -704,6 +744,9 @@ func TestComponentsRejectInvalidInputs(t *testing.T) {
 		}},
 		{"conflicting datapath", "ovs_dp_type", func(in *model.RenderInput) {
 			in.Config["ovsOvn"] = componentConfig{"nodeSelector": componentConfig{"ovn.kubernetes.io/ovs_dp_type": "userspace"}, "dpdkHybrid": componentConfig{"enabled": true}}
+		}},
+		{"conflicting DPDK architecture", corev1.LabelArchStable, func(in *model.RenderInput) {
+			in.Config["ovsOvn"] = componentConfig{"nodeSelector": componentConfig{corev1.LabelArchStable: "arm64"}, "dpdkHybrid": componentConfig{"enabled": true}}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

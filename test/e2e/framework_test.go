@@ -496,17 +496,8 @@ type frameworkAppliedState struct {
 	TopologyRevision int64                    `json:"topologyRevision"`
 	Config           map[string]any           `json:"config"`
 	ConfigHash       string                   `json:"configHash"`
-	Bundle           frameworkBundleSnapshot  `json:"bundle"`
+	Bundle           operatorv1.ReleaseBundle `json:"bundle"`
 	Bindings         []frameworkBindingStatus `json:"bindings"`
-}
-
-type frameworkBundleSnapshot struct {
-	OperatorVersion     string            `json:"operatorVersion"`
-	Version             string            `json:"version"`
-	TemplateRevision    string            `json:"templateRevision"`
-	ProfileID           string            `json:"profileID"`
-	Digests             map[string]string `json:"digests"`
-	MinimumAdoptVersion string            `json:"minimumAdoptVersion"`
 }
 
 type frameworkBindingStatus struct {
@@ -615,8 +606,8 @@ func frameworkReconciliationReadyIssue(in *operatorv1.KubeOVNInstallation, recon
 	if strings.TrimSpace(applied.Bundle.Version) == "" {
 		return "status.reconciliation.applied.bundle.version is empty"
 	}
-	if strings.TrimSpace(applied.Bundle.TemplateRevision) == "" {
-		return "status.reconciliation.applied.bundle.templateRevision is empty"
+	if strings.TrimSpace(applied.Bundle.OperatorVersion) == "" {
+		return "status.reconciliation.applied.bundle.operatorVersion is empty"
 	}
 	if len(applied.Bindings) == 0 {
 		return "status.reconciliation.applied.bindings is empty"

@@ -100,6 +100,9 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 	if typed.UID == "" || typed.Spec.ManagementState == nil || *typed.Spec.ManagementState != "Managed" {
 		t.Fatalf("typed Installation defaulting = UID %q managementState %v", typed.UID, typed.Spec.ManagementState)
 	}
+	if policy := typed.Spec.Upgrade; policy == nil || policy.AllowDowngrade == nil || *policy.AllowDowngrade {
+		t.Fatalf("spec.upgrade.allowDowngrade must default to false, got %+v", policy)
+	}
 	if typed.Spec.Config == nil || typed.Spec.Config.Central == nil {
 		t.Fatal("typed API lost Central configuration")
 	}

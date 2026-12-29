@@ -19,17 +19,13 @@ import (
 func testInstallationStatus() KubeOVNInstallationStatus {
 	now := metav1.NewTime(time.Unix(1766400000, 0).UTC())
 	return KubeOVNInstallationStatus{
-		ObservedGeneration:      ptr(int64(2)),
-		OperatorVersion:         ptr("1.0.0"),
-		DesiredVersion:          ptr("1.16.0"),
-		DesiredTemplateRevision: ptr("rev-2"),
-		CurrentVersion:          ptr("1.15.0"),
-		AppliedRevision:         ptr(int64(1)),
-		TemplateRevision:        ptr("rev-1"),
-		ImageDigest:             ptr("sha256:" + strings.Repeat("a", 64)),
+		ObservedGeneration: ptr(int64(2)),
+		OperatorVersion:    ptr("1.0.0"),
+		DesiredVersion:     ptr("1.16.0"),
+		CurrentVersion:     ptr("1.15.0"),
+		AppliedRevision:    ptr(int64(1)),
 		Bootstrap: &BootstrapStatus{
 			AttemptID:           ptr("attempt-1"),
-			ReleaseProfileID:    ptr("profile-1"),
 			InputHash:           ptr(strings.Repeat("b", 64)),
 			Phase:               ptr(BootstrapPhaseApplying),
 			OperandWriteStarted: ptr(false),
@@ -49,7 +45,6 @@ func testInstallationStatus() KubeOVNInstallationStatus {
 			PlanHash:             ptr(strings.Repeat("f", 64)),
 			TargetVersion:        ptr("1.16.0"),
 			SourceImageDigest:    ptr("sha256:" + strings.Repeat("1", 64)),
-			TargetImageDigest:    ptr("sha256:" + strings.Repeat("2", 64)),
 			ObservedGeneration:   ptr(int64(2)),
 			Reason:               ptr("Ready"),
 			LastCheckpoint:       ptr(AdoptionCheckpointComponentsReady),
@@ -74,11 +69,8 @@ func testInstallationStatus() KubeOVNInstallationStatus {
 		TLS: &TLSStatus{EffectiveEnabled: ptr(false), NotAfterTime: &now, LastRotationTime: &now},
 		Upgrade: &UpgradeStatus{
 			AttemptID:          ptr("upgrade-1"),
-			ReleaseProfileID:   ptr("profile-2"),
 			FromVersion:        ptr("1.15.0"),
 			ToVersion:          ptr("1.16.0"),
-			SourceImageDigest:  ptr("sha256:" + strings.Repeat("3", 64)),
-			TargetImageDigest:  ptr("sha256:" + strings.Repeat("4", 64)),
 			Phase:              ptr(UpgradePhaseApplyingComponents),
 			Checkpoint:         &UpgradeCheckpoint{Stage: UpgradeStageApplyingComponents, Step: "controller", State: UpgradeCheckpointStatePending, Target: ptr("kube-ovn-controller"), Observation: ptr("observed")},
 			ObservedGeneration: ptr(int64(2)),
@@ -130,7 +122,7 @@ func testInstallation() *KubeOVNInstallation {
 			RolloutProgressTimeoutSeconds: ptr(int32(0)),
 			Adoption:                      &AdoptionSpec{Mode: ptr(AdoptionModeDisabled)},
 			Config:                        fullConfig(),
-			Upgrade:                       &UpgradeSpec{Paused: ptr(false)},
+			Upgrade:                       &UpgradeSpec{Paused: ptr(false), AllowDowngrade: ptr(true)},
 		},
 		Status: testInstallationStatus(),
 	}
@@ -234,6 +226,9 @@ func TestKubeOVNInstallationJSONRoundTrip(t *testing.T) {
 	upgrade := spec["upgrade"].(map[string]any)
 	if paused, ok := upgrade["paused"].(bool); !ok || paused {
 		t.Fatalf("explicit false upgrade.paused was lost: %#v", upgrade["paused"])
+	}
+	if upgrade["allowDowngrade"] != true {
+		t.Fatalf("explicit true upgrade.allowDowngrade was lost: %#v", upgrade["allowDowngrade"])
 	}
 	status := raw["status"].(map[string]any)
 	tls := status["tls"].(map[string]any)
@@ -379,7 +374,7 @@ func TestZeroValueJSONContainsNoNulls(t *testing.T) {
 func TestOptionalScalarPresence(t *testing.T) {
 	raw := marshalMap(t, &KubeOVNInstallationSpec{
 		RolloutProgressTimeoutSeconds: ptr(int32(0)),
-		Upgrade:                       &UpgradeSpec{Paused: ptr(false)},
+		Upgrade:                       &UpgradeSpec{Paused: ptr(false), AllowDowngrade: ptr(false)},
 	})
 	if value, ok := raw["rolloutProgressTimeoutSeconds"].(float64); !ok || value != 0 {
 		t.Fatalf("rolloutProgressTimeoutSeconds = %#v, want explicit 0", raw["rolloutProgressTimeoutSeconds"])
@@ -387,6 +382,9 @@ func TestOptionalScalarPresence(t *testing.T) {
 	upgrade := raw["upgrade"].(map[string]any)
 	if paused, ok := upgrade["paused"].(bool); !ok || paused {
 		t.Fatalf("upgrade.paused = %#v, want explicit false", upgrade["paused"])
+	}
+	if upgrade["allowDowngrade"] != false {
+		t.Fatalf("upgrade.allowDowngrade = %#v, want explicit false", upgrade["allowDowngrade"])
 	}
 	if _, exists := raw["adoption"]; exists {
 		t.Fatalf("nil adoption was serialized: %#v", raw["adoption"])
@@ -419,6 +417,7 @@ func TestDeepCopyIsolation(t *testing.T) {
 	}
 
 	*original.Spec.Upgrade.Paused = true
+	*original.Spec.Upgrade.AllowDowngrade = false
 	original.Spec.Config.Global.NodeSelector["zone"] = "changed"
 	*original.Spec.Config.Image.Repositories.KubeOVN = "changed"
 	*original.Spec.Config.Controller.Resources.Requests.CPU = resource.MustParse("1")
@@ -429,6 +428,9 @@ func TestDeepCopyIsolation(t *testing.T) {
 
 	if *copied.Spec.Upgrade.Paused {
 		t.Fatal("copy shares upgrade.paused pointer")
+	}
+	if !*copied.Spec.Upgrade.AllowDowngrade {
+		t.Fatal("copy shares upgrade.allowDowngrade pointer")
 	}
 	if _, exists := copied.Spec.Config.Global.NodeSelector["zone"]; exists {
 		t.Fatal("copy shares nodeSelector map")

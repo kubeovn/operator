@@ -7,14 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -90,6 +88,10 @@ func (r *Reconciler) open(ctx context.Context, obj *unstructured.Unstructured) (
 	if err != nil {
 		return nil, err
 	}
+	allowDowngrade, _, err := unstructured.NestedBool(obj.Object, "spec", "upgrade", "allowDowngrade")
+	if err != nil {
+		return nil, err
+	}
 	cfg, _, err := unstructured.NestedMap(obj.Object, "spec", "config")
 	if err != nil {
 		return nil, err
@@ -102,7 +104,8 @@ func (r *Reconciler) open(ctx context.Context, obj *unstructured.Unstructured) (
 		RenderInput:  model.RenderInput{UID: obj.GetUID(), Config: cfg, Namespace: ns, Bundle: r.bundle},
 		Installation: obj, Members: map[string]*unstructured.Unstructured{}, Pods: map[int]*corev1.Pod{},
 		Client: r.client, DB: r.db, Status: status, Now: r.now().UTC().Truncate(time.Second),
-		Managed: managed, Paused: paused, Observations: map[int]model.Observation{}, State: model.NewState(obj.GetUID()),
+		Managed: managed, Paused: paused, AllowDowngrade: allowDowngrade,
+		Observations: map[int]model.Observation{}, State: model.NewState(obj.GetUID()),
 	}
 	w := &writer{Pass: p, durableCheckpoints: snapshotCheckpointStatus(status)}
 	p.Writer = w
@@ -145,7 +148,8 @@ func (r *Reconciler) open(ctx context.Context, obj *unstructured.Unstructured) (
 	return w, nil
 }
 
-var committedStatusFields = []string{"appliedRevision", "appliedConfigHash", "currentVersion", "templateRevision", "imageDigest"}
+// These public fields identify a committed installation if its snapshot is lost.
+var committedStatusFields = []string{"appliedRevision", "appliedConfigHash", "currentVersion"}
 
 func committedAppliedMissing(status map[string]any, state *model.State) bool {
 	if state == nil || state.Applied != nil {
@@ -248,7 +252,7 @@ func observationOnlyStatus(status map[string]any) bool {
 	if status["observedGeneration"] == nil {
 		return false
 	}
-	for _, key := range []string{"operatorVersion", "desiredVersion", "desiredTemplateRevision"} {
+	for _, key := range []string{"operatorVersion", "desiredVersion"} {
 		if _, exists := status[key]; !exists {
 			return false
 		}
@@ -309,7 +313,7 @@ func (r *Reconciler) step(ctx context.Context, w *writer) (model.Result, error) 
 				return blocked("RecoveryRequired", err), err
 			}
 		}
-		if p.Paused && (a["networkWriteStarted"] == true || a["transferStarted"] == true) {
+		if p.Paused && a["transferStarted"] == true {
 			return pauseAdoption(ctx, p)
 		}
 		if !p.Paused && a["phase"] == "Paused" && a["transferStarted"] == true {
@@ -317,28 +321,25 @@ func (r *Reconciler) step(ctx context.Context, w *writer) (model.Result, error) 
 			switch str(a, "lastCheckpoint") {
 			case "ComponentsReady", "ScalePending", "DeparturePending", "StartPending", "VerifyingMember":
 				a["phase"] = "MigratingCentral"
-			case "VerifyingLayout", "RetiringSharedDeployment", "FinalVerification", "Committed":
+			case "VerifyingLayout", "RetiringSharedDeployment", "FinalVerification":
 				a["phase"] = "Verifying"
 			}
 			delete(a, "reason")
 			delete(a, "message")
 		}
-		// A live pin can precede metadata transfer. Its recorded source must
-		// survive edits even before Migrate sets transferStarted.
-		if a["networkWriteStarted"] != true || a["transferStarted"] == true || adoptionMatches(p) {
-			res, err := adoption.Prepare(ctx, p)
-			if err != nil || !res.Done {
-				return res, err
-			}
-			// Prepare reads back the imported spec and refreshes Installation.
-			// Do not let that newer resourceVersion hide a concurrent pause.
-			paused, _, err := unstructured.NestedBool(p.Installation.Object, "spec", "upgrade", "paused")
-			if err != nil {
-				return model.Result{}, err
-			}
-			if paused != p.Paused {
-				return model.Result{}, errSuperseded
-			}
+		// OVS version protection alone does not authorize Helm takeover.
+		res, err := adoption.Prepare(ctx, p)
+		if err != nil || !res.Done {
+			return res, err
+		}
+		// Prepare reads back the imported spec and refreshes Installation.
+		// Do not let that newer resourceVersion hide a concurrent pause.
+		paused, _, err := unstructured.NestedBool(p.Installation.Object, "spec", "upgrade", "paused")
+		if err != nil {
+			return model.Result{}, err
+		}
+		if paused != p.Paused {
+			return model.Result{}, errSuperseded
 		}
 		p.Bindings = p.State.Bindings
 		if p.State.Inputs == nil {
@@ -366,7 +367,7 @@ func (r *Reconciler) step(ctx context.Context, w *writer) (model.Result, error) 
 			p.Status["bootstrap"] = map[string]any{
 				"phase": "Applying", "operandWriteStarted": true,
 				"inputHash": inputHash, "attemptId": string(p.UID),
-				"releaseProfileId": p.Bundle.ProfileID, "lastCheckpoint": "PlacementRecorded",
+				"lastCheckpoint": "PlacementRecorded",
 			}
 			return model.Result{Changed: true}, w.Save(ctx)
 		}
@@ -380,15 +381,15 @@ func (r *Reconciler) step(ctx context.Context, w *writer) (model.Result, error) 
 func prepare(ctx context.Context, p *model.Pass) (model.Result, error) {
 	applied := p.State.Applied
 	if applied != nil {
-		from, fromErr := utilversion.ParseSemantic(applied.Bundle.Version)
-		to, toErr := utilversion.ParseSemantic(p.Bundle.Version)
-		if fromErr == nil && toErr == nil && to.LessThan(from) {
-			return blocked("DowngradeNotSupported", fmt.Errorf("cannot downgrade committed %s to bundled %s", from, to)), nil
+		err := release.ValidateTransition(applied.Bundle.Version, p.Bundle, p.AllowDowngrade)
+		if errors.Is(err, release.ErrDowngradeNotSupported) {
+			return blocked("DowngradeNotSupported", err), nil
 		}
-		if releasePaused(p) {
-			if held, res, err := holdRelease(ctx, p); held {
-				return res, err
-			}
+		if p.ReleasePaused() {
+			return holdRelease(ctx, p)
+		}
+		if err != nil {
+			return profileFailure(err)
 		}
 	}
 	if p.Config == nil {
@@ -427,7 +428,10 @@ func prepare(ctx context.Context, p *model.Pass) (model.Result, error) {
 			return blocked("UnsupportedReleaseProfile", errors.New("no detected Helm source version")), nil
 		}
 	}
-	if err := release.Validate(p.Bundle, applied, source, nodes.Items); err != nil {
+	if err := release.Validate(p.Bundle, source, nodes.Items); err != nil {
+		return profileFailure(err)
+	}
+	if err := release.ValidateDPDK(cfg, nodes.Items); err != nil {
 		return profileFailure(err)
 	}
 	p.Images, err = release.Images(p.Bundle, cfg)
@@ -462,10 +466,6 @@ func detectedVersion(p *model.Pass) string {
 		return v
 	}
 	return str(p.Status, "adoption", "detectedVersion")
-}
-
-func sameRelease(a, b model.Bundle) bool {
-	return a.Version == b.Version && a.TemplateRevision == b.TemplateRevision && reflect.DeepEqual(a.Digests, b.Digests)
 }
 
 func keepInstalledDefaults(raw, recorded map[string]any) {

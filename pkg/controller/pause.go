@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -19,10 +18,6 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
-
-func releasePaused(p *model.Pass) bool {
-	return p.Paused && p.State.Applied != nil && (p.State.Release != nil || !sameRelease(p.Bundle, p.State.Applied.Bundle))
-}
 
 // Never render an outstanding rollout from a newer CR or bundle. Inventory
 // contains the exact accepted targets, including adopted selectors.
@@ -104,18 +99,13 @@ func writerObservationNamespace(candidate model.Writer) string {
 }
 
 func observePaused(ctx context.Context, p *model.Pass) (model.Result, error) {
-	res, _, err := observePause(ctx, p)
-	return res, err
-}
-
-func observePause(ctx context.Context, p *model.Pass) (model.Result, bool, error) {
 	if snap := p.State.Applied; snap != nil {
 		p.Config = snap.Config
 		projectSnapshot(p)
 	}
 	state, err := observeRecorded(ctx, p)
 	if err != nil {
-		return blocked("ObservationFailed", err), false, err
+		return blocked("ObservationFailed", err), err
 	}
 	res := model.Result{Reason: "ReconciliationPaused", Message: "Unmanaged. Network writes are suspended.", After: state.After}
 	if p.Managed {
@@ -127,7 +117,7 @@ func observePause(ctx context.Context, p *model.Pass) (model.Result, bool, error
 	// ActiveSlot is written before the Deployment update. Clear it only when
 	// the recorded workload, Pod and both original voters have been verified.
 	activeVerified := false
-	if p.State.ActiveSlot != "" && len(p.State.Move) == 0 && state.Done && topologyMatches(p) && databasesAvailable(p) {
+	if p.State.ActiveSlot != "" && len(p.State.Move) == 0 && state.Done && handoffTopologyMatches(p) && databasesAvailable(p) {
 		for slot := range p.Bindings {
 			if p.State.ActiveSlot == model.SlotName(slot) && p.State.Inventory[model.Key("Deployment", p.Namespace, model.CentralName(slot))].UID != "" {
 				activeVerified = true
@@ -138,11 +128,11 @@ func observePause(ctx context.Context, p *model.Pass) (model.Result, bool, error
 	if activeVerified && p.Managed {
 		p.State.ActiveSlot = ""
 		if err := p.Writer.Save(ctx); err != nil {
-			return model.Result{}, false, err
+			return model.Result{}, err
 		}
 	}
-	pending := p.State.Pending != nil || p.State.ActiveSlot != "" && !activeVerified || len(p.State.Move) > 0 ||
-		model.AdoptionUnsettled(p.State.Adoption) || !state.Done && (p.State.Release != nil || updating(p))
+	pending := p.State.Pending != nil || p.State.ActiveSlot != "" && !activeVerified || len(p.State.Move) > 0 || p.RolloutPending ||
+		model.AdoptionUnsettled(p.State.Adoption) || !state.Done && (p.State.Release != nil || updating(p) || verifyingAdoption(p))
 	switch {
 	case p.Managed:
 		pauseRelease(p)
@@ -165,69 +155,63 @@ func observePause(ctx context.Context, p *model.Pass) (model.Result, bool, error
 	if fault(state.Reason) {
 		res.Reason = state.Reason
 	}
-	return res, state.Done, nil
+	return res, nil
 }
 
-// A newer release can render a configuration edit only with the installed
-// profile, template and digests, before any release skew has begun.
-func holdRelease(ctx context.Context, p *model.Pass) (bool, model.Result, error) {
-	bundle, config := p.Bundle, p.Config
-	snap := p.State.Applied
-	res, ready, err := observePause(ctx, p)
-	if err == nil && len(p.State.Move) != 0 {
-		progress, err := settleMove(ctx, p, res)
-		return true, progress, err
+func handoffTopologyMatches(p *model.Pass) bool {
+	if p.State.Applied != nil {
+		return topologyMatches(p)
 	}
-	if err != nil || str(p.Status, "upgrade", "reason") == "UpgradePausePending" {
-		return true, res, err
-	}
-	var cause string
-	switch {
-	case p.State.Release != nil:
-		cause = "a release transition has already dispatched work"
-	case bundle.TemplateRevision != snap.Bundle.TemplateRevision || bundle.ProfileID != snap.Bundle.ProfileID:
-		cause = "the exact installed template and parameter profile are unavailable"
-	case !ready || !coreAvailable(p) || !topologyMatches(p) || !databasesAvailable(p) || res.Reason != "UpgradePaused":
-		cause = "the installed workloads and Central identities are not verified"
-	default:
-		ok, err := installedImages(p)
-		if err != nil {
-			return true, blocked("RecoveryRequired", err), err
-		}
-		if !ok {
-			cause = "the submitted workloads do not all match the installed images"
-		}
-	}
-	if cause != "" {
-		res.Message += " Deferring spec.config because " + cause + "."
-		section(p.Status, "upgrade")["message"] = res.Message
-		return true, res, nil
-	}
-	p.Bundle, p.Config = snap.Bundle, config
-	return false, model.Result{}, nil
+	// The transferred bindings are authoritative until adoption commits its
+	// first snapshot. A pause must not advance or clear that checkpoint.
+	return !p.Managed && verifyingAdoption(p) && observationsMatchBindings(p, p.State.Bindings)
 }
 
-// An already interrupted replacement has its own fencing and quorum checks.
-// Re-enter only that move, with the release selected before the interruption.
-func settleMove(ctx context.Context, p *model.Pass, pause model.Result) (model.Result, error) {
-	target, cfg := p.State.Applied.Bundle, p.State.Applied.Config
-	if p.State.Release != nil {
-		target = *p.State.Release
-		cfg, _ = p.State.Upgrade["releaseConfig"].(map[string]any)
+// After the last transfer, clients can still be rolling out without an
+// active Central slot or a version change. Verify them before either pause.
+func verifyingAdoption(p *model.Pass) bool {
+	if p.State.Applied != nil || p.State.Adoption["transferStarted"] != true {
+		return false
 	}
-	if cfg == nil || target.TemplateRevision != p.Bundle.TemplateRevision {
-		pause.Message = "Waiting for the recorded Central replacement configuration and template."
-		section(p.Status, "upgrade")["message"] = pause.Message
-		return pause, nil
+	switch str(p.State.Adoption, "lastCheckpoint") {
+	case "VerifyingLayout", "RetiringSharedDeployment", "FinalVerification":
+		return true
 	}
-	images, err := release.Images(target, cfg)
+	return false
+}
+
+// Do not apply the new version's defaults to the installed version while paused.
+// Finish only an already dispatched member operation from its recorded inputs.
+func holdRelease(ctx context.Context, p *model.Pass) (model.Result, error) {
+	res, err := observePaused(ctx, p)
 	if err != nil {
-		return blocked("RecoveryRequired", err), nil
+		return res, err
 	}
-	p.Config, p.Bundle, p.Images = cfg, target, images
+	if len(p.State.Move) != 0 {
+		return settleMove(ctx, p, res)
+	}
+	if res.Reason == "UpgradePaused" {
+		res.Message += " Deferring spec.config until the version change resumes."
+		section(p.Status, "upgrade")["message"] = res.Message
+	}
+	return res, nil
+}
+
+// Complete only the dispatched replacement. Central reuses the accepted
+// Deployment even if another upgrade target has since been recorded.
+func settleMove(ctx context.Context, p *model.Pass, pause model.Result) (model.Result, error) {
 	progress, err := central.Reconcile(ctx, p)
 	if err != nil || fault(progress.Reason) {
 		return progress, err
+	}
+	if progress.Reason == "CentralReplacementCommitted" {
+		if err := health.PublishCommittedPlacement(ctx, p); err != nil {
+			return model.Result{}, err
+		}
+		// Project only the verified placement. The pending release is still paused.
+		upgrade := p.Status["upgrade"]
+		projectSnapshot(p)
+		p.Status["upgrade"] = upgrade
 	}
 	pause.Changed, pause.After = progress.Changed, progress.After
 	if progress.Message != "" {
@@ -237,43 +221,13 @@ func settleMove(ctx context.Context, p *model.Pass, pause model.Result) (model.R
 	return pause, nil
 }
 
-func installedImages(p *model.Pass) (bool, error) {
-	snap := p.State.Applied
-	images, err := release.Images(snap.Bundle, snap.Config)
-	if err != nil {
-		return false, err
-	}
-	targets, err := recordedWorkloads(p)
-	if err != nil {
-		return false, err
-	}
-	for _, obj := range targets {
-		var template *corev1.PodTemplateSpec
-		switch v := obj.(type) {
-		case *appsv1.Deployment:
-			template = &v.Spec.Template
-		case *appsv1.DaemonSet:
-			template = &v.Spec.Template
-		}
-		found := false
-		for _, container := range template.Spec.Containers {
-			if container.Image == images[release.ComponentKubeOVN] || container.Image == images[release.ComponentDPDK] {
-				found = true
-			}
-		}
-		if !found {
-			return false, nil
-		}
-	}
-	return len(targets) > 0, nil
-}
-
 func pauseAdoption(ctx context.Context, p *model.Pass) (model.Result, error) {
 	a := p.State.Adoption
 	res := model.Result{Reason: "UpgradePaused"}
 	// Only the released slot can require additional network writes. Never
 	// revisit generic dependencies, client updates or the next scale here.
-	if model.AdoptionRoundInFlight(a) || str(a, "pendingMetadataObject") != "" {
+	finishingStep := model.AdoptionRoundInFlight(a) || str(a, "pendingMetadataObject") != ""
+	if finishingStep {
 		bundle, ok := a["transferBundle"].(map[string]any)
 		if !ok {
 			return blocked("RecoveryRequired", errors.New("missing recorded adoption bundle")), nil
@@ -283,8 +237,8 @@ func pauseAdoption(ctx context.Context, p *model.Pass) (model.Result, error) {
 			return blocked("RecoveryRequired", err), nil
 		}
 		config, ok := a["transferConfig"].(map[string]any)
-		if !ok || target.TemplateRevision != p.Bundle.TemplateRevision {
-			return blocked("RecoveryRequired", errors.New("recorded adoption configuration or template is unavailable")), nil
+		if !ok {
+			return blocked("RecoveryRequired", errors.New("recorded adoption configuration is unavailable")), nil
 		}
 		p.Bundle, p.Config = target, config
 		images, err := release.Images(target, config)
@@ -312,7 +266,10 @@ func pauseAdoption(ctx context.Context, p *model.Pass) (model.Result, error) {
 				return res, err
 			}
 		}
-	} else {
+	}
+	// Completing the last in-flight member can enter VerifyingLayout here.
+	verifying := verifyingAdoption(p)
+	if !finishingStep || verifying {
 		state, err := observeRecorded(ctx, p)
 		if err != nil {
 			return blocked("ObservationFailed", err), err
@@ -326,7 +283,7 @@ func pauseAdoption(ctx context.Context, p *model.Pass) (model.Result, error) {
 				}
 			}
 		}
-		if !state.Done && str(a, "lastCheckpoint") == "ApplyPending" {
+		if !state.Done && (verifying || str(a, "lastCheckpoint") == "ApplyPending" || p.State.ActiveSlot != "") {
 			res.Reason, res.Message, res.After = "UpgradePausePending", state.Message, state.After
 		}
 	}

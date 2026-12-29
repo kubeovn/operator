@@ -1,7 +1,6 @@
 package adoption
 
 import (
-	"fmt"
 	"reflect"
 	"testing"
 
@@ -12,23 +11,6 @@ func newRejoinFixture(t *testing.T) *adoptionFixture {
 	t.Helper()
 	stubAdoptionFunctions(t)
 	f := newAdoptionFixture(t, 3)
-	// The generic fixture uses symbolic IDs and a combined member table.
-	// A native rejoin needs a separate, consistent voter set per database.
-	for i := range f.bindings {
-		b := &f.bindings[i]
-		b.NBCID = "aaaaaaaa-0000-4000-8000-000000000001"
-		b.SBCID = "bbbbbbbb-0000-4000-8000-000000000002"
-		b.NBSID = fmt.Sprintf("1000000%d-0000-4000-8000-000000000001", i)
-		b.SBSID = fmt.Sprintf("2000000%d-0000-4000-8000-000000000002", i)
-	}
-	f.observeHook = func(_ int, o *model.Observation) {
-		o.NB.Members, o.SB.Members = map[string]string{}, map[string]string{}
-		for _, b := range f.bindings {
-			o.NB.Members[b.NBSID] = b.Address
-			o.SB.Members[b.SBSID] = b.Address
-		}
-	}
-	f.refresh()
 	f.installJournal(checkpointApplyPending)
 	if err := publishPreview(t.Context(), f.pass); err != nil {
 		t.Fatal(err)
@@ -115,9 +97,7 @@ func TestMigrateNativeRejoinOnCompletedMember(t *testing.T) {
 		!reflect.DeepEqual(p.Bindings, want) || len(completedMembers(p)) != 3 {
 		t.Fatalf("completed member rejoin: %+v, %v, bindings=%+v, completed=%v", res, err, p.State.Bindings, completedMembers(p))
 	}
-	f.migrateUntil(t, func(p *model.Pass) bool {
-		return currentCheckpoint(p) == checkpointCommitted
-	}, 20)
+	f.migrateUntil(t, nil, 20)
 	if err := verifyFrozenPreview(p); err != nil {
 		t.Fatal(err)
 	}

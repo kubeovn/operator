@@ -410,6 +410,24 @@ func TestCentralReplacementDoesNotRollPeers(t *testing.T) {
 	}
 }
 
+func TestRebindCentralKeepsIssuedTemplate(t *testing.T) {
+	in := centralInput(t, 3)
+	issued := centralDeployment(t, in, 0, 0)
+	target := &in.Bindings[0]
+	target.Node, target.NodeUID, target.Address = "node-d", "uid-node-d", "2001:db8::4"
+	target.Mode = "join"
+	target.StartupIPs = []string{in.Bindings[1].Address, target.Address, in.Bindings[2].Address}
+	want := centralDeployment(t, in, 0, 1)
+	in.Images["kubeovn"] = "deferred.example.net/kube-ovn:v1.18.1"
+	in.Config["central"].(map[string]any)["podLabels"] = map[string]any{"deferred": "true"}
+	if err := render.RebindCentral(&issued.Spec.Template.Spec, in, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(issued.Spec.Template, want.Spec.Template) {
+		t.Fatal("paused replacement must apply only the new host and peer addresses")
+	}
+}
+
 func TestCentralSelectorOverridesGlobalPlacement(t *testing.T) {
 	for _, selector := range []map[string]any{{}, {"role": "control"}} {
 		in := centralInput(t, 3)

@@ -82,8 +82,6 @@ func committedFixture(t *testing.T) (*Reconciler, *corev1.ConfigMap, *corev1.Con
 	status["appliedRevision"] = int64(2)
 	status["appliedConfigHash"] = "config-hash"
 	status["currentVersion"] = r.bundle.Version
-	status["templateRevision"] = r.bundle.TemplateRevision
-	status["imageDigest"] = r.bundle.Digests["kubeovn"]
 	status["central"] = map[string]any{
 		"layout": "PerMember", "mode": "Cluster", "replicas": int64(1),
 		"topologyRevision": int64(1), "nodeIps": []any{"192.0.2.10"},

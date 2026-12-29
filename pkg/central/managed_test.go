@@ -50,6 +50,7 @@ func TestManagedSerialTemplateUpdatesKeepOneActiveSlot(t *testing.T) {
 	}
 
 	markAllHealthy(f, p, 0)
+	markDeploymentReady(t, p, 0)
 	result = mustReconcile(t, p)
 	if result.Done || !result.Changed {
 		t.Fatalf("completion result = %#v", result)
@@ -69,6 +70,48 @@ func TestManagedSerialTemplateUpdatesKeepOneActiveSlot(t *testing.T) {
 	}
 	if got := containerImage(t, liveCentralDeployment(t, p, 2)); got != "registry/drifted:v1" {
 		t.Fatalf("slot 2 updated before slot 1 completed: %q", got)
+	}
+}
+
+func TestManagedCompletedActiveSlotYieldsToFailedPeer(t *testing.T) {
+	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
+	f.pass.Images["kubeovn"] = "mirror1.example/kube-ovn:v1.16.0"
+	if result := mustReconcile(t, f.pass); !result.Changed || f.pass.State.ActiveSlot != model.SlotName(0) {
+		t.Fatal(result)
+	}
+	p := reloadSaved(f)
+	markAllHealthy(f, p, 0)
+	markDeploymentReady(t, p, 0)
+	f.setSlotObservation(2, nil, nil)
+	p.Images["kubeovn"] = "mirror2.example/kube-ovn:v1.16.0"
+	before := containerImage(t, liveCentralDeployment(t, p, 0))
+	if result := mustReconcile(t, p); !result.Changed || f.savedState().ActiveSlot != "" {
+		t.Fatalf("completed slot was not retired: %+v", result)
+	}
+	if result := mustReconcile(t, p); !result.Changed || f.savedState().ActiveSlot != model.SlotName(2) {
+		t.Fatalf("failed slot was not repaired first: %+v", result)
+	}
+	if containerImage(t, liveCentralDeployment(t, p, 0)) != before || containerImage(t, liveCentralDeployment(t, p, 2)) != p.Images["kubeovn"] {
+		t.Fatal("expected only failed slot to receive the new image")
+	}
+}
+
+func TestManagedRolloutWaitsForBothRaftLeaders(t *testing.T) {
+	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
+	mutateDeploymentImage(t, f, 1, "registry/previous:v1")
+	for slot, observation := range f.pass.Observations {
+		observation.SB.Role = "Follower"
+		f.pass.Observations[slot] = observation
+	}
+
+	result := mustReconcile(t, f.pass)
+	if result.Done || result.Changed || result.Reason != reasonUnavailable ||
+		f.pass.State.ActiveSlot != "" || len(f.writer.ensureCalls) != 0 || f.writer.saveCount != 0 {
+		t.Fatalf("started a rollout without a Southbound leader: %+v", result)
+	}
+	f.setHealthy(0)
+	if result = mustReconcile(t, f.pass); !result.Changed || f.pass.State.ActiveSlot != model.SlotName(1) {
+		t.Fatalf("did not resume after election: %+v", result)
 	}
 }
 
@@ -355,6 +398,7 @@ func TestManagedTargetChangeOnInactiveSlotWaitsForActiveSlot(t *testing.T) {
 
 	p := reloadSaved(f)
 	markAllHealthy(f, p, 1)
+	markDeploymentReady(t, p, 0)
 	result = mustReconcile(t, p)
 	if result.Done || !result.Changed || f.savedState().ActiveSlot != "" {
 		t.Fatalf("active slot completion result = %#v", result)
@@ -390,6 +434,15 @@ func TestManagedSingleVoterTargetChangeDuringActiveSlotIsRejected(t *testing.T) 
 		t.Fatalf("single voter replacement wrote resources: move=%#v ensures=%d", f.pass.State.Move, len(f.writer.ensureCalls))
 	}
 	assertDeploymentBinding(t, liveCentralDeployment(t, f.pass, 0), source, 1)
+}
+
+func markDeploymentReady(t *testing.T, p *model.Pass, slot int) {
+	t.Helper()
+	d := liveCentralDeployment(t, p, slot)
+	d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
+	if err := p.Client.Status().Update(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mutateDeploymentImage(t *testing.T, f *fixture, slot int, image string) {

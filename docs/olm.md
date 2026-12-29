@@ -271,6 +271,8 @@ For the initial `0.1.0` release, when healthy expect CSV `kube-ovn-operator.v0.1
 
 ## Upgrade
 
+Check the [component image tags](../config/kube-ovn/README.md#component-image-tags) required by the new Operator image before approving its InstallPlan. The OLM bundle version and the Kube-OVN version advance independently. See [component upgrade and pause behavior](../README.md#reconcile-configuration-and-component-versions).
+
 Before approving the upgrade InstallPlan, [check the stored network settings](../README.md#check-stored-network-settings-before-upgrading) against the target Installation CRD. If an existing `nicType` or `enforcement` value is invalid, leave the plan unapproved until you correct the Installation and verify the result. Let OLM deliver the CRDs through the InstallPlan.
 
 Use a new bundle version/tag and a new published catalog image. Before updating the catalog or approving a new InstallPlan, preapply the prerequisites matching the new release for the same `$OLM_NAMESPACE`: apply `config/olm/prerequisites.yaml` for the default namespace, or render with `make olm-prerequisites-render OLM_NAMESPACE="$OLM_NAMESPACE"` and apply `dist/olm/prerequisites.yaml` for a custom namespace. Verify the five policy/binding names, `policyName` and actions; if no Installation singleton exists, repeat the optional dry-run probe. Do not run a CREATE dry-run or recreate an existing singleton.

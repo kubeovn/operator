@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
@@ -361,9 +362,7 @@ func daemonSetReady(daemonSet *appsv1.DaemonSet) bool {
 	if daemonSet.Generation != 0 && daemonSet.Status.ObservedGeneration < daemonSet.Generation {
 		return false
 	}
-	return daemonSet.Status.DesiredNumberScheduled > 0 &&
-		daemonSet.Status.UpdatedNumberScheduled >= daemonSet.Status.DesiredNumberScheduled &&
-		daemonSet.Status.NumberReady >= daemonSet.Status.DesiredNumberScheduled &&
+	return health.DaemonSetCountsConverged(daemonSet) &&
 		daemonSet.Status.NumberAvailable >= daemonSet.Status.DesiredNumberScheduled
 }
 
@@ -557,32 +556,14 @@ func memberServicePortsReady(service *corev1.Service) bool {
 }
 
 func verifyLayout(ctx context.Context, p *model.Pass) (model.Result, error) {
-	if res, err := verifyMemberServices(ctx, p); err != nil || !res.Done {
+	if res, err := reconcileDedicatedMembers(ctx, p); err != nil || !res.Done {
 		return res, err
+	}
+	if !p.AdoptionClients.Done {
+		return p.AdoptionClients, nil
 	}
 	if res, err := verifyNonCentralWorkloads(ctx, p); err != nil || !res.Done {
 		return res, err
-	}
-	if res, err := ensureStagedDeploymentCounts(ctx, p); err != nil {
-		if needsRecovery(err) {
-			return recoveryFailure(p, err), nil
-		}
-		return model.Result{}, err
-	} else if !res.Done {
-		return res, nil
-	}
-	for i := range p.State.Bindings {
-		if res, err := verifyDedicatedMember(ctx, p, i); err != nil || !res.Done {
-			return res, err
-		}
-	}
-	if res, err := ensureStagedDeployments(ctx, p); err != nil {
-		if needsRecovery(err) {
-			return recoveryFailure(p, err), nil
-		}
-		return model.Result{}, err
-	} else if !res.Done {
-		return res, nil
 	}
 	shared, found, err := sourceDeployment(ctx, p)
 	if err != nil {
@@ -606,9 +587,6 @@ func verifyLayout(ctx context.Context, p *model.Pass) (model.Result, error) {
 		if len(pods) != 0 {
 			return waitResult("WaitingForSourceRetirement", "shared ovn-central still owns Pods"), nil
 		}
-	}
-	if res, err := verifyVoterGroups(p); err != nil || !res.Done {
-		return res, err
 	}
 	return model.Result{Done: true}, nil
 }

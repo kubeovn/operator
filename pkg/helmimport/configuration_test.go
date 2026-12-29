@@ -205,6 +205,29 @@ func TestSplitProcessesRequireBothDatabasesOnSameFiles(t *testing.T) {
 	expectFailure(t, f, "conflicting Central database hostPath")
 }
 
+func TestSourceImageTagOnMixedArchitectures(t *testing.T) {
+	f := newFixture(3)
+	for _, node := range f.nodes {
+		node.Status.NodeInfo.Architecture = "amd64"
+	}
+	f.pods[0].Status.ContainerStatuses[0].ImageID = "mirror.example/acp/kube-ovn@sha256:" + strings.Repeat("b", 64)
+	expectFailure(t, f, "different digests")
+	f.nodes[0].Status.NodeInfo.Architecture = ""
+	expectFailure(t, f, "unknown architecture")
+	f.nodes[0].Status.NodeInfo.Architecture = "arm64"
+	source := f.success(t)
+	if source.ImageDigest != "" {
+		t.Fatalf("picked one platform's digest for a multi-architecture tag: %q", source.ImageDigest)
+	}
+	if hash := f.success(t).Hash; hash != source.Hash {
+		t.Fatal("the source hash changed across identical imports")
+	}
+	f.pods[0].Status.ContainerStatuses[0].ImageID = "mirror.example/acp/kube-ovn@sha256:" + strings.Repeat("c", 64)
+	if hash := f.success(t).Hash; hash == source.Hash {
+		t.Fatal("the source hash omitted a platform's image ID")
+	}
+}
+
 func TestSourceHashIgnoresLeaderAndEquivalentPodChanges(t *testing.T) {
 	f := newFixture(3)
 	original := f.success(t)

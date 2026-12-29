@@ -37,14 +37,11 @@ func SlotName(i int) string    { return fmt.Sprintf("central-%d", i) }
 func CentralName(i int) string { return fmt.Sprintf("ovn-central%d", i+1) }
 
 type Bundle struct {
-	OperatorVersion     string            `json:"operatorVersion"`
-	Version             string            `json:"version"`
-	TemplateRevision    string            `json:"templateRevision"`
-	ProfileID           string            `json:"profileID"`
-	Digests             map[string]string `json:"digests"` // kubeovn, natGw, dpdk
-	Architectures       []string          `json:"architectures"`
-	UpgradeFrom         []string          `json:"upgradeFrom,omitempty"`
-	MinimumAdoptVersion string            `json:"minimumAdoptVersion,omitempty"`
+	OperatorVersion     string   `json:"operatorVersion"`
+	Version             string   `json:"version"`
+	Architectures       []string `json:"architectures"`
+	UpgradeFrom         []string `json:"upgradeFrom,omitempty"`
+	MinimumAdoptVersion string   `json:"minimumAdoptVersion,omitempty"`
 }
 type Binding struct {
 	Node                            string
@@ -56,13 +53,14 @@ type Binding struct {
 	Standalone                      bool   `json:",omitempty"` // single replica without Raft, including after restart
 }
 type Entry struct {
-	APIVersion string    `json:"apiVersion,omitempty"`
-	Kind       string    `json:"kind,omitempty"`
-	Namespace  string    `json:"namespace,omitempty"`
-	Name       string    `json:"name,omitempty"`
-	UID        types.UID `json:"uid,omitempty"`
-	Managed    []byte    `json:"managed,omitempty"` // last rendered managed fields (gzip JSON), never Secret material
-	Retain     bool      `json:"retain,omitempty"`
+	APIVersion        string    `json:"apiVersion,omitempty"`
+	Kind              string    `json:"kind,omitempty"`
+	Namespace         string    `json:"namespace,omitempty"`
+	Name              string    `json:"name,omitempty"`
+	UID               types.UID `json:"uid,omitempty"`
+	Managed           []byte    `json:"managed,omitempty"` // last rendered managed fields (gzip JSON), never Secret material
+	Retain            bool      `json:"retain,omitempty"`
+	RolloutGeneration int64     `json:"rolloutGeneration,omitempty"` // confirmed workload generation awaiting rollout
 }
 type WorkloadOwner struct {
 	Namespace string    `json:"namespace,omitempty"`
@@ -197,20 +195,34 @@ type Writer interface {
 }
 type Pass struct {
 	RenderInput
-	Client       client.Client // live reads
-	Writer       Writer
-	DB           DatabaseClient
-	Installation *unstructured.Unstructured
-	Members      map[string]*unstructured.Unstructured // keyed by slot name
-	State        *State
-	Observations map[int]Observation
-	Pods         map[int]*corev1.Pod
-	Status       map[string]any // scoped Installation status, initialized from live
-	Now          time.Time
-	Paused       bool // upgrade.paused
-	Managed      bool
+	Client         client.Client // live reads
+	Writer         Writer
+	DB             DatabaseClient
+	Installation   *unstructured.Unstructured
+	Members        map[string]*unstructured.Unstructured // keyed by slot name
+	State          *State
+	Observations   map[int]Observation
+	Pods           map[int]*corev1.Pod
+	Status         map[string]any // scoped Installation status, initialized from live
+	Now            time.Time
+	Paused         bool // upgrade.paused
+	AllowDowngrade bool // upgrade.allowDowngrade
+	Managed        bool
+	// AdoptionClients is the client rollout result for this pass. Only source
+	// retirement depends on it, since clients may need the new Central schema.
+	AdoptionClients Result
+	// RolloutPending is scoped to the workload observation in this pass.
+	RolloutPending bool
+	// OVSNodes is the union of the converged kernel and DPDK DaemonSet
+	// placements. Version cleanup uses it only after all health checks pass.
+	OVSNodes map[string]bool
 	// MixedVersionWarning is temporary observation state for the current pass.
 	// nil means workload versions were not observed; an empty value means the
 	// observation found converged versions.
 	MixedVersionWarning *string
+}
+
+// ReleasePaused reports whether a managed version change must wait for resume.
+func (p *Pass) ReleasePaused() bool {
+	return p.Paused && p.State.Applied != nil && (p.State.Release != nil || p.Bundle.Version != p.State.Applied.Bundle.Version)
 }

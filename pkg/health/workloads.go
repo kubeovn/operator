@@ -3,18 +3,21 @@ package health
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
+	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
 
 const (
@@ -62,6 +65,7 @@ type workloadResult struct {
 	progressDeadline  string
 	detail            string
 	livePods          []*corev1.Pod
+	targetReadyNodes  map[string]bool
 }
 
 type workloadsEvaluation struct {
@@ -177,6 +181,8 @@ func loadWorkloadInventory(ctx context.Context, p *model.Pass) (workloadInventor
 }
 
 func evaluateWorkloads(ctx context.Context, p *model.Pass, workloads []client.Object) (*workloadsEvaluation, error) {
+	p.RolloutPending = false
+	p.OVSNodes = nil
 	targets := collectWorkloadTargets(workloads, p.Namespace)
 	evaluation := &workloadsEvaluation{}
 	if len(targets) == 0 {
@@ -212,9 +218,26 @@ func evaluateWorkloads(ctx context.Context, p *model.Pass, workloads []client.Ob
 				detail: fmt.Sprintf("%s %s UID differs from the managed workload", target.kind, key),
 			}
 		}
+		// Only the generation accepted from the Operator can hold up a handoff.
+		// A later manual edit has its own generation and stays observable.
+		inventoryKey := model.Key(target.kind, target.namespace, target.name)
+		if entry := p.State.Inventory[inventoryKey]; entry.RolloutGeneration > 0 {
+			if !item.complete && !item.missing && !item.identityMismatch && live.GetGeneration() == entry.RolloutGeneration {
+				p.RolloutPending = true
+			} else if p.Managed {
+				entry.RolloutGeneration = 0
+				p.State.Inventory[inventoryKey] = entry
+			}
+		}
 		if target.kind == "Deployment" && target.name == "kube-ovn-controller" {
 			evaluation.controllerTarget = true
 			evaluation.controllerDone = item.complete
+		}
+		if item.complete && target.kind == "DaemonSet" && (target.name == "ovs-ovn" || target.name == "ovs-ovn-dpdk") {
+			if p.OVSNodes == nil {
+				p.OVSNodes = make(map[string]bool)
+			}
+			maps.Copy(p.OVSNodes, item.targetReadyNodes)
 		}
 		evaluation.items = append(evaluation.items, item)
 		for _, pod := range item.livePods {
@@ -254,7 +277,7 @@ func evaluateDeployment(target workloadTarget, live *appsv1.Deployment, inventor
 	if err != nil {
 		return nil, err
 	}
-	strategyOK := deploymentStrategyMatches(target.deployment, live)
+	strategyOK := DeploymentStrategyMatches(target.deployment, live)
 	desiredOK := result.desired == desiredTarget
 	countsOK := deploymentCountsConverged(live, desiredTarget)
 	podsOK, err := deploymentTargetPodsReady(live, matcher, inventory, desiredTarget)
@@ -408,12 +431,13 @@ func evaluateDaemonSet(target workloadTarget, live *appsv1.DaemonSet, inventory 
 	strategyOK := daemonSetStrategyMatches(target.daemonSet, live)
 	manual := live.Spec.UpdateStrategy.Type == appsv1.OnDeleteDaemonSetStrategyType && templateOK && strategyOK
 	oldNodes := map[string]bool{}
-	targetReadyNodes := map[string]bool{}
+	result.targetReadyNodes = map[string]bool{}
 	for _, pod := range result.livePods {
 		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
 			continue
 		}
-		current, err := matcher.matches(pod.Labels, pod.Annotations, &pod.Spec)
+		spec := daemonSetPodSpec(pod, &target.daemonSet.Spec.Template.Spec)
+		current, err := matcher.matches(pod.Labels, pod.Annotations, spec)
 		if err != nil {
 			return nil, err
 		}
@@ -421,7 +445,7 @@ func evaluateDaemonSet(target workloadTarget, live *appsv1.DaemonSet, inventory 
 			oldNodes[pod.Spec.NodeName] = true
 		}
 		if current && podReady(pod) {
-			targetReadyNodes[pod.Spec.NodeName] = true
+			result.targetReadyNodes[pod.Spec.NodeName] = true
 		}
 	}
 	for node := range oldNodes {
@@ -436,13 +460,45 @@ func evaluateDaemonSet(target workloadTarget, live *appsv1.DaemonSet, inventory 
 		return result, nil
 	}
 
-	countsOK := result.updated == result.desired && result.ready == result.desired
-	podsOK := int64(len(targetReadyNodes)) == result.desired
+	countsOK := DaemonSetCountsConverged(live)
+	podsOK := int64(len(result.targetReadyNodes)) == result.desired
 	result.complete = observedGeneration && templateOK && strategyOK && countsOK && podsOK && !result.manualPending
 	if !result.complete && result.detail == "" {
 		result.detail = daemonSetIncompleteDetail(target.namespace, target.name, result, observedGeneration, templateOK, strategyOK, countsOK, podsOK)
 	}
 	return result, nil
+}
+
+// The DaemonSet controller replaces required node affinity with a single
+// metadata.name constraint. Undo only that rewrite for the Pod comparison.
+// The DaemonSet template and updated count still have to match the target.
+func daemonSetPodSpec(pod *corev1.Pod, target *corev1.PodSpec) *corev1.PodSpec {
+	spec := &pod.Spec
+	if target.Affinity == nil || target.Affinity.NodeAffinity == nil ||
+		target.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil ||
+		spec.Affinity == nil || spec.Affinity.NodeAffinity == nil {
+		return spec
+	}
+	required := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	if required == nil || len(required.NodeSelectorTerms) != 1 {
+		return spec
+	}
+	term := required.NodeSelectorTerms[0]
+	if len(term.MatchExpressions) != 0 || len(term.MatchFields) != 1 {
+		return spec
+	}
+	field := term.MatchFields[0]
+	if field.Key != metav1.ObjectNameField || field.Operator != corev1.NodeSelectorOpIn ||
+		len(field.Values) != 1 || field.Values[0] != spec.NodeName {
+		return spec
+	}
+	normalized := *spec
+	affinity := *spec.Affinity
+	node := *affinity.NodeAffinity
+	node.RequiredDuringSchedulingIgnoredDuringExecution = target.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	affinity.NodeAffinity = &node
+	normalized.Affinity = &affinity
+	return &normalized
 }
 
 func daemonSetIncompleteDetail(namespace, name string, result *workloadResult, observedGeneration, templateOK, strategyOK, countsOK, podsOK bool) string {
@@ -466,6 +522,14 @@ func daemonSetIncompleteDetail(namespace, name string, result *workloadResult, o
 		reasons = append(reasons, "rollout is incomplete")
 	}
 	return fmt.Sprintf("DaemonSet %s/%s: %s", namespace, name, strings.Join(reasons, "; "))
+}
+
+// DaemonSetCountsConverged applies the same zero-node policy during normal
+// rollouts and Helm handover. Optional workloads can have no matching Nodes.
+func DaemonSetCountsConverged(ds *appsv1.DaemonSet) bool {
+	desired := ds.Status.DesiredNumberScheduled
+	return (desired > 0 || !requiredDaemonSet(ds.Name)) &&
+		ds.Status.UpdatedNumberScheduled == desired && ds.Status.NumberReady == desired
 }
 
 func requiredDaemonSet(name string) bool {
@@ -594,29 +658,13 @@ func observedVersion(workloadName string, workloadLabels, templateLabels map[str
 	if version := strings.TrimSpace(workloadLabels["app.kubernetes.io/version"]); version != "" {
 		return version
 	}
-	return versionFromImage(primaryContainerImage(template, workloadName))
-}
-
-func primaryContainerImage(template corev1.PodTemplateSpec, workloadName string) string {
-	if image := containerImageByName(template.Spec.Containers, workloadName); image != "" {
-		return image
-	}
-	if len(template.Spec.Containers) > 0 {
-		return template.Spec.Containers[0].Image
+	if container := primaryPodContainer(&template.Spec, workloadName); container != nil {
+		return versionFromImage(workloadName, container.Image)
 	}
 	return ""
 }
 
-func containerImageByName(containers []corev1.Container, name string) string {
-	for _, container := range containers {
-		if container.Name == name && container.Image != "" {
-			return container.Image
-		}
-	}
-	return ""
-}
-
-func versionFromImage(image string) string {
+func versionFromImage(workloadName, image string) string {
 	image = strings.TrimSpace(image)
 	if image == "" {
 		return ""
@@ -629,7 +677,11 @@ func versionFromImage(image string) string {
 	if colon <= slash || colon == len(image)-1 {
 		return ""
 	}
-	return image[colon+1:]
+	tag := image[colon+1:]
+	if workloadName == "ovs-ovn-dpdk" {
+		return strings.TrimSuffix(tag, release.DPDKTagSuffix)
+	}
+	return tag
 }
 
 // Convert the target once per workload, even for a DaemonSet with many Pods.
@@ -669,7 +721,8 @@ func (m templateMatcher) matches(labels, annotations map[string]string, spec *co
 	return subsetValue(m.spec, actual), nil
 }
 
-func deploymentStrategyMatches(target, live *appsv1.Deployment) bool {
+// DeploymentStrategyMatches compares rollout strategies using Kubernetes defaults.
+func DeploymentStrategyMatches(target, live *appsv1.Deployment) bool {
 	if target == nil || live == nil {
 		return false
 	}

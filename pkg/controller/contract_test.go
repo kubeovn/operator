@@ -296,15 +296,8 @@ func contractManagedSpec(replicas int64) map[string]any {
 
 func contractBundle() model.Bundle {
 	return model.Bundle{
-		OperatorVersion:  "v0.1.0",
-		Version:          "v1.18.0",
-		TemplateRevision: "contract-revision",
-		ProfileID:        "contract-profile",
-		Digests: map[string]string{
-			"kubeovn": "sha256:" + strings.Repeat("a", 64),
-			"natGw":   "sha256:" + strings.Repeat("b", 64),
-			"dpdk":    "sha256:" + strings.Repeat("c", 64),
-		},
+		OperatorVersion:     "v0.1.0",
+		Version:             "v1.18.0",
 		Architectures:       []string{"amd64"},
 		UpgradeFrom:         []string{"v1.17.2"},
 		MinimumAdoptVersion: "v1.16.23",

@@ -29,9 +29,12 @@ type AdoptionSpec struct {
 	ReleaseNamespace *string       `json:"releaseNamespace,omitempty"`
 }
 
-// UpgradeSpec controls whether eligible managed updates advance.
+// UpgradeSpec controls Helm takeover and managed Kube-OVN version changes.
 type UpgradeSpec struct {
 	Paused *bool `json:"paused,omitempty"`
+	// AllowDowngrade permits a target below the committed Kube-OVN version.
+	// It defaults to false and does not apply to Helm adoption.
+	AllowDowngrade *bool `json:"allowDowngrade,omitempty"`
 }
 
 // Config contains the declarative component and network settings consumed by
