@@ -4,6 +4,8 @@
 
 Supported component versions and transitions come from the immutable release bundle built into each Operator image.
 
+Kube-OVN Operator is licensed under the [Apache License, Version 2.0](LICENSE).
+
 ## Architecture
 
 The Operator management plane provides the Operator Deployment, ServiceAccount, RBAC, two management CRDs and five native ValidatingAdmissionPolicy and binding pairs. Both Helm and OLM Classic use the same Operator image with equivalent CRDs, admission policy and binding names, and guard semantics. RBAC scope is not identical in every mode. Under OLM Classic AllNamespaces, the namespaced event permission applies across target namespaces. The Helm Chart binds that permission only in the release namespace. Kubernetes `1.30` or later provides the required ValidatingAdmissionPolicy API.
