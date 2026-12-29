@@ -3,6 +3,7 @@ package central
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -32,6 +33,9 @@ func slotHealthy(p *model.Pass, slot int, binding model.Binding) bool {
 	}
 	if observation.StorageID == "" || binding.StorageID != "" && observation.StorageID != binding.StorageID {
 		return false
+	}
+	if binding.Standalone {
+		return observation.StandaloneHealthy(binding) && observation.PodUID != "" && podMatchesBinding(p, slot, binding)
 	}
 	if !databaseHealthy(observation.NB, binding.NBCID, binding.NBSID, binding.Address) ||
 		!databaseHealthy(observation.SB, binding.SBCID, binding.SBSID, binding.Address) {
@@ -72,7 +76,7 @@ func podMatchesBinding(p *model.Pass, slot int, binding model.Binding) bool {
 	if binding.Node != "" && pod.Spec.NodeName != binding.Node {
 		return false
 	}
-	if binding.Address != "" && len(pod.Status.PodIPs) > 0 && !podHasAddress(pod, binding.Address) {
+	if binding.Address != "" && !binding.MatchesPodAddress(pod) {
 		return false
 	}
 	observation, ok := slotObservation(p, slot)
@@ -94,27 +98,15 @@ func podReady(pod *corev1.Pod) bool {
 	return false
 }
 
-func podHasAddress(pod *corev1.Pod, address string) bool {
-	if pod == nil {
-		return false
-	}
-	if sameAddress(pod.Status.PodIP, address) {
-		return true
-	}
-	for _, item := range pod.Status.PodIPs {
-		if sameAddress(item.IP, address) {
-			return true
-		}
-	}
-	return false
-}
-
 func identityProblem(p *model.Pass, slot int, binding model.Binding) string {
 	observation, ok := p.Observations[slot]
 	if !ok {
 		return ""
 	}
 	if observation.StorageID != "" {
+		if binding.Standalone != observation.Standalone {
+			return fmt.Sprintf("slot %d observed a different database storage model", slot)
+		}
 		if binding.StorageID == "" {
 			return fmt.Sprintf("slot %d observed storage %s without a recorded binding", slot, observation.StorageID)
 		}
@@ -160,7 +152,7 @@ func databaseIdentityProblem(label string, db model.Database, cid, sid, address 
 
 func observeGroup(p *model.Pass, allowed []int, database, expectedCID string) groupView {
 	view := groupView{leader: -1, cid: expectedCID}
-	known, problem := expectedGroupMembers(p, database, expectedCID)
+	known, problem := expectedGroupMembers(p, allowed, database, expectedCID)
 	if problem != "" {
 		view.membershipProblem = problem
 		return view
@@ -241,7 +233,7 @@ func databaseBindingIdentity(binding model.Binding, database string) (string, st
 	return binding.NBCID, binding.NBSID
 }
 
-func expectedGroupMembers(p *model.Pass, database, expectedCID string) (map[string]string, string) {
+func expectedGroupMembers(p *model.Pass, allowed []int, database, expectedCID string) (map[string]string, string) {
 	if !validIdentity(expectedCID) {
 		return nil, fmt.Sprintf("%s membership requires a verified cluster ID", database)
 	}
@@ -265,6 +257,11 @@ func expectedGroupMembers(p *model.Pass, database, expectedCID string) (map[stri
 		if !validIdentity(bindingCID) || !sameUUID(bindingCID, expectedCID) {
 			return nil, fmt.Sprintf("Central slot %d %s cluster ID %q does not match verified %s",
 				slot, database, bindingCID, expectedCID)
+		}
+		// While preparing a native join, only the retained peers can supply
+		// log positions. The excluded target has no server IDs yet.
+		if binding.Mode == "join" && binding.NBSID == "" && binding.SBSID == "" && !slices.Contains(allowed, slot) {
+			continue
 		}
 		if !validIdentity(bindingSID) {
 			return nil, fmt.Sprintf("Central slot %d %s server ID %q is not a full UUID",

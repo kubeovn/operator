@@ -64,7 +64,8 @@ func (in Config) MarshalJSON() ([]byte, error) {
 
 // GlobalConfig contains settings shared by multiple workloads.
 type GlobalConfig struct {
-	NodeSelector map[string]string   `json:"nodeSelector,omitempty"`
+	// +optional
+	NodeSelector map[string]string   `json:"nodeSelector"`
 	Tolerations  []corev1.Toleration `json:"tolerations"`
 	Logging      *LoggingSettings    `json:"logging,omitempty"`
 }
@@ -214,8 +215,11 @@ const (
 )
 
 type CentralConfig struct {
-	Replicas                          *int32                `json:"replicas,omitempty"`
-	NodeSelector                      map[string]string     `json:"nodeSelector,omitempty"`
+	Replicas *int32 `json:"replicas,omitempty"`
+	// An omitted or null selector inherits global.nodeSelector, then defaults
+	// to kube-ovn/role=master. An explicit {} matches all eligible Nodes.
+	// +optional
+	NodeSelector                      map[string]string     `json:"nodeSelector"`
 	Mode                              *CentralMode          `json:"mode,omitempty"`
 	Resources                         *ResourceRequirements `json:"resources,omitempty"`
 	Tolerations                       []corev1.Toleration   `json:"tolerations"`

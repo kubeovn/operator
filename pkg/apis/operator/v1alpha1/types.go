@@ -183,7 +183,8 @@ func (in AdoptionStatus) MarshalJSON() ([]byte, error) {
 type CentralStatusMode string
 
 const (
-	CentralStatusModeCluster CentralStatusMode = "Cluster"
+	CentralStatusModeCluster    CentralStatusMode = "Cluster"
+	CentralStatusModeStandalone CentralStatusMode = "Standalone"
 )
 
 // CentralLayout describes the committed Central workload layout.

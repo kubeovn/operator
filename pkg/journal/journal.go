@@ -96,6 +96,7 @@ type bindingWire struct {
 	SBSID       string    `json:"sbSID,omitempty"`
 	StartupIPs  []string  `json:"startupIPs,omitempty"`
 	Mode        string    `json:"mode,omitempty"`
+	Standalone  bool      `json:"standalone,omitempty"`
 }
 
 type moveRefWire struct {

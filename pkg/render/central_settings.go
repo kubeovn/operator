@@ -3,6 +3,7 @@ package render
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -38,10 +39,18 @@ func centralPlacement(template *corev1.PodTemplateSpec, in model.RenderInput, no
 	// central.nodeSelector was evaluated when the binding was chosen. Do not
 	// carry the asset's initial master selection into an already bound slot.
 	pod.NodeName = node
-	if selector, found, err := componentStringMapAt(config, "global", "nodeSelector"); err != nil {
+	if global, found, err := componentStringMapAt(config, "global", "nodeSelector"); err != nil {
 		return err
 	} else if found {
-		pod.NodeSelector = selector
+		// Resolve copies inherited selectors into central. Never apply a
+		// different global constraint after a component override, including {}.
+		selector, set, err := componentStringMapAt(config, "central", "nodeSelector")
+		if err != nil {
+			return err
+		}
+		if !set || maps.Equal(selector, global) {
+			pod.NodeSelector = global
+		}
 	}
 	for _, section := range []string{"central", "global"} {
 		tolerations, found, err := componentTolerationsAt(config, section, "tolerations")
@@ -203,14 +212,14 @@ func centralManagerSettings(pod *corev1.PodSpec, config map[string]any) error {
 		return err
 	}
 	if len(args) != 0 {
-		return errors.New("central.extraArgs are unsupported by the managed entrypoint")
+		return errors.New("central.extraArgs are unsupported for the upstream Central entrypoint")
 	}
 	extra, _, err := componentEnvironmentAt(config, "central", "extraEnv")
 	if err != nil {
 		return err
 	}
 	if len(extra) != 0 {
-		return errors.New("central.extraEnv are unsupported by the managed entrypoint")
+		return errors.New("central.extraEnv are unsupported for the upstream Central entrypoint")
 	}
 	for _, group := range []struct {
 		name string

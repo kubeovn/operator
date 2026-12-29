@@ -368,6 +368,12 @@ func daemonSetReady(daemonSet *appsv1.DaemonSet) bool {
 }
 
 func verifyVoterGroups(p *model.Pass) (model.Result, error) {
+	if model.Standalone(p.State.Bindings) {
+		if !p.Observations[0].StandaloneHealthy(p.State.Bindings[0]) {
+			return waitResult("WaitingForCentralReady", "waiting for healthy standalone NB and SB on the original storage"), nil
+		}
+		return model.Result{Done: true}, nil
+	}
 	expected := len(p.State.Bindings)
 	for _, database := range []string{"northbound", "southbound"} {
 		connected, caughtUp, leaders := 0, 0, 0
@@ -401,6 +407,12 @@ func verifyVoterGroups(p *model.Pass) (model.Result, error) {
 }
 
 func verifyMemberDatabase(observation model.Observation, binding model.Binding) error {
+	if binding.Standalone || observation.Standalone {
+		if !observation.StandaloneHealthy(binding) {
+			return fmt.Errorf("standalone databases on %s are unavailable or do not match the recorded storage", binding.Node)
+		}
+		return nil
+	}
 	if !observation.NB.Connected || !observation.SB.Connected {
 		return fmt.Errorf("NB or SB connection is unavailable on %s", binding.Node)
 	}

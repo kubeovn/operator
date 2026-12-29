@@ -79,6 +79,47 @@ func checkSingleRestartConditions(t *testing.T, p *model.Pass, reason, progressi
 	checkCondition(t, p.Status, "Progressing", progressing, reason)
 }
 
+func TestStandaloneRestartReportsDatabaseAvailability(t *testing.T) {
+	p := singleRestartPass(1)
+	b := &p.Bindings[0]
+	b.Standalone = true
+	b.NBCID, b.NBSID, b.SBCID, b.SBSID = "", "", "", ""
+	p.State.Applied.Bindings[0] = *b
+	report(p, model.Result{Reason: "CentralUpdatePending"}, nil)
+	checkCondition(t, p.Status, "Available", "False", "CentralDatabaseUnavailable")
+	checkCondition(t, p.Status, "Progressing", "True", "CentralDatabaseUnavailable")
+	if u := singleRestartUpgrade(t, p); u["phase"] != "CentralUpgrade" {
+		t.Fatalf("expected restart interrupted upgrade: %+v", u)
+	}
+	p.Pods = map[int]*corev1.Pod{0: {
+		ObjectMeta: metav1.ObjectMeta{UID: "current"},
+		Spec:       corev1.PodSpec{NodeName: b.Node},
+		Status:     corev1.PodStatus{PodIP: b.Address},
+	}}
+	o := model.Observation{
+		Standalone: true, PodUID: "current", StorageID: b.StorageID,
+		Ready: true, Endpoints: true, Clients: true, Synced: true,
+		NB: model.Database{Connected: true}, SB: model.Database{Connected: true},
+	}
+	p.Observations[0] = o
+	if !databasesAvailable(p) || !topologyMatches(p) {
+		t.Fatal("healthy standalone instance required Raft identity or leader")
+	}
+	p.Pods[0].Status.PodIP = "2001:db8::1"
+	if databasesAvailable(p) || topologyMatches(p) || !topologyConflict(p) || plannedSingleRestart(p) {
+		t.Fatal("accepted a standalone Pod without the bound host address")
+	}
+	p.Pods[0].Status.PodIPs = []corev1.PodIP{{IP: "2001:db8::1"}, {IP: b.Address}}
+	if !databasesAvailable(p) || !topologyMatches(p) || topologyConflict(p) {
+		t.Fatal("rejected a standalone Pod with the bound secondary address")
+	}
+	o.Standalone = false
+	p.Observations[0] = o
+	if databasesAvailable(p) || topologyMatches(p) || !topologyConflict(p) || plannedSingleRestart(p) {
+		t.Fatal("database model changed during planned restart without reporting a conflict")
+	}
+}
+
 func TestPlannedSingleVoterRestartKeepsUpgradeProgressing(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -291,6 +291,25 @@ operator:
 	}
 }
 
+func TestClusterCreateEmptyCentralSelector(t *testing.T) {
+	for _, selector := range []string{"", "nodeSelector: null", "nodeSelector: {}"} {
+		values := writeValues(t, "cluster:\n  create: true\n  spec:\n    config:\n      central:\n        replicas: 3\n        "+selector+"\n")
+		out, err := runHelm(t, "template", releaseName, chartDir, "--kube-version", "1.30.0", "-f", values)
+		if err != nil {
+			t.Fatalf("helm template: %v\n%s", err, out)
+		}
+		cr := findObject(t, decodeObjects(t, out), "operator.kubeovn.io/v1alpha1", "KubeOVNInstallation", "cluster")
+		got, _, err := unstructured.NestedFieldNoCopy(cr.Object, "spec", "config", "central", "nodeSelector")
+		var want any
+		if selector == "nodeSelector: {}" {
+			want = map[string]any{}
+		}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("selector %q rendered as %#v: %v", selector, got, err)
+		}
+	}
+}
+
 func TestClusterCreatePostInstallHook(t *testing.T) {
 	spec := map[string]any{
 		"managementState": "Managed",

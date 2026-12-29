@@ -87,6 +87,34 @@ func TestFreshDefaults(t *testing.T) {
 	expectAt(t, resolved(t, object{}), "central.replicas", int64(3))
 }
 
+func TestCentralSelectorPresence(t *testing.T) {
+	master := object{"kube-ovn/role": "master"}
+	pool := object{"pool": "central"}
+	for _, tc := range []struct {
+		name string
+		cfg  object
+		want object
+	}{
+		{"omitted", object{}, master},
+		{"null", input("central.nodeSelector", nil), master},
+		{"typed nil", input("central.nodeSelector", map[string]string(nil)), master},
+		{"empty", input("central.nodeSelector", object{}), object{}},
+		{"inherited", input("global.nodeSelector", pool), pool},
+		{"null inherits", object{"global": object{"nodeSelector": pool}, "central": object{"nodeSelector": nil}}, pool},
+		{"empty overrides", object{"global": object{"nodeSelector": pool}, "central": object{"nodeSelector": object{}}}, object{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := resolved(t, tc.cfg)
+			expectAt(t, cfg, "central.nodeSelector", tc.want)
+			if err := ValidateChange(cfg, resolved(t, input("central.nodeSelector", tc.want))); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	invalid(t, input("central.nodeSelector", ""), "central.nodeSelector")
+	invalid(t, input("central.nodeSelector", object{"role": nil}), "central.nodeSelector.role")
+}
+
 func TestPresenceInheritanceAndReadBack(t *testing.T) {
 	raw := object{
 		"global": object{

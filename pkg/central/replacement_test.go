@@ -102,9 +102,9 @@ func TestReplacementCommitsTargetWhileControllerOwnsAppliedPublication(t *testin
 		t.Fatalf("waiting for target observation result = %#v", result)
 	}
 
-	binding := p.State.Bindings[0]
-	pod := testPod(0, binding)
-	partial := healthyObservation(0, p.State.Bindings, pod, "Follower", 10)
+	db := observedReplacementBindings(p)
+	pod := testPod(0, db[0])
+	partial := healthyObservation(0, db, pod, "Follower", 10)
 	partial.Ready = false
 	partial.NB.CaughtUp = false
 	partial.SB.Connected = false
@@ -113,6 +113,12 @@ func TestReplacementCommitsTargetWhileControllerOwnsAppliedPublication(t *testin
 	if result.Done || result.Reason != reasonReplacementPending {
 		t.Fatalf("joining result = %#v", result)
 	}
+	if saved := f.savedState().Bindings[0]; saved.NBSID != "" || saved.SBSID != "" {
+		t.Fatalf("accepted incomplete observation: %+v", saved)
+	}
+	p = recordReplacementIDs(f)
+	f.setSlotObservation(0, pod, &partial)
+	mustReconcile(t, p)
 	progress := savedMove(t, f.savedState())
 	if progress.Northbound.Phase != raftPhaseCatchingUp || progress.Southbound.Phase != raftPhaseJoining {
 		t.Fatalf("join progress = %#v", progress)
@@ -497,6 +503,27 @@ func startReplacement(t *testing.T) (*fixture, model.Binding) {
 	return f, old
 }
 
+func observedReplacementBindings(p *model.Pass) []model.Binding {
+	db := cloneBindings(p.State.Bindings)
+	db[0].NBSID = "a0000000-0000-4000-8000-000000000004"
+	db[0].SBSID = "b0000000-0000-4000-8000-000000000004"
+	return db
+}
+
+func recordReplacementIDs(f *fixture) *model.Pass {
+	f.t.Helper()
+	db := observedReplacementBindings(f.pass)
+	observeBindings(f, db, 1)
+	mustReconcile(f.t, f.pass)
+	p := reloadSaved(f)
+	move := savedMove(f.t, p.State)
+	if move.Northbound.NewServerID != db[0].NBSID || move.Southbound.NewServerID != db[0].SBSID ||
+		p.State.Bindings[0].NBSID != db[0].NBSID || p.State.Bindings[0].SBSID != db[0].SBSID {
+		f.t.Fatalf("missing replacement IDs in checkpoint: %+v", move)
+	}
+	return p
+}
+
 func driveToJoiningAndJoin(t *testing.T) (*fixture, model.Binding) {
 	t.Helper()
 	f, old := startReplacement(t)
@@ -511,6 +538,7 @@ func driveToJoiningAndJoin(t *testing.T) (*fixture, model.Binding) {
 	if moveStage(t, p) != replacementStageJoiningNewMember {
 		t.Fatalf("stage = %q, want JoiningNewMember", moveStage(t, p))
 	}
+	p = recordReplacementIDs(f)
 	markAllHealthy(f, p, 1)
 	result := mustReconcile(t, p)
 	if result.Done || !result.Changed || moveStage(t, p) != replacementStageVerifying {
@@ -551,8 +579,8 @@ func assertTargetBinding(t *testing.T, target, source model.Binding, node, addre
 	if target.NBCID != source.NBCID || target.SBCID != source.SBCID {
 		t.Fatalf("replacement changed group CIDs: %#v", target)
 	}
-	if target.NBSID == source.NBSID || target.SBSID == source.SBSID || target.NBSID == target.SBSID {
-		t.Fatalf("replacement reused server IDs: %#v", target)
+	if target.NBSID != "" || target.SBSID != "" {
+		t.Fatalf("replacement preallocated server IDs: %#v", target)
 	}
 }
 
@@ -568,9 +596,15 @@ func assertDeploymentBinding(t *testing.T, live *appsv1.Deployment, binding mode
 		t.Fatalf("Deployment node = %q, want %q", live.Spec.Template.Spec.NodeName, binding.Node)
 	}
 	env := deploymentEnvironment(t, live)
-	if env["OVN_STORAGE_ID"] != binding.StorageID || env["OVN_NB_SID"] != binding.NBSID || env["OVN_SB_SID"] != binding.SBSID {
-		t.Fatalf("Deployment env = %#v, binding = %#v", env, binding)
+	if env["OVN_STORAGE_ID"] != "" || env["OVN_NB_SID"] != "" || env["OVN_SB_SID"] != "" {
+		t.Fatalf("unexpected managed environment: %#v", env)
 	}
+	for _, v := range live.Spec.Template.Spec.Volumes {
+		if v.Name == "host-config-ovn" && v.HostPath != nil && v.HostPath.Path == binding.StoragePath {
+			return
+		}
+	}
+	t.Fatalf("missing OVN volume for %s", binding.StoragePath)
 }
 
 func assertRemoveEventsAreGuarded(t *testing.T, events []string) {

@@ -145,6 +145,13 @@ func centralRepairE2EExpectLeaderRefresh(ctx context.Context, g gomega.Gomega, r
 	current := &operatorv1.KubeOVNInstallation{}
 	g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, current)).To(gomega.Succeed())
 	g.Expect(current.Status.Central).NotTo(gomega.BeNil())
+	if mode := current.Status.Central.Mode; mode != nil && *mode == operatorv1.CentralStatusModeStandalone {
+		g.Expect(current.Status.Central.NorthboundHealthyMembers).To(gomega.HaveValue(gomega.Equal(int32(1))))
+		g.Expect(current.Status.Central.SouthboundHealthyMembers).To(gomega.HaveValue(gomega.Equal(int32(1))))
+		g.Expect(current.Status.Central.NorthboundLeader).To(gomega.BeNil())
+		g.Expect(current.Status.Central.SouthboundLeader).To(gomega.BeNil())
+		return
+	}
 	for _, leader := range []*string{current.Status.Central.NorthboundLeader, current.Status.Central.SouthboundLeader} {
 		g.Expect(leader).To(gomega.HaveValue(gomega.And(gomega.Not(gomega.BeEmpty()), gomega.Not(gomega.Equal(retiredPod)))))
 	}
@@ -175,6 +182,11 @@ func centralRepairE2EExpectStableIdentity(before, after centralE2ESlot) {
 	gomega.Expect(newMember.Status.Address).To(gomega.Equal(oldMember.Status.Address))
 	gomega.Expect(newMember.Status.Storage).To(gomega.Equal(oldMember.Status.Storage))
 	gomega.Expect(newMember.Status.TopologyRevision).To(gomega.Equal(oldMember.Status.TopologyRevision))
+	if oldMember.Status.Northbound == nil && oldMember.Status.Southbound == nil {
+		gomega.Expect(newMember.Status.Northbound).To(gomega.BeNil())
+		gomega.Expect(newMember.Status.Southbound).To(gomega.BeNil())
+		return
+	}
 	gomega.Expect(newMember.Status.Northbound.ClusterID).To(gomega.Equal(oldMember.Status.Northbound.ClusterID))
 	gomega.Expect(newMember.Status.Northbound.ServerID).To(gomega.Equal(oldMember.Status.Northbound.ServerID))
 	gomega.Expect(newMember.Status.Southbound.ClusterID).To(gomega.Equal(oldMember.Status.Southbound.ClusterID))
@@ -211,18 +223,11 @@ func centralRepairE2EExpectWorkloadsUseMemberServices(ctx context.Context, names
 		for i := range replicaCount {
 			deployment := &appsv1.Deployment{}
 			g.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: centralE2EDeploymentName(i)}, deployment)).To(gomega.Succeed())
-			local, found := centralRepairE2EEnv(deployment.Spec.Template.Spec.Containers, "LOCAL_SERVICE_IP")
-			g.Expect(found).To(gomega.BeTrue(), "Central Deployment %s has no LOCAL_SERVICE_IP", deployment.Name)
-			g.Expect(local).To(gomega.Equal(memberIPs[i]))
 			pods, err := activeDeploymentPods(ctx, deployment)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(pods).To(gomega.HaveLen(1))
-			podDBIPs, found := centralRepairE2EEnv(pods[0].Spec.Containers, "OVN_DB_IPS")
-			g.Expect(found).To(gomega.BeTrue())
-			g.Expect(podDBIPs).To(gomega.Equal(want))
-			podLocal, found := centralRepairE2EEnv(pods[0].Spec.Containers, "LOCAL_SERVICE_IP")
-			g.Expect(found).To(gomega.BeTrue())
-			g.Expect(podLocal).To(gomega.Equal(memberIPs[i]))
+			expectNativeCentral(g, &deployment.Spec.Template.Spec, memberIPs, i, pods[0].Status.PodIP, nil, false)
+			expectNativeCentral(g, &pods[0].Spec, memberIPs, i, pods[0].Status.PodIP, nil, false)
 		}
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 }

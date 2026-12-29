@@ -261,11 +261,11 @@ func TestTopologyIdentityAndQuorumDuringTransition(t *testing.T) {
 	b := model.Binding{Node: "a", NodeUID: "node-a", Address: "192.0.2.1", StorageID: "disk", NBCID: "NB", SBCID: "SB", NBSID: "nb1", SBSID: "sb1"}
 	w.State.Applied = &model.Snapshot{Bindings: []model.Binding{b}}
 	w.Bindings = []model.Binding{b}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-a"}, Spec: corev1.PodSpec{NodeName: "a"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-a"}, Spec: corev1.PodSpec{NodeName: "a"}, Status: corev1.PodStatus{PodIP: b.Address}}
 	w.Pods[0] = pod
 	obs := model.Observation{PodUID: pod.UID, StorageID: "disk", NB: model.Database{Connected: true, CID: "nb", SID: "NB1", Role: "Leader"}, SB: model.Database{Connected: true, CID: "sb", SID: "SB1", Role: "leader"}}
 	w.Observations[0] = obs
-	if !quorum(w.Pass) || !topologyMatches(w.Pass) {
+	if !databasesAvailable(w.Pass) || !topologyMatches(w.Pass) {
 		t.Fatal("case-only database identity difference rejected")
 	}
 	for _, mutate := range []func(*model.Observation){
@@ -274,7 +274,7 @@ func TestTopologyIdentityAndQuorumDuringTransition(t *testing.T) {
 		other := obs
 		mutate(&other)
 		w.Observations[0] = other
-		if topologyMatches(w.Pass) {
+		if topologyMatches(w.Pass) || databasesAvailable(w.Pass) {
 			t.Fatalf("foreign observation matched: %+v", other)
 		}
 	}
@@ -305,6 +305,16 @@ func TestPausedActivationRecoversWithoutRestaging(t *testing.T) {
 	db := &bootstrapDB{}
 	r.db = db
 	r.bundle = contractBundle()
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "node-uid"},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.1"}},
+			NodeInfo:  corev1.NodeSystemInfo{Architecture: "amd64"},
+		},
+	}
+	if err := r.client.Create(ctx, node); err != nil {
+		t.Fatal(err)
+	}
 	w := openPass(t, r, install)
 	w.Legacy = true
 	w.Config["central"] = map[string]any{"replicas": int64(1)}

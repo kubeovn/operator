@@ -267,22 +267,62 @@ func reconcileRemovingOldMembers(ctx context.Context, p *model.Pass, move moveSt
 }
 
 func reconcileJoiningNewMember(ctx context.Context, p *model.Pass, move moveState, view memberView) (model.Result, error) {
-	if handled, result, err := retargetJoinedMember(ctx, p, &move, view); handled || err != nil {
-		return derefResult(result), err
-	}
 	binding, err := workingBinding(p, move.Slot)
 	if err != nil {
 		return recoveryResult(err.Error()), nil
 	}
+	// A new target may have been requested while OVSDB was assigning IDs.
+	// Learn the current voter before trying to retire it. Never start a
+	// superseded Deployment to discover its identity.
+	if bindingHasIdentities(binding) {
+		if handled, result, err := retargetJoinedMember(ctx, p, &move, view); handled || err != nil {
+			return derefResult(result), err
+		}
+	}
 	if problem := replacementBindingProblem(p, move, binding); problem != "" {
 		return recoveryResult(problem), nil
 	}
-	changed, err := ensureSlotDeployment(ctx, p, move.Slot, 1)
+	live, err := liveDeployment(ctx, p, move.Slot)
 	if err != nil {
 		return model.Result{}, err
 	}
-	if changed {
-		return changedResult(reasonReplacementPending, "starting replacement voter"), nil
+	if live == nil || deploymentReplicas(live) == 0 {
+		if !bindingHasIdentities(binding) {
+			if p.State.Pending != nil || p.Pods[move.Slot] != nil || live != nil && live.DeletionTimestamp != nil {
+				return pendingResult(reasonReplacementPending, "waiting for the previous workload to settle"), nil
+			}
+			return resumeUnstartedJoin(ctx, p, move, binding, view)
+		}
+		if blocked := restartBlocker(ctx, p, binding); blocked != nil {
+			return *blocked, nil
+		}
+	}
+	if view.Node == move.TargetNode {
+		changed, err := ensureSlotDeployment(ctx, p, move.Slot, 1)
+		if err != nil {
+			return model.Result{}, err
+		}
+		if changed {
+			return changedResult(reasonReplacementPending, "starting replacement voter"), nil
+		}
+	}
+	if !bindingHasIdentities(binding) {
+		observed, ready, err := learnNativeBinding(ctx, p, move.Slot, binding, move)
+		if err != nil {
+			return recoveryResult(err.Error()), nil
+		}
+		if !ready {
+			return pendingResult(reasonReplacementPending, "waiting for native replacement identities"), nil
+		}
+		p.State.Bindings[move.Slot] = observed
+		setBindings(p, p.State.Bindings)
+		move.Northbound.NewServerID = observed.NBSID
+		move.Southbound.NewServerID = observed.SBSID
+		storeMove(p, move)
+		if err := p.Writer.Save(ctx); err != nil {
+			return model.Result{}, err
+		}
+		return changedResult(reasonReplacementPending, "recorded replacement voter identities"), nil
 	}
 	next, result, err := observeJoin(p, move, binding)
 	if err != nil {
@@ -401,6 +441,15 @@ func restoreSourceAndCancel(ctx context.Context, p *model.Pass, move moveState, 
 	source, err := committedBinding(p, move.Slot)
 	if err != nil {
 		return recoveryResult(err.Error()), nil
+	}
+	live, err := liveDeployment(ctx, p, move.Slot)
+	if err != nil {
+		return model.Result{}, err
+	}
+	if live == nil || deploymentReplicas(live) == 0 {
+		if blocked := restartBlocker(ctx, p, source); blocked != nil {
+			return *blocked, nil
+		}
 	}
 	p.State.Bindings[move.Slot] = source
 	setBindings(p, p.State.Bindings)

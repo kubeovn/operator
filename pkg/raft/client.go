@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -76,14 +77,6 @@ func (d *databaseClient) Observe(ctx context.Context, pod *corev1.Pod, serviceIP
 		return model.Observation{}, fmt.Errorf("observe OVN databases: Pod %s/%s has no executable container", pod.Namespace, pod.Name)
 	}
 
-	nbStatus, err := d.readClusterStatus(ctx, pod, container, "nb")
-	if err != nil {
-		return model.Observation{}, err
-	}
-	sbStatus, err := d.readClusterStatus(ctx, pod, container, "sb")
-	if err != nil {
-		return model.Observation{}, err
-	}
 	nbHealthy, err := d.storageHealthy(ctx, pod, container, "nb")
 	if err != nil {
 		return model.Observation{}, err
@@ -107,16 +100,74 @@ func (d *databaseClient) Observe(ctx context.Context, pod *corev1.Pod, serviceIP
 			pod.Name, declaredStorage, storage.ID)
 	}
 
-	observation := model.Observation{
-		NB:        databaseFromStatus(nbStatus, nbHealthy),
-		SB:        databaseFromStatus(sbStatus, sbHealthy),
-		StorageID: storage.ID,
-		PodUID:    pod.UID,
+	observation := model.Observation{StorageID: storage.ID, PodUID: pod.UID}
+	// One address is ambiguous. Ask both running servers before issuing
+	// any Raft-only command. Multi-member Central always requires Raft.
+	single := canonicalIP(containerEnv(pod, container, "NODE_IPS")) != ""
+	if single {
+		nbModel, err := d.databaseModel(ctx, pod, container, nbCtl, nbDatabaseName)
+		if err != nil {
+			return model.Observation{}, err
+		}
+		sbModel, err := d.databaseModel(ctx, pod, container, sbCtl, sbDatabaseName)
+		if err != nil {
+			return model.Observation{}, err
+		}
+		if nbModel != sbModel {
+			return model.Observation{}, fmt.Errorf("inconsistent database models on Pod %s: NB %s, SB %s", pod.Name, nbModel, sbModel)
+		}
+		observation.Standalone = nbModel == "standalone"
+	}
+	if observation.Standalone {
+		observation.NB.Connected = nbHealthy
+		observation.SB.Connected = sbHealthy
+	} else {
+		nbStatus, err := d.readClusterStatus(ctx, pod, container, "nb")
+		if err != nil {
+			return model.Observation{}, err
+		}
+		sbStatus, err := d.readClusterStatus(ctx, pod, container, "sb")
+		if err != nil {
+			return model.Observation{}, err
+		}
+		if single && (len(nbStatus.servers) != 1 || len(sbStatus.servers) != 1) {
+			return model.Observation{}, fmt.Errorf("single Central address on Pod %s conflicts with Raft membership (NB %d, SB %d)",
+				pod.Name, len(nbStatus.servers), len(sbStatus.servers))
+		}
+		observation.NB = databaseFromStatus(nbStatus, nbHealthy)
+		observation.SB = databaseFromStatus(sbStatus, sbHealthy)
 	}
 	observation.Clients = d.clientsConnected(ctx, pod, container, serviceIP)
-	observation.Synced = observation.Clients && observation.NB.CaughtUp && observation.SB.CaughtUp
 	observation.Ready = nbHealthy && sbHealthy && observation.NB.Connected && observation.SB.Connected
+	if observation.Standalone {
+		observation.Synced = observation.Clients && observation.Ready
+	} else {
+		observation.Synced = observation.Clients && observation.NB.CaughtUp && observation.SB.CaughtUp
+	}
 	return observation, nil
+}
+
+func (d *databaseClient) databaseModel(ctx context.Context, pod *corev1.Pod, container, ctl, name string) (string, error) {
+	socket := "unix:" + strings.TrimSuffix(ctl, ".ctl") + ".sock"
+	query := fmt.Sprintf(`["_Server",{"op":"select","table":"Database","where":[["name","==",%q]],"columns":["model"]}]`, name)
+	output, err := d.run(ctx, pod, container, "ovsdb-client", "--timeout=5", "query", socket, query)
+	if err != nil {
+		return "", fmt.Errorf("query %s model on Pod %s: %w", name, pod.Name, err)
+	}
+	var results []struct {
+		Rows []struct{ Model string }
+	}
+	if err := json.Unmarshal([]byte(output), &results); err != nil {
+		return "", fmt.Errorf("decode %s model on Pod %s: %w", name, pod.Name, err)
+	}
+	if len(results) != 1 || len(results[0].Rows) != 1 {
+		return "", fmt.Errorf("expected one _Server.Database row for %s on Pod %s, got %s", name, pod.Name, truncateExcerpt(output, 256))
+	}
+	value := results[0].Rows[0].Model
+	if value != "standalone" && value != "clustered" {
+		return "", fmt.Errorf("unsupported %s model %q on Pod %s", name, value, pod.Name)
+	}
+	return value, nil
 }
 
 func (d *databaseClient) readClusterStatus(ctx context.Context, pod *corev1.Pod, container, database string) (clusterStatus, error) {

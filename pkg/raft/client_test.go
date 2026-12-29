@@ -139,6 +139,88 @@ func TestObserveReportsDatabaseStorageAndServiceClients(t *testing.T) {
 	}
 }
 
+func TestObserveSingleAddressUsesServerModel(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, sbModel             string
+		wantError, noClient, extraMember bool
+	}{
+		{name: "standalone", model: "standalone"},
+		{name: "unreachable service", model: "standalone", noClient: true},
+		{name: "existing Raft", model: "clustered"},
+		{name: "survivor of a larger group", model: "clustered", extraMember: true, wantError: true},
+		{name: "missing model", wantError: true},
+		{name: "unknown model", model: "unknown", wantError: true},
+		{name: "mixed models", model: "standalone", sbModel: "clustered", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := centralPod("ovn-central1", corev1.EnvVar{Name: "NODE_IPS", Value: "10.0.0.11"})
+			exec := successfulObserveExecutor(t)
+			base := exec.handle
+			var models []string
+			exec.handle = func(call execCall) (string, string, error) {
+				if call.command[0] == "ovsdb-client" {
+					name, value := nbDatabaseName, tc.model
+					if call.command[3] == "unix:/var/run/ovn/ovnsb_db.sock" {
+						name = sbDatabaseName
+						if tc.sbModel != "" {
+							value = tc.sbModel
+						}
+					} else if call.command[3] != "unix:/var/run/ovn/ovnnb_db.sock" {
+						t.Fatalf("unexpected socket: %v", call.command)
+					}
+					if call.command[2] != "query" || !strings.Contains(call.command[4], `"_Server"`) ||
+						!strings.Contains(call.command[4], `"op":"select"`) || !strings.Contains(call.command[4], name) {
+						t.Fatalf("unexpected model query: %v", call.command)
+					}
+					models = append(models, name)
+					if value == "" {
+						return `[{"rows":[]}]`, "", nil
+					}
+					return fmt.Sprintf(`[{"rows":[{"model":%q}]}]`, value), "", nil
+				}
+				if commandAction(call.command) == "cluster/status" {
+					if tc.model != "clustered" {
+						t.Fatal("queried Raft without confirming clustered servers")
+					}
+					if tc.extraMember {
+						return base(call)
+					}
+					name, cid, sid, addr := nbDatabaseName, testNBCID, testNBSID, "tcp:[10.0.0.11]:6643"
+					if call.command[4] == sbDatabaseName {
+						name, cid, sid, addr = sbDatabaseName, testSBCID, testSBSID, "tcp:[10.0.0.11]:6644"
+					}
+					return clusterStatusText(name, cid, sid, addr, "cluster member", "leader", "self",
+						[]string{serverLine(sid, addr, "(self) next_index=42 match_index=41")}), "", nil
+				}
+				if tc.noClient && call.command[0] == "ovn-sbctl" {
+					return "", "", errors.New("connection refused")
+				}
+				return base(call)
+			}
+			o, err := newDatabaseClient(nil, exec).Observe(t.Context(), pod, "10.96.0.11")
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("accepted unexpected storage or membership: %+v", o)
+				}
+				return
+			}
+			if !slices.Equal(models, []string{nbDatabaseName, sbDatabaseName}) {
+				t.Fatalf("expected both server models to be queried, got %v", models)
+			}
+			if err != nil || !o.Ready || o.Standalone != (tc.model == "standalone") || o.Clients == tc.noClient || o.Synced == tc.noClient {
+				t.Fatalf("observation = %+v, err = %v", o, err)
+			}
+			if o.Standalone {
+				if o.NB.CID != "" || o.NB.SID != "" || o.SB.CID != "" || o.SB.SID != "" || o.NB.Role != "" || o.SB.Role != "" {
+					t.Fatalf("standalone reported Raft identities: %+v", o)
+				}
+			} else if o.NB.CID != testNBCID || o.NB.SID != testNBSID || o.SB.CID != testSBCID || o.SB.SID != testSBSID {
+				t.Fatalf("lost Raft identities: %+v", o)
+			}
+		})
+	}
+}
+
 func TestStorageStatusAcceptsOnlyOVSDBOK(t *testing.T) {
 	cases := map[string]bool{
 		"status: ok\n":        true,

@@ -10,7 +10,7 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-func TestBootstrapSingleVoterPersistsIdentitiesBeforeStart(t *testing.T) {
+func TestBootstrapStandalonePersistsStorageBeforeStart(t *testing.T) {
 	f := newFreshFixture(t, []string{"node-a"}, 1)
 
 	result := mustReconcile(t, f.pass)
@@ -22,8 +22,8 @@ func TestBootstrapSingleVoterPersistsIdentitiesBeforeStart(t *testing.T) {
 		t.Fatalf("bindings = %#v", state.Bindings)
 	}
 	binding := state.Bindings[0]
-	if err := validateBindingIdentities(state.Bindings); err != nil {
-		t.Fatalf("bootstrap identities: %v", err)
+	if !binding.Standalone || binding.HasRaftIDs() {
+		t.Fatalf("expected a standalone binding without Raft IDs: %+v", binding)
 	}
 	if binding.Node != "node-a" || binding.StorageID != "storage-node-a" || binding.Mode != "seed" {
 		t.Fatalf("binding = %#v", binding)
@@ -37,17 +37,8 @@ func TestBootstrapSingleVoterPersistsIdentitiesBeforeStart(t *testing.T) {
 		t.Fatalf("replicas = %d", deploymentReplicas(deployment))
 	}
 	env := deploymentEnvironment(t, deployment)
-	for key, want := range map[string]string{
-		"OVN_START_MODE": "seed",
-		"OVN_STORAGE_ID": binding.StorageID,
-		"OVN_NB_CID":     binding.NBCID,
-		"OVN_NB_SID":     binding.NBSID,
-		"OVN_SB_CID":     binding.SBCID,
-		"OVN_SB_SID":     binding.SBSID,
-	} {
-		if env[key] != want {
-			t.Fatalf("%s = %q, want %q", key, env[key], want)
-		}
+	if env["NODE_IPS"] != binding.Address || env["KUBE_OVN_OPERATOR"] != "" {
+		t.Fatalf("unexpected standalone environment: %v", env)
 	}
 	assertFirstEffectAfterSave(t, f.writer.events)
 
@@ -74,8 +65,10 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 		t.Fatalf("seed result = %#v", result)
 	}
 	state := f.savedState()
-	if err := validateBindingIdentities(state.Bindings); err != nil {
-		t.Fatalf("bootstrap identities: %v", err)
+	for _, b := range state.Bindings {
+		if b.NBCID != "" || b.SBCID != "" || b.NBSID != "" || b.SBSID != "" {
+			t.Fatalf("bootstrap preallocated Raft IDs: %+v", b)
+		}
 	}
 	if len(f.writer.ensureCalls) != 1 || f.writer.ensureCalls[0].GetName() != model.CentralName(0) {
 		t.Fatalf("initial ensure calls = %#v", f.writer.ensureCalls)
@@ -91,17 +84,17 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 		if slot > 0 && binding.StorageID != "" {
 			t.Fatalf("join slot %d started before seed: %#v", slot, binding)
 		}
-		if binding.NBCID != state.Bindings[0].NBCID || binding.SBCID != state.Bindings[0].SBCID {
-			t.Fatalf("slot %d does not share the group CIDs", slot)
-		}
 	}
 	assertFirstEffectAfterSave(t, f.writer.events)
 
 	p := f.reloadPass(state)
-	seedPod := testPod(0, p.State.Bindings[0])
-	seedObservation := healthyObservation(0, p.State.Bindings, seedPod, "Leader", 10)
-	f.setSlotObservation(0, seedPod, &seedObservation)
-
+	db := observedBootstrapBindings(p)
+	observeBindings(f, db[:1], 0)
+	mustReconcile(t, p)
+	p = reloadSaved(f)
+	if p.State.Bindings[0].NBSID != db[0].NBSID || p.State.Bindings[0].SBSID != db[0].SBSID {
+		t.Fatal("seed identities were not persisted before starting joiners")
+	}
 	result = mustReconcile(t, p)
 	if result.Done || !result.Changed || result.Reason != reasonBootstrapPending {
 		t.Fatalf("join startup result = %#v", result)
@@ -111,8 +104,9 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 		if started.Bindings[slot].StorageID == "" {
 			t.Fatalf("slot %d storage identity was not recorded: %#v", slot, started.Bindings[slot])
 		}
-		if started.Bindings[slot].NBSID != state.Bindings[slot].NBSID || started.Bindings[slot].SBSID != state.Bindings[slot].SBSID {
-			t.Fatalf("slot %d identifiers changed while starting", slot)
+		b := started.Bindings[slot]
+		if b.NBCID != testNBCID || b.SBCID != testSBCID || b.NBSID != "" || b.SBSID != "" {
+			t.Fatalf("slot %d must start with only the seed CIDs: %+v", slot, b)
 		}
 		if liveCentralDeployment(t, p, slot) == nil {
 			t.Fatalf("slot %d Deployment was not created", slot)
@@ -120,8 +114,12 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 	}
 
 	f.reloadPass(started)
-	markAllHealthy(f, f.pass, 0)
-	result = mustReconcile(t, f.pass)
+	observeBindings(f, observedBootstrapBindings(f.pass), 0)
+	mustReconcile(t, f.pass)
+	result = mustReconcile(t, reloadSaved(f))
+	if err := validateBindingIdentities(f.savedState().Bindings); err != nil {
+		t.Fatalf("observed identities: %v", err)
+	}
 	if !result.Done || !result.Changed || result.Reason != "CentralReady" {
 		t.Fatalf("bootstrap completion result = %#v", result)
 	}
@@ -130,8 +128,8 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 	}
 }
 
-func TestBootstrapLostIdentitySaveDoesNotRegenerateOrStart(t *testing.T) {
-	f := newFreshFixture(t, []string{"node-a", "node-b", "node-c"}, 3)
+func TestStandaloneLostStorageSaveDoesNotStartBeforeRetry(t *testing.T) {
+	f := newFreshFixture(t, []string{"node-a"}, 1)
 	f.writer.loseSave = true
 	if _, err := Reconcile(context.Background(), f.pass); err == nil || !strings.Contains(err.Error(), "lost Save response") {
 		t.Fatalf("Reconcile() error = %v, want lost Save response", err)
@@ -140,24 +138,19 @@ func TestBootstrapLostIdentitySaveDoesNotRegenerateOrStart(t *testing.T) {
 		t.Fatalf("Deployments started before identity journal persisted: %#v", f.writer.ensureCalls)
 	}
 	first := f.savedState()
-	if err := validateBindingIdentities(first.Bindings); err != nil {
-		t.Fatalf("persisted identities: %v", err)
+	if !model.Standalone(first.Bindings) || first.Bindings[0].StorageID == "" {
+		t.Fatalf("missing persisted standalone binding: %+v", first.Bindings)
 	}
 
 	p := f.reloadPass(first)
-	f.writer.events = nil
 	result := mustReconcile(t, p)
 	if result.Done || !result.Changed {
 		t.Fatalf("retry result = %#v", result)
 	}
 	second := f.savedState()
-	for slot := range first.Bindings {
-		if first.Bindings[slot].NBCID != second.Bindings[slot].NBCID ||
-			first.Bindings[slot].NBSID != second.Bindings[slot].NBSID ||
-			first.Bindings[slot].SBCID != second.Bindings[slot].SBCID ||
-			first.Bindings[slot].SBSID != second.Bindings[slot].SBSID {
-			t.Fatalf("slot %d identities were regenerated after lost save", slot)
-		}
+	if !model.Standalone(second.Bindings) || second.Bindings[0].HasRaftIDs() ||
+		second.Bindings[0].StorageID != first.Bindings[0].StorageID {
+		t.Fatalf("standalone binding changed after lost save: %+v", second.Bindings)
 	}
 	if len(f.writer.ensureCalls) != 1 || f.writer.ensureCalls[0].GetName() != model.CentralName(0) {
 		t.Fatalf("retry ensure calls = %#v, want only the seed", f.writer.ensureCalls)
@@ -171,9 +164,12 @@ func TestBootstrapLostJoinSaveDoesNotStartThatDeployment(t *testing.T) {
 	state := f.savedState()
 
 	p := f.reloadPass(state)
-	seedPod := testPod(0, p.State.Bindings[0])
-	seedObservation := healthyObservation(0, p.State.Bindings, seedPod, "Leader", 10)
-	f.setSlotObservation(0, seedPod, &seedObservation)
+	observeBindings(f, observedBootstrapBindings(p)[:1], 0)
+	mustReconcile(t, p)
+	p = reloadSaved(f)
+	if err := prepareJoinBindings(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
 	f.writer.ensureCalls = nil
 	f.writer.loseSave = true
 
@@ -203,15 +199,35 @@ func TestBootstrapLostJoinSaveDoesNotStartThatDeployment(t *testing.T) {
 	}
 }
 
+func observedBootstrapBindings(p *model.Pass) []model.Binding {
+	db := cloneBindings(p.State.Bindings)
+	ids := testBindings([]string{"node-a", "node-b", "node-c"})
+	for slot := range db {
+		db[slot].NBCID, db[slot].SBCID = testNBCID, testSBCID
+		db[slot].NBSID, db[slot].SBSID = ids[slot].NBSID, ids[slot].SBSID
+	}
+	return db
+}
+
 func markAllHealthy(f *fixture, p *model.Pass, leader int) {
 	f.t.Helper()
-	for slot := range p.State.Bindings {
-		pod := testPod(slot, p.State.Bindings[slot])
+	observeBindings(f, p.State.Bindings, leader)
+}
+
+func observeBindings(f *fixture, db []model.Binding, leader int) {
+	f.t.Helper()
+	for slot := range db {
+		pod := testPod(slot, db[slot])
 		role := "Follower"
 		if slot == leader {
 			role = "Leader"
 		}
-		observation := healthyObservation(slot, p.State.Bindings, pod, role, 10)
+		observation := healthyObservation(slot, db, pod, role, 10)
+		if db[slot].Standalone {
+			observation.Standalone = true
+			observation.NB = model.Database{Connected: true}
+			observation.SB = model.Database{Connected: true}
+		}
 		f.setSlotObservation(slot, pod, &observation)
 	}
 }

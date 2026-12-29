@@ -48,7 +48,11 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 				extra = append(extra, "E2E_IMAGE_REGISTRY="+registry)
 			}
 			runKindFixture(t, state, suite, family, nodes, replicas, extra...)
-			assertKindProfile(t, fixtureFile(t, state, "kind.json"), nodes, family)
+			selector := map[string]any{"kube-ovn/role": "master"}
+			if suite == "install" || suite == "replace" || suite == "single" {
+				selector = map[string]any{}
+			}
+			assertKindProfile(t, fixtureFile(t, state, "kind.json"), nodes, family, selector)
 			raw := fixtureFile(t, state, "installation.json")
 			fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
 			root := fixtureDecode[map[string]any](t, raw)
@@ -69,7 +73,7 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 			networking := resolved["networking"].(map[string]any)
 			fixtureEqual(t, "resolved network", []any{networking["stack"], networking["pods"].(map[string]any)["cidr"], networking["services"].(map[string]any)["cidr"]}, []any{profile.stack, profile.podCIDRs, profile.serviceCIDRs})
 			central := resolved["central"].(map[string]any)
-			fixtureEqual(t, "resolved Central", []any{central["replicas"], central["nodeSelector"]}, []any{int64(replicas), map[string]any{"kube-ovn/role": "master"}})
+			fixtureEqual(t, "resolved Central", []any{central["replicas"], central["nodeSelector"]}, []any{int64(replicas), selector})
 		})
 	}
 }
@@ -165,7 +169,7 @@ func fixtureAssertOperatorDefaults(t *testing.T, state string) {
 	}
 }
 
-func assertKindProfile(t *testing.T, data []byte, nodes int, family string) {
+func assertKindProfile(t *testing.T, data []byte, nodes int, family string, selector map[string]any) {
 	t.Helper()
 	kind := fixtureDecode[map[string]any](t, data)
 	fixtureEqual(t, "Kind identity", []any{kind["kind"], kind["apiVersion"]}, []any{"Cluster", "kind.x-k8s.io/v1alpha4"})
@@ -174,9 +178,13 @@ func assertKindProfile(t *testing.T, data []byte, nodes int, family string) {
 	fixtureEqual(t, "Kind networking", []any{networking["disableDefaultCNI"], networking["ipFamily"], networking["podSubnet"], networking["serviceSubnet"]}, []any{true, family, profile.pods, profile.services})
 	items := kind["nodes"].([]any)
 	roles := make([]string, len(items))
+	wantLabels := map[string]any{"type": "kind"}
+	for key, value := range selector {
+		wantLabels[key] = value
+	}
 	for i, item := range items {
 		roles[i] = item.(map[string]any)["role"].(string)
-		fixtureEqual(t, "Kind node labels", item.(map[string]any)["labels"], map[string]any{"kube-ovn/role": "master", "type": "kind"})
+		fixtureEqual(t, "Kind node labels", item.(map[string]any)["labels"], wantLabels)
 	}
 	fixtureEqual(t, "Kind node roles", strings.Join(roles, ","), "control-plane"+strings.Repeat(",worker", nodes-1))
 }

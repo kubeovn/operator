@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -760,13 +761,19 @@ func requireSettledReconciliation(t *testing.T, installation *unstructured.Unstr
 	if !ok {
 		t.Fatalf("status.reconciliation.bindings[0] = %#v", bindings[0])
 	}
-	for _, key := range []string{
-		"node", "nodeUID", "address", "storageID", "storagePath",
-		"nbCID", "nbSID", "sbCID", "sbSID",
-	} {
+	for _, key := range []string{"node", "nodeUID", "address", "storageID", "storagePath"} {
 		if value, _ := first[key].(string); strings.TrimSpace(value) == "" {
 			t.Fatalf("status.reconciliation.bindings[0].%s is missing from %#v", key, first)
 		}
+	}
+	standalone := first["standalone"] == true
+	for _, key := range []string{"nbCID", "nbSID", "sbCID", "sbSID"} {
+		if value, _ := first[key].(string); (strings.TrimSpace(value) == "") != standalone {
+			t.Fatalf("unexpected %s for standalone=%v in %#v", key, standalone, first)
+		}
+	}
+	if !reflect.DeepEqual(bindings, appliedBindings) {
+		t.Fatalf("settled Central bindings differ from the applied snapshot: %v and %v", bindings, appliedBindings)
 	}
 	return record
 }

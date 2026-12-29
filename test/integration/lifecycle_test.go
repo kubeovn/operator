@@ -52,17 +52,6 @@ func (d *lifecycleDatabase) Observe(_ context.Context, pod *corev1.Pod, serviceI
 	if serviceIP == "" {
 		return model.Observation{}, errors.New("observe Central database: member Service has no ClusterIP")
 	}
-	env := lifecyclePodEnv(pod)
-	required := []string{
-		"OVN_STORAGE_ID",
-		"OVN_NB_CID", "OVN_NB_SID",
-		"OVN_SB_CID", "OVN_SB_SID",
-	}
-	for _, key := range required {
-		if strings.TrimSpace(env[key]) == "" {
-			return model.Observation{}, fmt.Errorf("observe Central database: Pod %s/%s is missing %s", pod.Namespace, pod.Name, key)
-		}
-	}
 	address := pod.Status.PodIP
 	if address == "" && len(pod.Status.PodIPs) > 0 {
 		address = pod.Status.PodIPs[0].IP
@@ -70,22 +59,18 @@ func (d *lifecycleDatabase) Observe(_ context.Context, pod *corev1.Pod, serviceI
 	if address == "" {
 		return model.Observation{}, fmt.Errorf("observe Central database: Pod %s/%s has no address", pod.Namespace, pod.Name)
 	}
-	nbMembers := map[string]string{env["OVN_NB_SID"]: address}
-	sbMembers := map[string]string{env["OVN_SB_SID"]: address}
+	if env := lifecyclePodEnv(pod); env["NODE_IPS"] != address {
+		return model.Observation{}, fmt.Errorf("expected a single local address %s, got %q", address, env["NODE_IPS"])
+	}
 	return model.Observation{
-		NB: model.Database{
-			CID: env["OVN_NB_CID"], SID: env["OVN_NB_SID"], Role: "Leader",
-			Connected: true, CaughtUp: true, Members: nbMembers, Index: 1,
-		},
-		SB: model.Database{
-			CID: env["OVN_SB_CID"], SID: env["OVN_SB_SID"], Role: "Leader",
-			Connected: true, CaughtUp: true, Members: sbMembers, Index: 1,
-		},
-		StorageID: env["OVN_STORAGE_ID"],
-		PodUID:    pod.UID,
-		Ready:     true,
-		Clients:   true,
-		Synced:    true,
+		Standalone: true,
+		NB:         model.Database{Connected: true},
+		SB:         model.Database{Connected: true},
+		StorageID:  "local-" + pod.Spec.NodeName,
+		PodUID:     pod.UID,
+		Ready:      true,
+		Clients:    true,
+		Synced:     true,
 	}, nil
 }
 
@@ -734,9 +719,9 @@ func TestLiveLifecycle(t *testing.T) {
 	}
 	lifecycleRequireReady(ctx, c, t, 2)
 
-	// A managed single-voter restart is a planned interruption. Advance only
+	// A managed single-replica restart is a planned interruption. Advance only
 	// the Central template first and remove its sole Pod before the simulator
-	// creates the replacement, so the controller must report the quorum loss
+	// creates the replacement, so the controller must report the database outage
 	// without treating the rollout as failed.
 	var centralDeploymentBefore appsv1.Deployment
 	if err := c.Get(ctx, client.ObjectKey{Namespace: workflowNamespace, Name: "ovn-central1"}, &centralDeploymentBefore); err != nil {
@@ -786,11 +771,9 @@ func TestLiveLifecycle(t *testing.T) {
 		t.Fatalf("rolled Central Pod annotation = %q, want planned", got)
 	}
 
-	oldCentralEnv := lifecyclePodEnv(centralPod)
-	for _, key := range []string{"OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID"} {
-		if oldCentralEnv[key] == "" {
-			t.Fatalf("original Central Pod is missing %s", key)
-		}
+	originalBinding := workflowSavedBinding(ctx, t, env.operator, installation)
+	if !originalBinding.Standalone || originalBinding.HasRaftIDs() || originalBinding.StorageID != "local-"+workflowNodeName {
+		t.Fatalf("unexpected original standalone binding: %+v", originalBinding)
 	}
 	if err := simulator.deletePodNow(ctx, centralPod); err != nil {
 		t.Fatalf("delete original Central Pod: %v", err)
@@ -807,14 +790,14 @@ func TestLiveLifecycle(t *testing.T) {
 	}
 
 	if _, err := reconciler.Reconcile(ctx, request); err != nil {
-		t.Fatalf("observe unavailable single Central voter: %v", err)
+		t.Fatalf("observe unavailable standalone Central: %v", err)
 	}
 	interrupted := getWorkflowInstallation(ctx, c, t)
 	if applied, _, _ := unstructured.NestedInt64(interrupted.Object, "status", "appliedRevision"); applied != 2 {
 		t.Fatalf("status.appliedRevision during planned restart = %d, want 2", applied)
 	}
-	lifecycleRequireCondition(t, interrupted, "Available", "False", "CentralQuorumLost")
-	lifecycleRequireCondition(t, interrupted, "Degraded", "True", "CentralQuorumLost")
+	lifecycleRequireCondition(t, interrupted, "Available", "False", "CentralDatabaseUnavailable")
+	lifecycleRequireCondition(t, interrupted, "Degraded", "True", "CentralDatabaseUnavailable")
 	lifecycleRequireCondition(t, interrupted, "Upgradeable", "False", "")
 	lifecycleRequireCondition(t, interrupted, "Progressing", "True", "")
 	if phase, _, _ := unstructured.NestedString(interrupted.Object, "status", "upgrade", "phase"); phase != "CentralUpgrade" {
@@ -827,12 +810,12 @@ func TestLiveLifecycle(t *testing.T) {
 		t.Fatalf("status.upgrade.checkpoint.target during planned restart = %q, want %q", target, model.SlotName(0))
 	}
 	if reason, _, _ := unstructured.NestedString(interrupted.Object, "status", "upgrade", "reason"); reason == "UpgradeFailed" {
-		t.Fatal("planned single-voter interruption published UpgradeFailed")
+		t.Fatal("planned single-replica interruption published UpgradeFailed")
 	}
 
 	driveLifecycle(ctx, t, reconciler, request, simulator, func(ctx context.Context) (bool, error) {
 		return lifecycleRevisionReady(ctx, c, 3)
-	}, "managed single-voter Central restart to commit")
+	}, "managed single-replica Central restart to commit")
 
 	lifecycleRequireReady(ctx, c, t, 3)
 	recoveredCentralPod := lifecycleDeploymentPod(ctx, c, t, "ovn-central1")
@@ -842,11 +825,8 @@ func TestLiveLifecycle(t *testing.T) {
 	if recoveredCentralPod.Spec.NodeName != workflowNodeName || recoveredCentralPod.Spec.NodeName != centralPod.Spec.NodeName {
 		t.Fatalf("replacement Central Pod node = %q, want %q", recoveredCentralPod.Spec.NodeName, workflowNodeName)
 	}
-	recoveredCentralEnv := lifecyclePodEnv(recoveredCentralPod)
-	for _, key := range []string{"OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID"} {
-		if recoveredCentralEnv[key] != oldCentralEnv[key] {
-			t.Fatalf("replacement Central Pod %s = %q, want retained %q", key, recoveredCentralEnv[key], oldCentralEnv[key])
-		}
+	if got := lifecyclePodEnv(recoveredCentralPod)["NODE_IPS"]; got != originalBinding.Address {
+		t.Fatalf("replacement Central Pod NODE_IPS = %q, want %q", got, originalBinding.Address)
 	}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: workflowNamespace, Name: "ovn-central1"}, &centralDeployment); err != nil {
 		t.Fatalf("read recovered Central Deployment: %v", err)
@@ -862,6 +842,9 @@ func TestLiveLifecycle(t *testing.T) {
 	}
 
 	final := getWorkflowInstallation(ctx, c, t)
+	if recovered := workflowSavedBinding(ctx, t, env.operator, final); !reflect.DeepEqual(recovered, originalBinding) {
+		t.Fatalf("standalone binding changed during restart: before=%+v after=%+v", originalBinding, recovered)
+	}
 	if final.GetGeneration() != restartGeneration {
 		t.Fatalf("restart required manual resubmission: Installation generation = %d, want %d", final.GetGeneration(), restartGeneration)
 	}
@@ -974,6 +957,9 @@ func lifecycleRequireReady(ctx context.Context, c client.Client, t *testing.T, r
 	workflowRequireCondition(t, installation, "CentralTopologyConsistent", "True")
 	if replicas, found, err := unstructured.NestedInt64(installation.Object, "status", "central", "replicas"); err != nil || !found || replicas != 1 {
 		t.Fatalf("status.central.replicas = %d found=%v err=%v, want 1", replicas, found, err)
+	}
+	if mode, _, err := unstructured.NestedString(installation.Object, "status", "central", "mode"); err != nil || mode != "Standalone" {
+		t.Fatalf("status.central.mode = %q, err %v, want Standalone", mode, err)
 	}
 	nodeIPs, found, err := unstructured.NestedStringSlice(installation.Object, "status", "central", "nodeIps")
 	if err != nil || !found || !reflect.DeepEqual(nodeIPs, []string{workflowNodeIP}) {

@@ -62,12 +62,12 @@ var _ = ginkgo.Describe("OVN Central member lifecycle", ginkgo.Label("central"),
 
 		before := waitReady(ctx)
 		replicaCount := centralE2EReplicaCount(before)
-		gomega.Expect(replicaCount).To(gomega.BeElementOf(1, 3), "Central supports one or three voters")
+		gomega.Expect(replicaCount).To(gomega.BeElementOf(1, 3), "Central supports one or three instances")
 		namespace := operandNamespace(ctx)
 		beforeRevision := centralE2EAppliedRevision(before)
 		topologyRevision := centralE2ETopologyRevision(before)
 
-		ginkgo.By("verifying the committed Central placement, Services, Raft identities and client connectivity")
+		ginkgo.By("verifying the committed Central placement, Services, database identities and client connectivity")
 		beforeSlots := centralE2ELoadSlots(ctx, namespace, replicaCount)
 		beforeServices := centralE2ELoadServices(ctx, namespace, centralE2EAllServiceNames(replicaCount))
 		dbClient, err := raft.New(f.Config, f.Client)
@@ -158,23 +158,8 @@ var _ = ginkgo.Describe("OVN Central member lifecycle", ginkgo.Label("central"),
 			newSlot := afterSlots[i]
 			slotName := centralE2ESlotName(i)
 
-			gomega.Expect(newSlot.Member.UID).To(gomega.Equal(oldSlot.Member.UID))
-			gomega.Expect(newSlot.Member.Spec.NodeName).To(gomega.Equal(oldSlot.Member.Spec.NodeName))
-			gomega.Expect(newSlot.Member.Status.CurrentNode).NotTo(gomega.BeNil())
-			gomega.Expect(*newSlot.Member.Status.CurrentNode).To(gomega.Equal(oldSlot.Member.Spec.NodeName))
-			gomega.Expect(newSlot.Member.Status.CurrentNodeUID).To(gomega.Equal(oldSlot.Member.Status.CurrentNodeUID))
-			gomega.Expect(newSlot.Member.Status.Address).To(gomega.Equal(oldSlot.Member.Status.Address))
-			gomega.Expect(newSlot.Member.Status.Storage).To(gomega.Equal(oldSlot.Member.Status.Storage))
-			gomega.Expect(newSlot.Member.Status.TopologyRevision).To(gomega.Equal(oldSlot.Member.Status.TopologyRevision))
+			centralRepairE2EExpectStableIdentity(oldSlot, newSlot)
 			gomega.Expect(newSlot.Member.Status.WorkloadRef).To(gomega.Equal(oldSlot.Member.Status.WorkloadRef))
-			gomega.Expect(newSlot.Member.Status.Northbound).NotTo(gomega.BeNil())
-			gomega.Expect(newSlot.Member.Status.Southbound).NotTo(gomega.BeNil())
-			gomega.Expect(oldSlot.Member.Status.Northbound).NotTo(gomega.BeNil())
-			gomega.Expect(oldSlot.Member.Status.Southbound).NotTo(gomega.BeNil())
-			gomega.Expect(newSlot.Member.Status.Northbound.ClusterID).To(gomega.Equal(oldSlot.Member.Status.Northbound.ClusterID))
-			gomega.Expect(newSlot.Member.Status.Northbound.ServerID).To(gomega.Equal(oldSlot.Member.Status.Northbound.ServerID))
-			gomega.Expect(newSlot.Member.Status.Southbound.ClusterID).To(gomega.Equal(oldSlot.Member.Status.Southbound.ClusterID))
-			gomega.Expect(newSlot.Member.Status.Southbound.ServerID).To(gomega.Equal(oldSlot.Member.Status.Southbound.ServerID))
 
 			gomega.Expect(newSlot.Deployment.UID).To(gomega.Equal(oldSlot.Deployment.UID))
 			gomega.Expect(newSlot.Pod.UID).NotTo(gomega.Equal(oldPodUIDs[slotName]), "member %s must have restarted on its Pod", slotName)
@@ -390,8 +375,10 @@ func centralE2EObserveReadyDatabases(ctx context.Context, dbClient model.Databas
 			g.Expect(observation.Synced).To(gomega.BeTrue(), "Central slot %s databases are not caught up and client-accessible", centralE2ESlotName(i))
 			g.Expect(observation.NB.Connected).To(gomega.BeTrue(), "Central slot %s NB is not connected", centralE2ESlotName(i))
 			g.Expect(observation.SB.Connected).To(gomega.BeTrue(), "Central slot %s SB is not connected", centralE2ESlotName(i))
-			g.Expect(observation.NB.CaughtUp).To(gomega.BeTrue(), "Central slot %s NB is not caught up", centralE2ESlotName(i))
-			g.Expect(observation.SB.CaughtUp).To(gomega.BeTrue(), "Central slot %s SB is not caught up", centralE2ESlotName(i))
+			if !observation.Standalone {
+				g.Expect(observation.NB.CaughtUp).To(gomega.BeTrue(), "Central slot %s NB is not caught up", centralE2ESlotName(i))
+				g.Expect(observation.SB.CaughtUp).To(gomega.BeTrue(), "Central slot %s SB is not caught up", centralE2ESlotName(i))
+			}
 			result[i] = observation
 		}
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
@@ -421,7 +408,12 @@ func centralE2EValidateState(
 	gomega.Expect(central.Replicas).NotTo(gomega.BeNil())
 	gomega.Expect(int(*central.Replicas)).To(gomega.Equal(len(slots)))
 	gomega.Expect(central.Mode).NotTo(gomega.BeNil())
-	gomega.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeCluster))
+	standalone := len(slots) == 1 && observations[0].Standalone
+	if standalone {
+		gomega.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeStandalone))
+	} else {
+		gomega.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeCluster))
+	}
 	gomega.Expect(central.Layout).NotTo(gomega.BeNil())
 	gomega.Expect(*central.Layout).To(gomega.Equal(operatorv1.CentralLayoutPerMember))
 	gomega.Expect(central.TopologyRevision).NotTo(gomega.BeNil())
@@ -486,6 +478,12 @@ func centralE2EValidateState(
 		gomega.Expect(centralE2EServiceHasPorts(&slot.Service, centralE2ENBPort, centralE2ESBPort)).To(gomega.BeTrue())
 		gomega.Expect(centralE2ESelectorMatchesPod(slot.Service.Spec.Selector, slot.Pod.Labels)).To(gomega.BeTrue())
 
+		if standalone {
+			gomega.Expect(slot.Member.Status.Northbound).To(gomega.BeNil())
+			gomega.Expect(slot.Member.Status.Southbound).To(gomega.BeNil())
+			gomega.Expect(observations[i].StorageID).NotTo(gomega.BeEmpty())
+			continue
+		}
 		gomega.Expect(slot.Member.Status.Northbound).NotTo(gomega.BeNil())
 		gomega.Expect(slot.Member.Status.Southbound).NotTo(gomega.BeNil())
 		gomega.Expect(observations[i].NB.CID).To(gomega.Equal(slot.Member.Status.Northbound.ClusterID))
@@ -499,6 +497,11 @@ func centralE2EValidateState(
 	}
 
 	gomega.Expect(central.NodeIPs).To(gomega.Equal(nodeIPs))
+	if standalone {
+		gomega.Expect(central.NorthboundLeader).To(gomega.BeNil())
+		gomega.Expect(central.SouthboundLeader).To(gomega.BeNil())
+		return
+	}
 	expectedNB, expectedSB := centralE2EExpectedMembers(slots)
 	centralE2EExpectConvergedGroup("northbound", observations, expectedNB)
 	centralE2EExpectConvergedGroup("southbound", observations, expectedSB)

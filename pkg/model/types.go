@@ -53,6 +53,7 @@ type Binding struct {
 	NBCID, NBSID, SBCID, SBSID      string
 	StartupIPs                      []string
 	Mode                            string // seed, join or restart
+	Standalone                      bool   `json:",omitempty"` // single replica without Raft, including after restart
 }
 type Entry struct {
 	APIVersion string    `json:"apiVersion,omitempty"`
@@ -158,6 +159,7 @@ type Database struct {
 }
 type Observation struct {
 	NB, SB                            Database
+	Standalone                        bool // verified storage model of both NB and SB
 	StorageID                         string
 	PodUID                            types.UID
 	Ready, Endpoints, Clients, Synced bool

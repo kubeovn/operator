@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -198,10 +199,12 @@ var _ = ginkgo.Describe("Kube-OVN Operator admission", ginkgo.Label("admission")
 		members := &operatorv1.OVNCentralMemberList{}
 		gomega.Expect(f.Client.List(ctx, members)).To(gomega.Succeed())
 		gomega.Expect(members.Items).NotTo(gomega.BeEmpty())
+		// The forged checkpoint must pass CRD validation to exercise the status policy.
+		forgedDigest := strings.Repeat("a", 64)
 		err := f.Client.Status().Patch(
 			ctx,
 			members.Items[0].DeepCopy(),
-			client.RawPatch(types.MergePatchType, []byte(`{"status":{"replacementCheckpoint":{"current":{"digest":"forged","move":{"slot":"central-0"}}}}}`)),
+			client.RawPatch(types.MergePatchType, []byte(`{"status":{"replacementCheckpoint":{"current":{"digest":"`+forgedDigest+`","move":{"slot":"central-0"}}}}}`)),
 			client.DryRunAll,
 		)
 		e2eExpectVAPDenied(err, e2ePolicyStatus, "MemberManagedByOperator", "OVNCentralMember status may only be updated by the Kube-OVN Operator")

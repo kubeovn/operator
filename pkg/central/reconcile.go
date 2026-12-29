@@ -93,23 +93,26 @@ func adoptionInProgress(p *model.Pass) bool {
 
 func validateBindings(bindings []model.Binding) error {
 	if len(bindings) != 1 && len(bindings) != 3 {
-		return fmt.Errorf("central requires one or three voters, got %d", len(bindings))
+		return fmt.Errorf("central requires one or three instances, got %d", len(bindings))
 	}
 	nodes := map[string]bool{}
 	uids := map[string]bool{}
 	addresses := map[string]bool{}
 	for i, binding := range bindings {
+		if binding.Standalone && (len(bindings) != 1 || binding.HasRaftIDs()) {
+			return errors.New("standalone Central requires one binding without Raft identities")
+		}
 		if binding.Node == "" || binding.NodeUID == "" {
 			return fmt.Errorf("central slot %d is missing its Node identity", i)
 		}
 		if canonicalAddress(binding.Address) == "" {
-			return fmt.Errorf("central slot %d has invalid raft address %q", i, binding.Address)
+			return fmt.Errorf("central slot %d has invalid address %q", i, binding.Address)
 		}
 		if nodes[binding.Node] || uids[string(binding.NodeUID)] {
 			return errors.New("central slots must bind distinct nodes")
 		}
 		if addresses[canonicalAddress(binding.Address)] {
-			return errors.New("central slots must use distinct raft addresses")
+			return errors.New("central slots must use distinct addresses")
 		}
 		nodes[binding.Node] = true
 		uids[string(binding.NodeUID)] = true
@@ -119,56 +122,69 @@ func validateBindings(bindings []model.Binding) error {
 }
 
 func reconcileBootstrap(ctx context.Context, p *model.Pass) (model.Result, error) {
-	created, err := ensureBootstrapIdentities(p)
-	if err != nil {
-		return recoveryResult(err.Error()), nil
+	seed, err := reconcileBootstrapSlot(ctx, p, 0)
+	if err != nil || !seed.Done {
+		return seed, err
 	}
-	if created {
-		if err := p.Writer.Save(ctx); err != nil {
-			return model.Result{}, err
-		}
-	}
-	bindings := p.State.Bindings
-	seedResult, err := ensureBootstrapSeed(ctx, p)
-	if err != nil {
-		return model.Result{}, err
-	}
-	if !seedResult.Done {
-		return seedResult, nil
-	}
-	if len(bindings) == 1 {
+	if len(p.State.Bindings) == 1 {
 		return completeBootstrap(ctx, p)
 	}
 	if err := prepareJoinBindings(ctx, p); err != nil {
 		return model.Result{}, err
 	}
-	pending, changed, err := ensureBootstrapJoins(ctx, p)
-	if err != nil {
-		return model.Result{}, err
+	// Both joiners can start once the seed has published its cluster IDs.
+	result := model.Result{Done: true}
+	for slot := 1; slot < len(p.State.Bindings); slot++ {
+		r, err := reconcileBootstrapSlot(ctx, p, slot)
+		if err != nil || r.Reason == "RecoveryRequired" {
+			return r, err
+		}
+		if r.Changed || !r.Done && result.Done {
+			result = r
+		}
 	}
-	if changed {
-		return changedResult(reasonBootstrapPending, "starting Central join members"), nil
-	}
-	if pending {
-		return pendingResult(reasonBootstrapPending, "waiting for Central members to join"), nil
+	if !result.Done {
+		return result, nil
 	}
 	return completeBootstrap(ctx, p)
 }
 
-func ensureBootstrapSeed(ctx context.Context, p *model.Pass) (model.Result, error) {
-	slot := 0
+func reconcileBootstrapSlot(ctx context.Context, p *model.Pass, slot int) (model.Result, error) {
 	binding := p.State.Bindings[slot]
 	live, err := liveDeployment(ctx, p, slot)
 	if err != nil {
 		return model.Result{}, err
 	}
-	if live == nil {
-		changed, err := prepareAndStartBinding(ctx, p, slot, binding)
-		if err != nil {
-			return model.Result{}, err
+	if live == nil || deploymentReplicas(live) == 0 {
+		// Only the first dispatch needs clean storage. A saved start intent
+		// can precede the Deployment write.
+		key := model.Key("Deployment", p.Namespace, model.CentralName(slot))
+		_, dispatched := p.State.Inventory[key]
+		if live != nil || dispatched || binding.NBSID != "" || binding.SBSID != "" || p.State.Bootstrap["phase"] == "Completed" {
+			if blocked := restartBlocker(ctx, p, binding); blocked != nil {
+				return *blocked, nil
+			}
+		} else {
+			storageID, err := checkFreshStorage(ctx, p, binding)
+			if err != nil {
+				return recoveryResult(err.Error()), nil
+			}
+			startedKey := fmt.Sprintf("startedCentral%d", slot)
+			if p.State.Bootstrap[startedKey] == true && binding.StorageID == "" {
+				return recoveryResult("missing recorded storage identity for " + model.SlotName(slot)), nil
+			}
+			if p.State.Bootstrap[startedKey] != true {
+				binding.StorageID = storageID
+				p.State.Bindings[slot] = binding
+				p.State.Bootstrap[startedKey] = true
+				setBindings(p, p.State.Bindings)
+				if err := p.Writer.Save(ctx); err != nil {
+					return model.Result{}, err
+				}
+			}
 		}
-		if changed {
-			return changedResult(reasonBootstrapPending, "starting Central seed"), nil
+		if err := p.Writer.Check(ctx); err != nil {
+			return model.Result{}, err
 		}
 	}
 	changed, err := ensureSlotDeployment(ctx, p, slot, 1)
@@ -176,9 +192,9 @@ func ensureBootstrapSeed(ctx context.Context, p *model.Pass) (model.Result, erro
 		return model.Result{}, err
 	}
 	if changed {
-		return changedResult(reasonBootstrapPending, "reconciling Central seed"), nil
+		return changedResult(reasonBootstrapPending, "starting "+model.SlotName(slot)), nil
 	}
-	updated, err := recordObservedIdentities(p, slot)
+	updated, err := recordObservedIdentities(ctx, p, slot)
 	if err != nil {
 		return recoveryResult(err.Error()), nil
 	}
@@ -186,13 +202,10 @@ func ensureBootstrapSeed(ctx context.Context, p *model.Pass) (model.Result, erro
 		if err := p.Writer.Save(ctx); err != nil {
 			return model.Result{}, err
 		}
-		return changedResult(reasonBootstrapPending, "recorded Central seed identities"), nil
+		return changedResult(reasonBootstrapPending, "recorded database identities for "+model.SlotName(slot)), nil
 	}
-	if problem := identityProblem(p, slot, binding); problem != "" {
-		return recoveryResult(problem), nil
-	}
-	if !slotHealthy(p, slot, binding) {
-		return pendingResult(reasonBootstrapPending, "waiting for Central seed to become ready"), nil
+	if !binding.Standalone && !bindingHasIdentities(binding) || !slotHealthy(p, slot, binding) {
+		return pendingResult(reasonBootstrapPending, "waiting for "+model.SlotName(slot)+" to become ready"), nil
 	}
 	return model.Result{Done: true}, nil
 }
@@ -234,100 +247,40 @@ func prepareJoinBindings(ctx context.Context, p *model.Pass) error {
 	return nil
 }
 
-func ensureBootstrapJoins(ctx context.Context, p *model.Pass) (bool, bool, error) {
-	pending := false
-	changed := false
-	for slot := 1; slot < len(p.State.Bindings); slot++ {
-		binding := p.State.Bindings[slot]
-		live, err := liveDeployment(ctx, p, slot)
-		if err != nil {
-			return false, false, err
-		}
-		if live == nil {
-			started, err := prepareAndStartBinding(ctx, p, slot, binding)
-			if err != nil {
-				return false, false, err
-			}
-			if started {
-				changed = true
-				continue
-			}
-		}
-		wrote, err := ensureSlotDeployment(ctx, p, slot, 1)
-		if err != nil {
-			return false, false, err
-		}
-		if wrote {
-			changed = true
-			continue
-		}
-		updated, err := recordObservedIdentities(p, slot)
-		if err != nil {
-			return false, false, err
-		}
-		if updated {
-			changed = true
-		}
-		if problem := identityProblem(p, slot, binding); problem != "" {
-			return false, false, fmt.Errorf("%s", problem)
-		}
-		if !slotHealthy(p, slot, binding) {
-			pending = true
-		}
+func checkFreshStorage(ctx context.Context, p *model.Pass, binding model.Binding) (string, error) {
+	if err := verifyBindingNode(ctx, p, binding); err != nil {
+		return "", err
 	}
-	return pending, changed, nil
-}
-
-func prepareAndStartBinding(ctx context.Context, p *model.Pass, slot int, binding model.Binding) (bool, error) {
-	if !bindingHasIdentities(binding) {
-		return false, fmt.Errorf("central slot %d startup requires persisted database identities", slot)
-	}
-	bootstrap := p.State.Bootstrap
-	startedKey := fmt.Sprintf("startedCentral%d", slot)
-	started, _ := bootstrap[startedKey].(bool)
-	if !started {
-		host, err := inspectBindingHost(ctx, p, binding)
-		if err != nil {
-			return false, err
-		}
-		if host.StorageID == "" {
-			return false, fmt.Errorf("storage identity is unavailable on Node %s", binding.Node)
-		}
-		if binding.StorageID != "" && !sameStorageID(host.StorageID, binding.StorageID) {
-			return false, fmt.Errorf("storage identity on Node %s changed before first Central start", binding.Node)
-		}
-		if !host.Idle {
-			return false, fmt.Errorf("storage on Node %s is in use before first Central start", binding.Node)
-		}
-		if !host.Clean {
-			return false, fmt.Errorf("storage on Node %s is not clean for fresh Central start", binding.Node)
-		}
-		binding.StorageID = host.StorageID
-		binding.StartupIPs = bindingAddresses(p.State.Bindings)
-		p.State.Bindings[slot] = binding
-		bootstrap[startedKey] = true
-		setBindings(p, p.State.Bindings)
-		if err := p.Writer.Save(ctx); err != nil {
-			return false, err
-		}
-	}
-	if err := p.Writer.Check(ctx); err != nil {
-		return false, err
-	}
-	changed, err := ensureSlotDeployment(ctx, p, slot, 1)
+	host, err := inspectBindingHost(ctx, p, binding)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	return changed, nil
+	if host.StorageID == "" || binding.StorageID != "" && !sameStorageID(host.StorageID, binding.StorageID) {
+		return "", fmt.Errorf("storage identity on Node %s is unavailable or changed before first Central start", binding.Node)
+	}
+	if !host.Idle || !host.Clean {
+		return "", fmt.Errorf("fresh Central storage on Node %s must be clean and idle", binding.Node)
+	}
+	return host.StorageID, nil
 }
 
-// recordObservedIdentities verifies persisted identities. It never adopts or
-// regenerates an ID from live database output: startup must receive durable IDs
-// from the journal before the first Pod is created.
-func recordObservedIdentities(p *model.Pass, slot int) (bool, error) {
+// Initial identities are learned from the running databases after the first dispatch.
+func recordObservedIdentities(ctx context.Context, p *model.Pass, slot int) (bool, error) {
 	binding, err := workingBinding(p, slot)
 	if err != nil {
 		return false, err
+	}
+	if !binding.Standalone && !bindingHasIdentities(binding) {
+		if p.State.Applied != nil || p.State.Bootstrap[fmt.Sprintf("startedCentral%d", slot)] != true {
+			return false, fmt.Errorf("slot %d has no first-start authorization", slot)
+		}
+		observed, ready, err := learnNativeBinding(ctx, p, slot, binding, moveState{})
+		if err != nil || !ready {
+			return false, err
+		}
+		p.State.Bindings[slot] = observed
+		setBindings(p, p.State.Bindings)
+		return true, nil
 	}
 	if problem := identityProblem(p, slot, binding); problem != "" {
 		return false, fmt.Errorf("%s", problem)
@@ -361,10 +314,13 @@ func completeBootstrap(ctx context.Context, p *model.Pass) (model.Result, error)
 	if err := p.Writer.Save(ctx); err != nil {
 		return model.Result{}, err
 	}
-	return model.Result{Done: true, Changed: true, Reason: "CentralReady", Message: "Central voters are ready"}, nil
+	return model.Result{Done: true, Changed: true, Reason: "CentralReady", Message: "Central databases are ready"}, nil
 }
 
 func reconcileManaged(ctx context.Context, p *model.Pass) (model.Result, error) {
+	if err := RefreshRejoinedMember(ctx, p); err != nil {
+		return recoveryResult(err.Error()), nil
+	}
 	if err := checkCommittedIdentities(p); err != nil {
 		return recoveryResult(err.Error()), nil
 	}
@@ -398,7 +354,7 @@ func reconcileMemberMove(ctx context.Context, p *model.Pass, slot int) (model.Re
 		return model.Result{}, false, nil
 	}
 	if len(p.State.Bindings) != 3 {
-		return model.Result{Reason: "UnsupportedMemberReplacement", Message: "single-voter Central member replacement is not supported"}, true, nil
+		return model.Result{Reason: "UnsupportedMemberReplacement", Message: "single-replica Central member replacement is not supported"}, true, nil
 	}
 	result, err := initiateReplacement(ctx, p, slot, desired)
 	return result, true, err
@@ -425,7 +381,7 @@ func reconcileActiveSlot(ctx context.Context, p *model.Pass, slot int) (model.Re
 	if err != nil {
 		return model.Result{}, err
 	}
-	if live == nil {
+	if live == nil || deploymentReplicas(live) == 0 {
 		return recoverMissingDeployments(ctx, p, []int{slot})
 	}
 	changed, err := ensureSlotDeployment(ctx, p, slot, 1)
@@ -460,7 +416,9 @@ func reconcileHealthyOrRecover(ctx context.Context, p *model.Pass) (model.Result
 		if err != nil {
 			return model.Result{}, err
 		}
-		if live == nil {
+		// A scaled-down Deployment with no Pod needs the same in-place
+		// restart as a missing Deployment, even when quorum is unavailable.
+		if live == nil || deploymentReplicas(live) == 0 && p.Pods[slot] == nil {
 			missing = append(missing, slot)
 			continue
 		}
@@ -538,18 +496,8 @@ func recoverMissingDeployments(ctx context.Context, p *model.Pass, slots []int) 
 		if err != nil {
 			return recoveryResult(err.Error()), nil
 		}
-		if !bindingHasIdentities(binding) {
-			return recoveryResult(fmt.Sprintf("Central slot %s lost its committed database identities", model.SlotName(slot))), nil
-		}
-		host, err := inspectBindingHost(ctx, p, binding)
-		if err != nil {
-			return model.Result{}, err
-		}
-		if host.StorageID == "" || !sameStorageID(host.StorageID, binding.StorageID) {
-			return recoveryResult(fmt.Sprintf("Central slot %s storage identity no longer matches the committed disk", model.SlotName(slot))), nil
-		}
-		if !host.Idle {
-			return pendingResult(reasonUnavailable, fmt.Sprintf("waiting for Central slot %s process to exit", model.SlotName(slot))), nil
+		if blocked := restartBlocker(ctx, p, binding); blocked != nil {
+			return *blocked, nil
 		}
 		if binding.Mode != "restart" {
 			p.State.Bindings[slot].Mode = "restart"
@@ -557,7 +505,6 @@ func recoverMissingDeployments(ctx context.Context, p *model.Pass, slots []int) 
 			if err := p.Writer.Save(ctx); err != nil {
 				return model.Result{}, err
 			}
-			binding = p.State.Bindings[slot]
 			changed = true
 		}
 	}
@@ -577,13 +524,48 @@ func recoverMissingDeployments(ctx context.Context, p *model.Pass, slots []int) 
 	return pendingResult(reasonUpdatePending, "waiting for restored Central workloads"), nil
 }
 
+func restartBlocker(ctx context.Context, p *model.Pass, b model.Binding) *model.Result {
+	ready, err := CheckRestart(ctx, p, b)
+	if err != nil {
+		result := recoveryResult(err.Error())
+		return &result
+	}
+	if !ready {
+		result := pendingResult(reasonUnavailable, "waiting for the Central process to exit on "+b.Node)
+		return &result
+	}
+	return nil
+}
+
+// CheckRestart verifies placement and waits for the previous process to exit.
+// The native entrypoint owns database startup and recovery on the bound disk.
+func CheckRestart(ctx context.Context, p *model.Pass, b model.Binding) (bool, error) {
+	if b.StorageID == "" || b.Standalone && b.HasRaftIDs() || !b.Standalone && !bindingHasIdentities(b) {
+		return false, fmt.Errorf("incomplete Central storage or database identity on Node %s", b.Node)
+	}
+	if err := verifyBindingNode(ctx, p, b); err != nil {
+		return false, err
+	}
+	host, err := inspectBindingHost(ctx, p, b)
+	if err != nil {
+		return false, err
+	}
+	if !sameStorageID(host.StorageID, b.StorageID) {
+		return false, fmt.Errorf("storage identity changed on Central Node %s", b.Node)
+	}
+	return host.Idle, nil
+}
+
+// ErrHostInspection distinguishes an unavailable observation from an identity mismatch.
+var ErrHostInspection = errors.New("cannot inspect storage")
+
 func inspectBindingHost(ctx context.Context, p *model.Pass, binding model.Binding) (model.Host, error) {
 	if p.DB == nil {
 		return model.Host{}, errors.New("database inspector is not configured")
 	}
 	host, err := p.DB.Inspect(ctx, p.Namespace, binding)
 	if err != nil {
-		return model.Host{}, fmt.Errorf("inspect storage on Node %s: %w", binding.Node, err)
+		return model.Host{}, fmt.Errorf("%w on Node %s: %w", ErrHostInspection, binding.Node, err)
 	}
 	return host, nil
 }

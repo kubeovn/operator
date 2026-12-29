@@ -154,7 +154,7 @@ func memberNames(n int) []any {
 
 func topologyChanged(a, b []model.Binding) bool {
 	return !slices.EqualFunc(a, b, func(x, y model.Binding) bool {
-		return x.NodeUID == y.NodeUID && x.Node == y.Node && x.Address == y.Address &&
+		return x.NodeUID == y.NodeUID && x.Node == y.Node && x.Address == y.Address && x.Standalone == y.Standalone &&
 			strings.EqualFold(x.NBCID, y.NBCID) && strings.EqualFold(x.SBCID, y.SBCID) &&
 			strings.EqualFold(x.NBSID, y.NBSID) && strings.EqualFold(x.SBSID, y.SBSID)
 	})
@@ -172,7 +172,7 @@ func projectSnapshot(p *model.Pass) {
 	s["currentVersion"], s["templateRevision"], s["imageDigest"] = snap.Bundle.Version, snap.Bundle.TemplateRevision, snap.Bundle.Digests["kubeovn"]
 	s["appliedRevision"], s["appliedConfigHash"] = snap.Revision, snap.ConfigHash
 	c := section(s, "central")
-	c["layout"], c["mode"], c["replicas"], c["topologyRevision"] = "PerMember", "Cluster", int64(len(snap.Bindings)), snap.TopologyRevision
+	c["layout"], c["mode"], c["replicas"], c["topologyRevision"] = "PerMember", model.CentralStatusMode(snap.Bindings), int64(len(snap.Bindings)), snap.TopologyRevision
 	ips := make([]any, len(snap.Bindings))
 	for i, b := range snap.Bindings {
 		ips[i] = b.Address
@@ -448,19 +448,26 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 	degraded := stepErr != nil || fault(reason)
 	committed := p.State.Applied != nil && p.Installation.GetDeletionTimestamp() == nil
 	observed := observationsComplete(p)
-	hasQuorum := observed && quorum(p) && reason != "CentralQuorumLost"
-	available := committed && observed && coreAvailable(p) && hasQuorum
+	dbFailure, dbMessage := "CentralQuorumLost", "NB or SB does not have a verified quorum."
+	if model.Standalone(p.Bindings) {
+		dbFailure, dbMessage = "CentralDatabaseUnavailable", "Standalone NB or SB is unavailable."
+	}
+	dbReady := observed && databasesAvailable(p) && reason != dbFailure
+	available := committed && coreAvailable(p) && dbReady
 	transition := p.State.ActiveSlot != "" || len(p.State.Move) != 0 || model.AdoptionUnsettled(p.State.Adoption)
 	topology := committed && !transition && topologyMatches(p)
 	observedTopology := committed && !transition && len(p.State.Applied.Bindings) > 0 &&
 		len(p.Bindings) == len(p.State.Applied.Bindings) && observed
 	identityConflict := observedTopology && !topology && topologyConflict(p)
-	if committed && observed && !hasQuorum {
+	if committed && observed && !dbReady {
+		if detail := health.RaftQuorumProblem(p, p.Bindings); detail != "" {
+			dbMessage = detail
+		}
 		if !degraded {
-			reason = "CentralQuorumLost"
+			reason = dbFailure
 		}
 		degraded = true
-		res.Message = strings.TrimSpace(res.Message + " NB or SB has no verified quorum.")
+		res.Message = appendStatusMessage(res.Message, dbMessage)
 	}
 	if p.State.Applied == nil && p.Managed && !adopting(p) && p.Installation.GetDeletionTimestamp() == nil {
 		b := section(s, "bootstrap")
@@ -482,9 +489,9 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 		degraded = true
 		res.Message = appendStatusMessage(res.Message, "Live Central placement, storage or database identity differs from the committed binding.")
 	}
-	plannedQuorumInterruption := committed && observed && p.Managed && stepErr == nil && !res.Done &&
-		reason == "CentralQuorumLost" && plannedSingleVoterQuorumWait(p)
-	if committed && p.Managed && degraded && updating(p) && str(s, "upgrade", "reason") != "UpgradePausePending" && !plannedQuorumInterruption {
+	plannedInterruption := committed && observed && p.Managed && stepErr == nil && !res.Done &&
+		reason == dbFailure && plannedSingleRestart(p)
+	if committed && p.Managed && degraded && updating(p) && str(s, "upgrade", "reason") != "UpgradePausePending" && !plannedInterruption {
 		u := section(s, "upgrade")
 		u["phase"], u["reason"], u["message"] = "Failed", "UpgradeFailed", res.Message
 		if reason == "RecoveryRequired" {
@@ -504,16 +511,15 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 		conditionState(p, "Available", "Unknown", availableReason, availableMessage)
 	case committed && available:
 		availableReason = "AsExpected"
-		availableMessage = "Core Kube-OVN workloads are available and both Central databases have quorum."
+		availableMessage = "Core Kube-OVN workloads and both Central databases are available."
 		condition(p, "Available", true, availableReason, availableMessage)
-	case committed && !hasQuorum:
-		availableReason = "CentralQuorumLost"
-		availableMessage = "NB or SB does not have a verified quorum."
+	case committed && !dbReady:
+		availableReason, availableMessage = dbFailure, dbMessage
 		condition(p, "Available", false, availableReason, availableMessage)
 	default:
 		condition(p, "Available", available, availableReason, availableMessage)
 	}
-	condition(p, "Progressing", p.Managed && (!res.Done || unsettled) && (!degraded || plannedQuorumInterruption) && !held, reason, res.Message)
+	condition(p, "Progressing", p.Managed && (!res.Done || unsettled) && (!degraded || plannedInterruption) && !held, reason, res.Message)
 	condition(p, "Degraded", degraded, reason, res.Message)
 	condition(p, "Upgradeable", available && !degraded && p.Managed && topology && !unsettled && !held, reason, res.Message)
 	pauseReason := reason
@@ -540,10 +546,9 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 	projectVersionWarning(p, res.Message)
 }
 
-// A planned single-voter Central update necessarily loses quorum while the
-// replacement Pod starts. The caller bounds this to an expected quorum wait;
-// this helper identifies the active, unchanged binding without a live conflict.
-func plannedSingleVoterQuorumWait(p *model.Pass) bool {
+// A planned single-replica update interrupts both databases while the new
+// Pod starts. Do not excuse placement or identity conflicts during this wait.
+func plannedSingleRestart(p *model.Pass) bool {
 	return p.State.ActiveSlot == model.SlotName(0) && str(p.Status, "upgrade", "phase") == "CentralUpgrade" &&
 		len(p.Bindings) == 1 && len(p.State.Applied.Bindings) == 1 &&
 		!topologyChanged(p.State.Applied.Bindings, p.Bindings) && !topologyConflict(p)
@@ -580,14 +585,21 @@ func coreAvailable(p *model.Pass) bool {
 	return controller && ovsDesired > 0 && ovsReady && cni
 }
 
-func quorum(p *model.Pass) bool {
+func databasesAvailable(p *model.Pass) bool {
+	if model.Standalone(p.Bindings) {
+		b, o, pod := p.Bindings[0], p.Observations[0], p.Pods[0]
+		return pod != nil && pod.DeletionTimestamp == nil && o.PodUID != "" && o.PodUID == pod.UID &&
+			pod.Spec.NodeName == b.Node && b.MatchesPodAddress(pod) && o.StandaloneHealthy(b) && o.Ready && o.Endpoints && o.Clients
+	}
 	nb, sb, nbLeaders, sbLeaders := 0, 0, 0, 0
 	for i, o := range p.Observations {
 		if i < 0 || i >= len(p.Bindings) {
 			continue
 		}
 		b := p.Bindings[i]
-		if pod := p.Pods[i]; o.PodUID != "" && (pod == nil || o.PodUID != pod.UID || pod.DeletionTimestamp != nil) {
+		pod := p.Pods[i]
+		if pod == nil || o.PodUID == "" || o.PodUID != pod.UID || pod.DeletionTimestamp != nil ||
+			pod.Spec.NodeName != b.Node || !b.MatchesPodAddress(pod) || b.StorageID == "" || o.StorageID != b.StorageID || o.Standalone {
 			continue
 		}
 		if o.NB.Connected && sameDatabase(o.NB, b.NBCID, b.NBSID) {
@@ -631,7 +643,7 @@ func topologyConflict(p *model.Pass) bool {
 	}
 	for i, expected := range p.State.Applied.Bindings {
 		current := p.Bindings[i]
-		if identityChanged(expected.Node, current.Node) || identityChanged(string(expected.NodeUID), string(current.NodeUID)) ||
+		if expected.Standalone != current.Standalone || identityChanged(expected.Node, current.Node) || identityChanged(string(expected.NodeUID), string(current.NodeUID)) ||
 			identityChanged(expected.Address, current.Address) ||
 			databaseIdentityChanged(expected.NBCID, current.NBCID) || databaseIdentityChanged(expected.NBSID, current.NBSID) ||
 			databaseIdentityChanged(expected.SBCID, current.SBCID) || databaseIdentityChanged(expected.SBSID, current.SBSID) {
@@ -643,14 +655,15 @@ func topologyConflict(p *model.Pass) bool {
 			continue
 		}
 		if observedPod && pod != nil {
-			if identityChanged(expected.Node, pod.Spec.NodeName) {
+			if identityChanged(expected.Node, pod.Spec.NodeName) ||
+				(pod.Status.PodIP != "" || len(pod.Status.PodIPs) != 0) && !expected.MatchesPodAddress(pod) {
 				return true
 			}
 			if identityChanged(string(pod.UID), string(observation.PodUID)) {
 				return true
 			}
 		}
-		if identityChanged(expected.StorageID, observation.StorageID) ||
+		if observation.StorageID != "" && observation.Standalone != expected.Standalone || identityChanged(expected.StorageID, observation.StorageID) ||
 			databaseIdentityChanged(expected.NBCID, observation.NB.CID) || databaseIdentityChanged(expected.NBSID, observation.NB.SID) ||
 			databaseIdentityChanged(expected.SBCID, observation.SB.CID) || databaseIdentityChanged(expected.SBSID, observation.SB.SID) {
 			return true
@@ -686,10 +699,12 @@ func topologyMatches(p *model.Pass) bool {
 		o, ok := p.Observations[i]
 		pod := p.Pods[i]
 		if !ok || pod == nil || pod.DeletionTimestamp != nil || pod.UID == "" || o.PodUID != pod.UID ||
-			b.Node == "" || pod.Spec.NodeName != b.Node || b.NodeUID == "" || p.Bindings[i].NodeUID != b.NodeUID ||
+			b.Node == "" || pod.Spec.NodeName != b.Node || !b.MatchesPodAddress(pod) || b.NodeUID == "" || p.Bindings[i].NodeUID != b.NodeUID ||
 			p.Bindings[i].Node != b.Node || p.Bindings[i].Address != b.Address ||
-			b.StorageID == "" || o.StorageID != b.StorageID ||
-			!sameDatabase(o.NB, b.NBCID, b.NBSID) || !sameDatabase(o.SB, b.SBCID, b.SBSID) {
+			b.StorageID == "" || o.StorageID != b.StorageID || b.Standalone != p.Bindings[i].Standalone || b.Standalone != o.Standalone {
+			return false
+		}
+		if !b.Standalone && (!sameDatabase(o.NB, b.NBCID, b.NBSID) || !sameDatabase(o.SB, b.SBCID, b.SBSID)) {
 			return false
 		}
 	}

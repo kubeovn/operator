@@ -57,7 +57,9 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 		}
 	})
 
-	installation := freshInstallation(model.Name, testConfig(testNamespace), nil)
+	config := testConfig(testNamespace)
+	config["central"].(map[string]any)["nodeSelector"] = nil
+	installation := freshInstallation(model.Name, config, nil)
 	if err := env.admin.Create(ctx, installation); err != nil {
 		t.Fatal(err)
 	}
@@ -74,8 +76,18 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 	if typed.Spec.Config == nil || typed.Spec.Config.Central == nil {
 		t.Fatal("typed API lost Central configuration")
 	}
+	if _, found, err := unstructured.NestedFieldNoCopy(installation.Object, "spec", "config", "central", "nodeSelector"); err != nil || found {
+		t.Fatalf("API did not prune a null Central selector: found=%v err=%v", found, err)
+	}
+	typed.Spec.Config.Central.NodeSelector = map[string]string{}
+	if err := env.admin.Update(ctx, &typed); err != nil {
+		t.Fatal(err)
+	}
 
 	live := getTestInstallation(ctx, t, env.admin)
+	if selector, found, err := unstructured.NestedMap(live.Object, "spec", "config", "central", "nodeSelector"); err != nil || !found || len(selector) != 0 {
+		t.Fatalf("explicit empty Central selector did not survive a typed update: selector=%v found=%v err=%v", selector, found, err)
+	}
 	generation := live.GetGeneration()
 	if err := unstructured.SetNestedField(live.Object, "v0.1.0", "status", "operatorVersion"); err != nil {
 		t.Fatal(err)

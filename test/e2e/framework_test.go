@@ -521,6 +521,7 @@ type frameworkBindingStatus struct {
 	SBSID       string   `json:"sbSID"`
 	StartupIPs  []string `json:"startupIPs"`
 	Mode        string   `json:"mode"`
+	Standalone  bool     `json:"standalone"`
 }
 
 type frameworkMoveReference struct {
@@ -660,7 +661,7 @@ func frameworkReconciliationReadyIssue(in *operatorv1.KubeOVNInstallation, recon
 
 func frameworkBindingsEqual(a, b frameworkBindingStatus) bool {
 	return a.Node == b.Node && a.NodeUID == b.NodeUID && a.Address == b.Address &&
-		a.StorageID == b.StorageID && a.StoragePath == b.StoragePath &&
+		a.StorageID == b.StorageID && a.StoragePath == b.StoragePath && a.Standalone == b.Standalone &&
 		a.NBCID == b.NBCID && a.NBSID == b.NBSID && a.SBCID == b.SBCID && a.SBSID == b.SBSID
 }
 

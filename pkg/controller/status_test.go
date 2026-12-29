@@ -13,16 +13,55 @@ import (
 
 func createCommitMember(t *testing.T, w *writer) *unstructured.Unstructured {
 	t.Helper()
+	return createCommitMemberAt(t, w, 0)
+}
+
+func createCommitMemberAt(t *testing.T, w *writer, slot int) *unstructured.Unstructured {
+	t.Helper()
 	member := model.Member()
-	member.SetName(model.SlotName(0))
+	member.SetName(model.SlotName(slot))
 	member.Object["spec"] = map[string]any{
-		"nodeName": w.State.Bindings[0].Node, "installationRef": map[string]any{"uid": string(w.UID), "name": model.Name},
+		"nodeName": w.State.Bindings[slot].Node, "installationRef": map[string]any{"uid": string(w.UID), "name": model.Name},
 	}
 	if err := w.Client.Create(t.Context(), member); err != nil {
 		t.Fatal(err)
 	}
 	w.Members[member.GetName()] = member
 	return member
+}
+
+func TestNativeRejoinPublishesTopologyOnce(t *testing.T) {
+	ctx := t.Context()
+	r, install := writerFixture(t)
+	w := openPass(t, r, install)
+	w.Bundle = contractBundle()
+	w.State.Bindings = singleRestartPass(3).Bindings
+	for slot := range w.State.Bindings {
+		createCommitMemberAt(t, w, slot)
+	}
+	if result, err := commit(ctx, w.Pass); err != nil || !result.Done {
+		t.Fatalf("initial commit: %+v, %v", result, err)
+	}
+	w.State.Bindings[1].NBSID = "new-nb-sid"
+	w.State.Bindings[1].SBSID = "new-sb-sid"
+	for _, changed := range []bool{true, false} {
+		if result, err := commit(ctx, w.Pass); err != nil || result.Changed != changed || !result.Done {
+			t.Fatalf("rejoin commit: %+v, %v", result, err)
+		}
+		if w.State.Applied.TopologyRevision != 2 || w.State.Applied.Revision != 2 {
+			t.Fatalf("rejoin advanced revisions incorrectly: %+v", w.State.Applied)
+		}
+		for slot, b := range w.State.Applied.Bindings {
+			member := model.Member()
+			if err := w.Client.Get(ctx, client.ObjectKey{Name: model.SlotName(slot)}, member); err != nil {
+				t.Fatal(err)
+			}
+			status := section(member.Object, "status")
+			if status["topologyRevision"] != int64(2) || status["currentNode"] != b.Node || status["address"] != b.Address {
+				t.Fatalf("unexpected placement after native rejoin: %v", status)
+			}
+		}
+	}
 }
 
 func TestCommitPublishesMemberPlacementBeforeConvergence(t *testing.T) {
@@ -121,10 +160,12 @@ func TestAvailabilityRequiresBothLeadersAndNodeDataplane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.Bindings = []model.Binding{{Node: "a", NBCID: "nb", SBCID: "sb", NBSID: "n1", SBSID: "s1"}}
+	w.Bindings = []model.Binding{{Node: "a", Address: "192.0.2.1", StorageID: "disk-a", NBCID: "nb", SBCID: "sb", NBSID: "n1", SBSID: "s1"}}
 	w.State.Applied = &model.Snapshot{Bindings: w.Bindings}
-	w.Pods[0] = &corev1.Pod{Spec: corev1.PodSpec{NodeName: "a"}}
+	w.Pods[0] = &corev1.Pod{Spec: corev1.PodSpec{NodeName: "a"}, Status: corev1.PodStatus{PodIP: w.Bindings[0].Address}}
+	w.Pods[0].UID = "pod-a"
 	db := model.Observation{
+		PodUID: w.Pods[0].UID, StorageID: w.Bindings[0].StorageID,
 		NB: model.Database{Connected: true, CID: "nb", SID: "n1", Role: "leader"},
 		SB: model.Database{Connected: true, CID: "sb", SID: "s1", Role: "leader"},
 	}

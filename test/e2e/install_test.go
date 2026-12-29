@@ -72,7 +72,7 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 		installE2EAssertConverged(ctx, ready)
 	})
 
-	ginkgo.It("publishes deterministic Central placement and verified database quorum", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("publishes deterministic Central placement and verified database health", func(ctx ginkgo.SpecContext) {
 		current := waitReady(ctx)
 		requested := requestedInstallation()
 		namespace := operandNamespace(ctx)
@@ -87,7 +87,11 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 		central := current.Status.Central
 		gomega.Expect(central).NotTo(gomega.BeNil())
 		gomega.Expect(central.Mode).NotTo(gomega.BeNil())
-		gomega.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeCluster))
+		if replicas == 1 {
+			gomega.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeStandalone))
+		} else {
+			gomega.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeCluster))
+		}
 		gomega.Expect(central.Layout).NotTo(gomega.BeNil())
 		gomega.Expect(*central.Layout).To(gomega.Equal(operatorv1.CentralLayoutPerMember))
 		gomega.Expect(central.Replicas).NotTo(gomega.BeNil())
@@ -99,10 +103,15 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 		gomega.Expect(*central.NorthboundHealthyMembers).To(gomega.Equal(int32(replicas)))
 		gomega.Expect(central.SouthboundHealthyMembers).NotTo(gomega.BeNil())
 		gomega.Expect(*central.SouthboundHealthyMembers).To(gomega.Equal(int32(replicas)))
-		gomega.Expect(central.NorthboundLeader).NotTo(gomega.BeNil())
-		gomega.Expect(strings.TrimSpace(*central.NorthboundLeader)).NotTo(gomega.BeEmpty())
-		gomega.Expect(central.SouthboundLeader).NotTo(gomega.BeNil())
-		gomega.Expect(strings.TrimSpace(*central.SouthboundLeader)).NotTo(gomega.BeEmpty())
+		if replicas == 1 {
+			gomega.Expect(central.NorthboundLeader).To(gomega.BeNil())
+			gomega.Expect(central.SouthboundLeader).To(gomega.BeNil())
+		} else {
+			gomega.Expect(central.NorthboundLeader).NotTo(gomega.BeNil())
+			gomega.Expect(strings.TrimSpace(*central.NorthboundLeader)).NotTo(gomega.BeEmpty())
+			gomega.Expect(central.SouthboundLeader).NotTo(gomega.BeNil())
+			gomega.Expect(strings.TrimSpace(*central.SouthboundLeader)).NotTo(gomega.BeEmpty())
+		}
 
 		members := &operatorv1.OVNCentralMemberList{}
 		gomega.Expect(f.Client.List(ctx, members)).To(gomega.Succeed())
@@ -141,27 +150,34 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 			gomega.Expect(member.Status.Storage.Path).To(gomega.Equal(installE2EStoragePath(requested)))
 			gomega.Expect(member.Status.WorkloadRef).NotTo(gomega.BeNil())
 			gomega.Expect(member.Status.WorkloadRef.Name).To(gomega.Equal(workloadName))
-			gomega.Expect(member.Status.Northbound).NotTo(gomega.BeNil())
-			gomega.Expect(member.Status.Southbound).NotTo(gomega.BeNil())
-			gomega.Expect(member.Status.Northbound.Connected).To(gomega.BeTrue())
-			gomega.Expect(member.Status.Southbound.Connected).To(gomega.BeTrue())
-			gomega.Expect(member.Status.Northbound.ClusterID).NotTo(gomega.BeEmpty())
-			gomega.Expect(member.Status.Southbound.ClusterID).NotTo(gomega.BeEmpty())
-			nbClusterIDs[slot] = member.Status.Northbound.ClusterID
-			sbClusterIDs[slot] = member.Status.Southbound.ClusterID
-			switch member.Status.Northbound.Role {
-			case operatorv1.DatabaseRoleLeader:
-				nbLeaders++
-			case operatorv1.DatabaseRoleFollower:
-			default:
-				ginkgo.Fail(fmt.Sprintf("%s has unexpected Northbound role %q", expectedName, member.Status.Northbound.Role))
-			}
-			switch member.Status.Southbound.Role {
-			case operatorv1.DatabaseRoleLeader:
-				sbLeaders++
-			case operatorv1.DatabaseRoleFollower:
-			default:
-				ginkgo.Fail(fmt.Sprintf("%s has unexpected Southbound role %q", expectedName, member.Status.Southbound.Role))
+			if replicas == 1 {
+				gomega.Expect(member.Status.Northbound).To(gomega.BeNil())
+				gomega.Expect(member.Status.Southbound).To(gomega.BeNil())
+				centralE2EExpectMemberCondition(member, "NorthboundReady")
+				centralE2EExpectMemberCondition(member, "SouthboundReady")
+			} else {
+				gomega.Expect(member.Status.Northbound).NotTo(gomega.BeNil())
+				gomega.Expect(member.Status.Southbound).NotTo(gomega.BeNil())
+				gomega.Expect(member.Status.Northbound.Connected).To(gomega.BeTrue())
+				gomega.Expect(member.Status.Southbound.Connected).To(gomega.BeTrue())
+				gomega.Expect(member.Status.Northbound.ClusterID).NotTo(gomega.BeEmpty())
+				gomega.Expect(member.Status.Southbound.ClusterID).NotTo(gomega.BeEmpty())
+				nbClusterIDs[slot] = member.Status.Northbound.ClusterID
+				sbClusterIDs[slot] = member.Status.Southbound.ClusterID
+				switch member.Status.Northbound.Role {
+				case operatorv1.DatabaseRoleLeader:
+					nbLeaders++
+				case operatorv1.DatabaseRoleFollower:
+				default:
+					ginkgo.Fail(fmt.Sprintf("%s has unexpected Northbound role %q", expectedName, member.Status.Northbound.Role))
+				}
+				switch member.Status.Southbound.Role {
+				case operatorv1.DatabaseRoleLeader:
+					sbLeaders++
+				case operatorv1.DatabaseRoleFollower:
+				default:
+					ginkgo.Fail(fmt.Sprintf("%s has unexpected Southbound role %q", expectedName, member.Status.Southbound.Role))
+				}
 			}
 			readyCondition, found := installE2ECondition(member.Status.Conditions, "Ready")
 			gomega.Expect(found).To(gomega.BeTrue())
@@ -180,8 +196,10 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 			gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: workloadName}, deployment)).To(gomega.Succeed())
 			gomega.Expect(member.Status.WorkloadRef.UID).To(gomega.Equal(deployment.UID))
 		}
-		gomega.Expect(nbLeaders).To(gomega.Equal(1))
-		gomega.Expect(sbLeaders).To(gomega.Equal(1))
+		if replicas == 3 {
+			gomega.Expect(nbLeaders).To(gomega.Equal(1))
+			gomega.Expect(sbLeaders).To(gomega.Equal(1))
+		}
 		for i := 1; i < replicas; i++ {
 			gomega.Expect(nbClusterIDs[i]).To(gomega.Equal(nbClusterIDs[0]))
 			gomega.Expect(sbClusterIDs[i]).To(gomega.Equal(sbClusterIDs[0]))
@@ -202,17 +220,8 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 			container := installE2EContainer(&deployment.Spec.Template.Spec, "ovn-central")
 			gomega.Expect(container).NotTo(gomega.BeNil())
 			env := installE2EEnv(container.Env)
-			gomega.Expect(env).To(gomega.HaveKeyWithValue("OVN_MEMBER", fmt.Sprintf("central-%d", slot)))
-			gomega.Expect(env).To(gomega.HaveKeyWithValue("LOCAL_SERVICE_IP", memberServiceIPs[slot]))
-			gomega.Expect(env).To(gomega.HaveKeyWithValue("OVN_DB_IPS", strings.Join(memberServiceIPs, ",")))
-			gomega.Expect(env).To(gomega.HaveKeyWithValue("NODE_IPS", strings.Join(expectedAddresses, ",")))
 			gomega.Expect(env).To(gomega.HaveKeyWithValue("ENABLE_SSL", strconv.FormatBool(tlsEnabled)))
-			gomega.Expect(env["OVN_START_MODE"]).NotTo(gomega.BeEmpty())
-			gomega.Expect(env["OVN_STORAGE_ID"]).NotTo(gomega.BeEmpty())
-			gomega.Expect(env["OVN_NB_CID"]).To(gomega.Equal(nbClusterIDs[slot]))
-			gomega.Expect(env["OVN_SB_CID"]).To(gomega.Equal(sbClusterIDs[slot]))
-			gomega.Expect(env["OVN_NB_SID"]).NotTo(gomega.BeEmpty())
-			gomega.Expect(env["OVN_SB_SID"]).NotTo(gomega.BeEmpty())
+			expectNativeCentral(gomega.Default, &deployment.Spec.Template.Spec, memberServiceIPs, slot, expectedAddresses[slot], expectedAddresses, slot != 0)
 			gomega.Expect(env).NotTo(gomega.HaveKey("POLICY"))
 			gomega.Expect(installE2EHasTLSMount(container, tlsEnabled)).To(gomega.BeTrue())
 
@@ -313,16 +322,23 @@ type installE2ECentralNode struct {
 	address string
 }
 
+func expectedCentralSelector(in *operatorv1.KubeOVNInstallation) map[string]string {
+	if cfg := in.Spec.Config; cfg != nil {
+		if cfg.Central != nil && cfg.Central.NodeSelector != nil {
+			return cfg.Central.NodeSelector
+		}
+		if cfg.Global != nil && cfg.Global.NodeSelector != nil {
+			return cfg.Global.NodeSelector
+		}
+	}
+	return map[string]string{"kube-ovn/role": "master"}
+}
+
 func installE2ESelectCentralNodes(in *operatorv1.KubeOVNInstallation, nodes []corev1.Node) ([]installE2ECentralNode, error) {
 	replicas := int32(3)
-	selector := map[string]string{"kube-ovn/role": "master"}
-	if in.Spec.Config != nil && in.Spec.Config.Central != nil {
-		if in.Spec.Config.Central.Replicas != nil {
-			replicas = *in.Spec.Config.Central.Replicas
-		}
-		if in.Spec.Config.Central.NodeSelector != nil {
-			selector = in.Spec.Config.Central.NodeSelector
-		}
+	selector := expectedCentralSelector(in)
+	if cfg := in.Spec.Config; cfg != nil && cfg.Central != nil && cfg.Central.Replicas != nil {
+		replicas = *cfg.Central.Replicas
 	}
 	if replicas != 1 && replicas != 3 {
 		return nil, fmt.Errorf("fresh Central replicas must be 1 or 3, got %d", replicas)
@@ -440,6 +456,11 @@ func installE2EAssertReconciliation(in *operatorv1.KubeOVNInstallation, reconcil
 		gomega.ExpectWithOffset(1, binding.Address).NotTo(gomega.BeEmpty(), "binding %d address", slot)
 		gomega.ExpectWithOffset(1, binding.StorageID).NotTo(gomega.BeEmpty(), "binding %d storageID", slot)
 		gomega.ExpectWithOffset(1, binding.StoragePath).NotTo(gomega.BeEmpty(), "binding %d storagePath", slot)
+		gomega.ExpectWithOffset(1, binding.Standalone).To(gomega.Equal(replicas == 1))
+		if binding.Standalone {
+			gomega.ExpectWithOffset(1, []string{binding.NBCID, binding.NBSID, binding.SBCID, binding.SBSID}).To(gomega.HaveEach(gomega.BeEmpty()))
+			continue
+		}
 		gomega.ExpectWithOffset(1, binding.NBCID).NotTo(gomega.BeEmpty(), "binding %d nbCID", slot)
 		gomega.ExpectWithOffset(1, binding.NBSID).NotTo(gomega.BeEmpty(), "binding %d nbSID", slot)
 		gomega.ExpectWithOffset(1, binding.SBCID).NotTo(gomega.BeEmpty(), "binding %d sbCID", slot)
@@ -771,4 +792,36 @@ var installE2EKubeOVNCRDs = []string{
 	"vpc-egress-gateways.kubeovn.io",
 	"vpc-nat-gateways.kubeovn.io",
 	"vpcs.kubeovn.io",
+}
+
+func expectNativeCentral(g gomega.Gomega, spec *corev1.PodSpec, services []string, slot int, local string, peers []string, joining bool) {
+	ginkgo.GinkgoHelper()
+	for _, name := range []string{"ovn-central", "ovn-northd", "ovn-nb", "ovn-sb"} {
+		c := installE2EContainer(spec, name)
+		g.Expect(c).NotTo(gomega.BeNil())
+		env := installE2EEnv(c.Env)
+		for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_MEMBER", "OVN_DB_IPS", "OVN_START_MODE", "OVN_NB_CID", "OVN_SB_CID", "OVN_NB_SID", "OVN_SB_SID", "OVN_STORAGE_ID", "LOCAL_SERVICE_IP"} {
+			g.Expect(env).NotTo(gomega.HaveKey(key))
+		}
+		ips := strings.Split(env["NODE_IPS"], ",")
+		if len(services) == 1 {
+			g.Expect(ips).To(gomega.Equal([]string{local}))
+			continue
+		}
+		switch name {
+		case "ovn-central":
+			want := append([]string(nil), services...)
+			want[slot] = local
+			g.Expect(ips).To(gomega.Equal(want))
+		case "ovn-northd":
+			g.Expect(ips).To(gomega.Equal(services))
+		default:
+			g.Expect(ips).To(gomega.HaveLen(3))
+			g.Expect(ips).To(gomega.ContainElement(local))
+			if peers != nil {
+				g.Expect(ips).To(gomega.ConsistOf(peers))
+				g.Expect(ips[0] != local).To(gomega.Equal(joining))
+			}
+		}
+	}
 }

@@ -1,80 +1,126 @@
 package central
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-var identityReader = rand.Reader
-
-func ensureBootstrapIdentities(p *model.Pass) (bool, error) {
-	bindings := cloneBindings(p.State.Bindings)
-	if len(bindings) == 0 {
-		return false, errors.New("central bindings are not selected")
+// learnNativeBinding is called only for an authorized first start on inspected
+// empty storage. A later native rejoin uses the recorded cluster IDs.
+func learnNativeBinding(ctx context.Context, p *model.Pass, slot int, b model.Binding, move moveState) (model.Binding, bool, error) {
+	if b.NBSID != "" || b.SBSID != "" || b.StorageID == "" {
+		return b, false, fmt.Errorf("slot %d has an incomplete first-start binding", slot)
 	}
-	complete := 0
-	for _, binding := range bindings {
-		fields := []string{binding.NBCID, binding.NBSID, binding.SBCID, binding.SBSID}
-		present := 0
-		for _, value := range fields {
-			if strings.TrimSpace(value) != "" {
-				present++
-			}
-		}
-		if present == len(fields) {
-			complete++
+	seed := b.Mode == "seed" && slot == 0 && p.State.Applied == nil
+	if seed && (b.NBCID != "" || b.SBCID != "") ||
+		!seed && (b.Mode != "join" || !validIdentity(b.NBCID) || !validIdentity(b.SBCID)) {
+		return b, false, fmt.Errorf("slot %d has invalid initial cluster IDs", slot)
+	}
+	o := p.Observations[slot]
+	if !o.Ready || o.PodUID == "" || !podMatchesBinding(p, slot, b) {
+		return b, false, nil
+	}
+	if !sameStorageID(o.StorageID, b.StorageID) {
+		return b, false, fmt.Errorf("slot %d first-start storage changed", slot)
+	}
+	if seed {
+		b.NBCID, b.SBCID = o.NB.CID, o.SB.CID
+	}
+	b.NBSID, b.SBSID = o.NB.SID, o.SB.SID
+	if err := validateBindingIdentities([]model.Binding{b}); err != nil {
+		return b, false, err
+	}
+	if problem := identityProblem(p, slot, b); problem != "" {
+		return b, false, errors.New(problem)
+	}
+	used := identityUniverse(p.State.Bindings, move)
+	if used[strings.ToLower(b.NBSID)] || used[strings.ToLower(b.SBSID)] {
+		return b, false, fmt.Errorf("slot %d reused a Raft identity", slot)
+	}
+	if !databaseHealthy(o.NB, b.NBCID, b.NBSID, b.Address) ||
+		!databaseHealthy(o.SB, b.SBCID, b.SBSID, b.Address) {
+		return b, false, nil
+	}
+	if err := verifyBindingNode(ctx, p, b); err != nil {
+		return b, false, err
+	}
+	return b, true, nil
+}
+
+// RefreshRejoinedMember records a completed in-place rejoin by the official
+// entrypoint. Keep the original binding for the normal identity checks until
+// both Raft groups agree on all three voters. Only commit publishes it.
+func RefreshRejoinedMember(ctx context.Context, p *model.Pass) error {
+	bindings := p.State.Bindings
+	if !p.Managed || len(bindings) != 3 || len(p.State.Move) != 0 ||
+		p.State.Applied == nil && p.State.Adoption["transferStarted"] != true {
+		return nil
+	}
+	for slot, b := range bindings {
+		o := p.Observations[slot]
+		if sameUUID(b.NBSID, o.NB.SID) && sameUUID(b.SBSID, o.SB.SID) {
 			continue
 		}
-		if present != 0 {
-			return false, errors.New("central bootstrap identities are incomplete; verify the recorded journal before continuing")
+		if o.NB.SID == "" || o.SB.SID == "" || !distinctMembers(bindings) {
+			return nil
 		}
-	}
-	if complete == len(bindings) {
-		if err := validateBindingIdentities(bindings); err != nil {
-			return false, err
+		used := identityUniverse(bindings, moveState{})
+		if !sameUUID(b.NBSID, o.NB.SID) && used[strings.ToLower(o.NB.SID)] ||
+			!sameUUID(b.SBSID, o.SB.SID) && used[strings.ToLower(o.SB.SID)] {
+			return nil
 		}
-		return false, nil
+		// Propose one slot only. The other two must match their recorded
+		// identities in both the local observations and every voter list.
+		candidate := cloneBindings(bindings)
+		candidate[slot].NBSID, candidate[slot].SBSID = o.NB.SID, o.SB.SID
+		if validateBindingIdentities(candidate) != nil || !health.RaftGroupsConverged(p, candidate) {
+			return nil
+		}
+		for _, binding := range candidate {
+			if err := verifyBindingNode(ctx, p, binding); err != nil {
+				return err
+			}
+		}
+		setBindings(p, candidate)
+		return nil
 	}
-	if complete != 0 {
-		return false, errors.New("central bootstrap identities are incomplete across slots; verify the recorded journal before continuing")
-	}
+	return nil
+}
 
-	used := make(map[string]bool, len(bindings)*4)
-	nbCID, err := newIdentity(used)
-	if err != nil {
-		return false, err
+// A recreated Node may have the same name, address and device number.
+func verifyBindingNode(ctx context.Context, p *model.Pass, b model.Binding) error {
+	node := &corev1.Node{}
+	if err := p.Client.Get(ctx, client.ObjectKey{Name: b.Node}, node); err != nil {
+		return fmt.Errorf("read bound Node %s: %w", b.Node, err)
 	}
-	sbCID, err := newIdentity(used)
-	if err != nil {
-		return false, err
+	if b.NodeUID == "" || node.UID != b.NodeUID {
+		return fmt.Errorf("bound Node %s UID changed from %s to %s", b.Node, b.NodeUID, node.UID)
 	}
-	for i := range bindings {
-		nbSID, err := newIdentity(used)
-		if err != nil {
-			return false, err
+	for _, a := range node.Status.Addresses {
+		if a.Type == corev1.NodeInternalIP && sameAddress(a.Address, b.Address) {
+			return nil
 		}
-		sbSID, err := newIdentity(used)
-		if err != nil {
-			return false, err
-		}
-		bindings[i].NBCID = nbCID
-		bindings[i].SBCID = sbCID
-		bindings[i].NBSID = nbSID
-		bindings[i].SBSID = sbSID
 	}
-	setBindings(p, bindings)
-	return true, nil
+	return fmt.Errorf("bound Node %s no longer has InternalIP %s", b.Node, b.Address)
 }
 
 func validateBindingIdentities(bindings []model.Binding) error {
 	if len(bindings) == 0 {
 		return errors.New("central bindings are not selected")
+	}
+	if model.Standalone(bindings) {
+		if bindings[0].HasRaftIDs() {
+			return errors.New("standalone Central cannot have Raft identities")
+		}
+		return nil
 	}
 	nbCID, sbCID := "", ""
 	nbSIDs := make(map[string]bool, len(bindings))
@@ -121,15 +167,6 @@ func validateBindingIdentities(bindings []model.Binding) error {
 	return nil
 }
 
-func allocateReplacementSID(used map[string]bool, extra ...string) (string, error) {
-	for _, value := range extra {
-		if value = strings.TrimSpace(value); value != "" {
-			used[strings.ToLower(value)] = true
-		}
-	}
-	return newIdentity(used)
-}
-
 func identityUniverse(bindings []model.Binding, move moveState) map[string]bool {
 	used := make(map[string]bool, len(bindings)*4+len(move.RetiredNBSIDs)+len(move.RetiredSBSIDs)+2)
 	for _, binding := range bindings {
@@ -152,33 +189,6 @@ func identityUniverse(bindings []model.Binding, move moveState) map[string]bool 
 		used[strings.ToLower(move.Southbound.OldServerID)] = true
 	}
 	return used
-}
-
-func newIdentity(used map[string]bool) (string, error) {
-	for range 32 {
-		value, err := newUUID()
-		if err != nil {
-			return "", err
-		}
-		key := strings.ToLower(value)
-		if !used[key] {
-			used[key] = true
-			return value, nil
-		}
-	}
-	return "", errors.New("could not allocate a unique central database identity")
-}
-
-func newUUID() (string, error) {
-	data := make([]byte, 16)
-	if _, err := io.ReadFull(identityReader, data); err != nil {
-		return "", fmt.Errorf("generate central database identity: %w", err)
-	}
-	data[6] = data[6]&0x0f | 0x40
-	data[8] = data[8]&0x3f | 0x80
-	encoded := make([]byte, 32)
-	hex.Encode(encoded, data)
-	return fmt.Sprintf("%s-%s-%s-%s-%s", encoded[0:8], encoded[8:12], encoded[12:16], encoded[16:20], encoded[20:32]), nil
 }
 
 func validIdentity(value string) bool {

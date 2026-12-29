@@ -18,11 +18,17 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/central"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 	"github.com/kubeovn/kube-ovn-operator/pkg/render"
 )
 
 var renderCentral = render.Central
+
+var (
+	errProcessRunning = errors.New("waiting for the previous Central database processes to exit")
+	errOVSRollout     = errors.New("waiting for host inspection during the OVS rollout")
+)
 
 const (
 	helmReleaseNameAnnotation      = "meta.helm.sh/release-name"
@@ -33,7 +39,15 @@ const (
 // Migrate advances the restartable Helm-to-PerMember conversion. Every stage
 // verifies live state and persists its intent before an external write.
 func Migrate(ctx context.Context, p *model.Pass) (result model.Result, err error) {
-	defer func() { synchronizeRecoveryResult(p, &result) }()
+	defer func() {
+		if errors.Is(err, errProcessRunning) {
+			result, err = waitResult("WaitingForProcessExit", err.Error()), nil
+		}
+		if errors.Is(err, errOVSRollout) {
+			result, err = waitResult("WaitingForHostInspection", err.Error()), nil
+		}
+		synchronizeRecoveryResult(p, &result)
+	}()
 	if !hasImportEvidence(p) {
 		return recoveryFailure(p, errors.New("adoption migration has no verified Helm import")), nil
 	}
@@ -41,6 +55,9 @@ func Migrate(ctx context.Context, p *model.Pass) (result model.Result, err error
 		return recoveryFailure(p, errors.New("adoption migration requires configImport.phase=Succeeded")), nil
 	}
 	if err := prepareMigrationPass(p); err != nil {
+		return recoveryFailure(p, err), nil
+	}
+	if err := central.RefreshRejoinedMember(ctx, p); err != nil {
 		return recoveryFailure(p, err), nil
 	}
 	if res, err := recordObservedBindings(ctx, p); err != nil {
@@ -185,6 +202,9 @@ func recordObservedBindings(ctx context.Context, p *model.Pass) (model.Result, e
 }
 
 func recordBindingIdentity(binding *model.Binding, observation model.Observation, slot string, addresses []string) (bool, error) {
+	if observation.StorageID != "" && observation.Standalone != binding.Standalone {
+		return false, fmt.Errorf("%s database storage model changed during adoption", slot)
+	}
 	changed := false
 	fill := func(target *string, observed, field string, foldsCase bool) error {
 		if observed == "" {
@@ -325,7 +345,7 @@ func applyPending(ctx context.Context, p *model.Pass) (model.Result, error) {
 		phase:      phaseApplyingComponents,
 		checkpoint: checkpointComponentsReady,
 		reason:     "ComponentsApplied",
-		message:    "Applied non-Central resources and verified source Central voters before the first reduction",
+		message:    "Applied non-Central resources and verified the source Central databases before the first reduction",
 	})
 	if err := p.Writer.Save(ctx); err != nil {
 		return model.Result{}, err
@@ -598,15 +618,11 @@ func departurePending(ctx context.Context, p *model.Pass) (model.Result, error) 
 	if present {
 		return waitResult("WaitingForDeparture", fmt.Sprintf("source Pod still occupies %s", slot)), nil
 	}
-	host, err := inspectHost(ctx, p, p.State.Bindings[index])
-	if err != nil {
+	if err := checkDedicatedRestart(ctx, p, index); err != nil {
+		if needsRecovery(err) {
+			return recoveryFailure(p, err), nil
+		}
 		return model.Result{}, err
-	}
-	if !host.Idle {
-		return waitResult("WaitingForProcessExit", fmt.Sprintf("waiting for the old %s database processes to exit", slot)), nil
-	}
-	if host.StorageID != "" && p.State.Bindings[index].StorageID != "" && host.StorageID != p.State.Bindings[index].StorageID {
-		return recoveryFailure(p, fmt.Errorf("storage identity changed for %s: %s", slot, host.StorageID)), nil
 	}
 	uid, err := dedicatedDeploymentUID(ctx, p, index)
 	if err != nil {
@@ -643,18 +659,7 @@ func startPending(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if err != nil && !apierrors.IsNotFound(err) {
 		return model.Result{}, err
 	}
-	if replicas == 0 {
-		host, err := inspectHost(ctx, p, p.State.Bindings[index])
-		if err != nil {
-			return model.Result{}, err
-		}
-		if !host.Idle {
-			return waitResult("WaitingForProcessExit", fmt.Sprintf("waiting before starting %s", slot)), nil
-		}
-		if host.StorageID != "" && p.State.Bindings[index].StorageID != "" && host.StorageID != p.State.Bindings[index].StorageID {
-			return recoveryFailure(p, fmt.Errorf("storage identity changed for %s", slot)), nil
-		}
-	} else if replicas > 1 {
+	if replicas > 1 {
 		return recoveryFailure(p, fmt.Errorf("dedicated %s has %d replicas before verification", model.CentralName(index), replicas)), nil
 	}
 	live, changed, err := ensureCentralDeployment(ctx, p, index, 1)
@@ -952,6 +957,11 @@ func ensureStagedDeploymentCounts(ctx context.Context, p *model.Pass) (model.Res
 		if deploymentReplicaCount(live) == desired {
 			continue
 		}
+		if desired == 1 && deploymentReplicaCount(live) == 0 {
+			if err := checkDedicatedRestart(ctx, p, slot); err != nil {
+				return model.Result{}, err
+			}
+		}
 		update := live.DeepCopy()
 		update.Spec.Replicas = pointer(desired)
 		changed, err := p.Writer.Ensure(ctx, update)
@@ -1014,6 +1024,11 @@ func ensureCentralDeployment(ctx context.Context, p *model.Pass, slot int, repli
 		return nil, false, err
 	}
 	name := model.CentralName(slot)
+	if replicas == 1 && (!found || deploymentReplicaCount(live) == 0) {
+		if err := checkDedicatedRestart(ctx, p, slot); err != nil {
+			return nil, false, err
+		}
+	}
 
 	input := p.RenderInput
 	input.Config = p.Config
@@ -1132,15 +1147,27 @@ func inventoryUID(p *model.Pass, kind, namespace, name string) types.UID {
 	return p.State.Inventory[model.Key(kind, namespace, name)].UID
 }
 
-func inspectHost(ctx context.Context, p *model.Pass, binding model.Binding) (model.Host, error) {
-	if p.DB == nil {
-		return model.Host{}, errors.New("database inspection client is unavailable")
+func checkDedicatedRestart(ctx context.Context, p *model.Pass, slot int) error {
+	ready, err := central.CheckRestart(ctx, p, p.State.Bindings[slot])
+	// The old Helm OVS Pod may lack the read-only storage mount while its
+	// replacement is starting. Keep the vacant slot until inspection succeeds.
+	if errors.Is(err, central.ErrHostInspection) {
+		var ovs appsv1.DaemonSet
+		key := client.ObjectKey{Namespace: p.Namespace, Name: "ovs-ovn"}
+		if getErr := p.Client.Get(ctx, key, &ovs); getErr != nil && !apierrors.IsNotFound(getErr) {
+			return fmt.Errorf("checking OVS rollout after %w: %w", err, getErr)
+		}
+		if ovs.Spec.UpdateStrategy.Type == appsv1.RollingUpdateDaemonSetStrategyType && !daemonSetReady(&ovs) {
+			return fmt.Errorf("%w: %w", errOVSRollout, err)
+		}
 	}
-	host, err := p.DB.Inspect(ctx, p.Namespace, binding)
 	if err != nil {
-		return model.Host{}, fmt.Errorf("inspect Central host %s: %w", binding.Node, err)
+		return recoveryRequiredError{err}
 	}
-	return host, nil
+	if !ready {
+		return fmt.Errorf("%s: %w", model.SlotName(slot), errProcessRunning)
+	}
+	return nil
 }
 
 func transferSourceMetadata(ctx context.Context, p *model.Pass) (model.Result, error) {

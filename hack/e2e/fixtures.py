@@ -19,7 +19,8 @@ def cidrs(value):
 def main():
     family = env["E2E_IP_FAMILY"]
     pods, services = env["KIND_POD_CIDR"], env["KIND_SERVICE_CIDR"]
-    selector = {"kube-ovn/role": "master"}
+    # Exercise explicit {} on hosts without the default role label.
+    selector = {} if env["KIND_SUITE"] in ("install", "replace", "single") else {"kube-ovn/role": "master"}
     nodes = [{"role": "worker" if i else "control-plane", "labels": dict(selector, type="kind")}
              for i in range(int(env["KIND_NODES"]))]
     write("kind.json", {

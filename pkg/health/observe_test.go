@@ -112,6 +112,49 @@ func memberCondition(t *testing.T, p *model.Pass, slot int, conditionType string
 	return nil
 }
 
+func TestUnverifiedCentralModeIsNotPublished(t *testing.T) {
+	p, _, _ := centralFixture(1)
+	p.State.Applied = nil
+	p.Bindings[0].Standalone = true
+	projectCentralStatus(p, p.Bindings)
+	if mode := asMap(p.Status["central"])["mode"]; mode != nil {
+		t.Fatalf("published a mode before the first database observation: %v", mode)
+	}
+}
+
+func TestObserveStandaloneDatabases(t *testing.T) {
+	p, probe, targets := centralFixture(1)
+	b := &p.Bindings[0]
+	b.Standalone = true
+	b.NBCID, b.NBSID, b.SBCID, b.SBSID = "", "", "", ""
+	p.State.Applied.Bindings[0] = *b
+	for uid, sample := range probe.samples {
+		sample.Standalone = true
+		sample.NB, sample.SB = model.Database{Connected: true}, model.Database{Connected: true}
+		probe.samples[uid] = sample
+	}
+	observe(t, p)
+	if got := evaluate(t, p, targets...); !got.Done {
+		t.Fatal(got)
+	}
+	c, m := asMap(p.Status["central"]), memberStatus(p, 0)
+	if c["mode"] != "Standalone" || c["northboundHealthyMembers"] != int64(1) || c["southboundHealthyMembers"] != int64(1) ||
+		c["northboundLeader"] != nil || c["southboundLeader"] != nil || m["northbound"] != nil || m["southbound"] != nil || m["phase"] != "Ready" {
+		t.Fatalf("unexpected standalone status: %+v %+v", c, m)
+	}
+	uid := p.Pods[0].UID
+	sample := probe.samples[uid]
+	sample.SB.Connected, sample.Ready = false, false
+	probe.samples[uid] = sample
+	observe(t, p)
+	c = asMap(p.Status["central"])
+	if got := evaluate(t, p, targets...); got.Done || got.Reason == "CentralQuorumLost" ||
+		c["northboundHealthyMembers"] != int64(1) || c["southboundHealthyMembers"] != int64(0) ||
+		memberCondition(t, p, 0, "SouthboundReady")["status"] != "False" {
+		t.Fatalf("unexpected SB failure status: %+v %+v", c, got)
+	}
+}
+
 func TestObserveCentralAndReevaluate(t *testing.T) {
 	p, probe, targets := centralFixture(3)
 	observe(t, p)

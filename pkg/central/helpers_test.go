@@ -31,25 +31,6 @@ const (
 	testNamespace       = "kube-system"
 )
 
-type sequenceReader struct {
-	next byte
-}
-
-func (r *sequenceReader) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = r.next
-		r.next++
-	}
-	return len(p), nil
-}
-
-func deterministicIdentities(t *testing.T) {
-	t.Helper()
-	original := identityReader
-	identityReader = &sequenceReader{next: 1}
-	t.Cleanup(func() { identityReader = original })
-}
-
 type memoryWriter struct {
 	t           *testing.T
 	client      client.Client
@@ -157,7 +138,7 @@ func (d *stubDB) Inspect(_ context.Context, _ string, binding model.Binding) (mo
 	if host, ok := d.hosts[binding.Node]; ok {
 		return host, nil
 	}
-	return model.Host{StorageID: "storage-" + binding.Node, Clean: true, Idle: true}, nil
+	return model.Host{StorageID: "storage-" + binding.Node, Clean: binding.StorageID == "", Idle: true}, nil
 }
 
 func (d *stubDB) Remove(_ context.Context, _ *corev1.Pod, database, cid, sid string) error {
@@ -202,7 +183,6 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 
 func newFixture(t *testing.T, nodes []string, withApplied bool) *fixture {
 	t.Helper()
-	deterministicIdentities(t)
 	scheme := newTestScheme(t)
 	installation := model.Installation()
 	installation.SetName(model.Name)
@@ -309,7 +289,6 @@ func (f *fixture) installDeployments() {
 
 func newFreshFixture(t *testing.T, nodeNames []string, replicas int64) *fixture {
 	t.Helper()
-	deterministicIdentities(t)
 	scheme := newTestScheme(t)
 	installation := model.Installation()
 	installation.SetName(model.Name)
@@ -343,6 +322,9 @@ func newFreshFixture(t *testing.T, nodeNames []string, replicas int64) *fixture 
 	state.Bindings = cloneBindings(bindings)
 	writer := &memoryWriter{t: t, client: c, state: state}
 	db := newStubDB()
+	for _, node := range nodeNames {
+		db.hosts[node] = model.Host{StorageID: "storage-" + node, Clean: true, Idle: true}
+	}
 	db.events = &writer.events
 	p := testPass(c, installation, writer, db, state, memberMap, bindings)
 	p.Config = cfg

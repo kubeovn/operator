@@ -70,9 +70,9 @@ func (s *schema) copy(path string, raw any) (any, error) {
 				return nil, fmt.Errorf("%s.%s is an unknown field", path, k)
 			}
 			value := src[k]
-			// Nil optional lists are omitted by the API. An explicit [] must
-			// survive so a component can opt out of the shared tolerations.
-			if field.kind == reflect.Slice && isNil(value) {
+			// The API drops null selectors and lists. Keep {} and [] so a
+			// component can explicitly opt out of shared settings.
+			if (field.kind == reflect.Slice || field.kind == reflect.Map && k == "nodeSelector") && isNil(value) {
 				continue
 			}
 			copied, err := field.copy(path+"."+k, value)

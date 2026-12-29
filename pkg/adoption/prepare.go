@@ -256,7 +256,12 @@ func observeImportedBindings(
 			return fmt.Errorf("database observation for %s points to Pod UID %s instead of %s", slot, observation.PodUID, pod.UID)
 		}
 		observation.PodUID = pod.UID
-		if observation.NB.CID == "" || observation.NB.SID == "" || observation.SB.CID == "" || observation.SB.SID == "" {
+		if observation.Standalone {
+			if len(bindings) != 1 || binding.HasRaftIDs() {
+				return fmt.Errorf("standalone database on %s conflicts with the Raft topology", slot)
+			}
+			binding.Standalone = true
+		} else if observation.NB.CID == "" || observation.NB.SID == "" || observation.SB.CID == "" || observation.SB.SID == "" {
 			return fmt.Errorf("database observation for %s is missing NB or SB cluster/server identity", slot)
 		}
 		if observation.StorageID == "" {

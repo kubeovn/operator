@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -71,6 +72,36 @@ func TestManagedSerialTemplateUpdatesKeepOneActiveSlot(t *testing.T) {
 	}
 }
 
+func TestManagedRolloutAdvancesPastReorderedEnvironment(t *testing.T) {
+	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
+	first := liveCentralDeployment(t, f.pass, 0)
+	container := &first.Spec.Template.Spec.Containers[0]
+	i := slices.IndexFunc(container.Env, func(v corev1.EnvVar) bool { return v.Name == "OVN_CENTRAL_COMPONENT" })
+	if i < 0 || i == len(container.Env)-1 {
+		t.Fatal("expected a component variable before the existing Central environment")
+	}
+	component := container.Env[i]
+	container.Env = append(slices.Delete(container.Env, i, i+1), component)
+	if err := f.client.Update(t.Context(), first); err != nil {
+		t.Fatal(err)
+	}
+	mutateDeploymentImage(t, f, 1, "registry/previous:v1")
+	mustReconcile(t, f.pass)
+	if got := f.savedState().ActiveSlot; got != model.SlotName(1) {
+		t.Fatalf("active slot = %q, want central-1 after a name-based environment merge", got)
+	}
+	desired, err := desiredDeployment(f.pass, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first = liveCentralDeployment(t, f.pass, 0)
+	env := first.Spec.Template.Spec.Containers[0].Env
+	env[len(env)-1].Value = "wrong"
+	if update, err := deploymentNeedsUpdate(f.pass, 0, desired, first); err != nil || !update {
+		t.Fatalf("changed component value must trigger a repair: update=%t err=%v", update, err)
+	}
+}
+
 func TestManagedOneUnhealthyMemberPreemptsTemplateUpdate(t *testing.T) {
 	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
 	mutateDeploymentImage(t, f, 0, "registry/drifted:v1")
@@ -120,6 +151,7 @@ func TestManagedMultipleUnhealthyMembersPreserveHealthyVoters(t *testing.T) {
 func TestManagedMissingDeploymentRestoresOriginalStorageAndIdentities(t *testing.T) {
 	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
 	original := f.pass.State.Bindings[1]
+	f.db.hosts[original.Node] = model.Host{StorageID: original.StorageID, Idle: true}
 	f.pass.State.Bindings[1].Mode = "join"
 	f.pass.State.Applied.Bindings[1].Mode = "join"
 	f.deleteDeployment(1)
@@ -138,10 +170,7 @@ func TestManagedMissingDeploymentRestoresOriginalStorageAndIdentities(t *testing
 	if deployment == nil || deploymentReplicas(deployment) != 1 {
 		t.Fatalf("restored Deployment = %#v", deployment)
 	}
-	env := deploymentEnvironment(t, deployment)
-	if env["OVN_START_MODE"] != "restart" || env["OVN_NB_SID"] != original.NBSID || env["OVN_SB_SID"] != original.SBSID {
-		t.Fatalf("restored env = %#v", env)
-	}
+	assertDeploymentBinding(t, deployment, restored, 1)
 	assertFirstEffectAfterSave(t, f.writer.events)
 }
 

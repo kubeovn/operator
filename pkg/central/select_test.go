@@ -42,6 +42,39 @@ func TestSelectDefaultThreeSortedAndIgnoresReadiness(t *testing.T) {
 	}
 }
 
+func TestCentralSelectorForPlacementAndReplacement(t *testing.T) {
+	f, _ := startReplacement(t)
+	candidate := f.nodes["node-d"]
+	delete(candidate.Labels, defaultCentralSelector)
+	if err := f.client.Update(t.Context(), candidate); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		central map[string]any
+		allow   bool
+	}{
+		{"omitted", map[string]any{}, false},
+		{"null", map[string]any{"nodeSelector": nil}, false},
+		{"typed nil", map[string]any{"nodeSelector": map[string]string(nil)}, false},
+		{"empty", map[string]any{"nodeSelector": map[string]any{}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.central["replicas"] = int64(3)
+			f.pass.Config = map[string]any{"central": tc.central}
+			nodes := []corev1.Node{*f.nodes["node-a"], *f.nodes["node-b"], *candidate}
+			_, err := Select(nodes, f.pass.Config)
+			if (err == nil) != tc.allow || err != nil && !strings.Contains(err.Error(), "found 2") {
+				t.Fatalf("fresh placement allow=%v, got %v", tc.allow, err)
+			}
+			_, blocked, err := validateReplacementTarget(t.Context(), f.pass, 0, candidate.Name)
+			if err != nil || (blocked == nil) != tc.allow || blocked != nil && !strings.Contains(blocked.Message, "nodeSelector") {
+				t.Fatalf("replacement allow=%v, got %+v, %v", tc.allow, blocked, err)
+			}
+		})
+	}
+}
+
 func TestSelectExplicitOneAndCustomSelector(t *testing.T) {
 	nodes := []corev1.Node{
 		*testNode("node-b", "192.0.2.12"),

@@ -389,3 +389,20 @@ func TestConfigJSONRoundTripPreservesPresence(t *testing.T) {
 		}
 	}
 }
+
+func TestCentralNodeSelectorRoundTrip(t *testing.T) {
+	for _, selector := range []map[string]string{nil, {}, {"kube-ovn/role": "master"}} {
+		in := Config{Central: &CentralConfig{NodeSelector: selector}, Global: &GlobalConfig{NodeSelector: selector}}
+		data, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out Config
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(out, in) {
+			t.Fatalf("selector %#v changed through %s", selector, data)
+		}
+	}
+}

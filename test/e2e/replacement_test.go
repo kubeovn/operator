@@ -32,7 +32,6 @@ const (
 	replaceE2EControllerName = "kube-ovn-controller"
 	replaceE2EEnvOVNDBIPs    = "OVN_DB_IPS"
 	replaceE2EEnvNodeIPs     = "NODE_IPS"
-	replaceE2EEnvStorageID   = "OVN_STORAGE_ID"
 )
 
 type replaceE2EClientSnapshot struct {
@@ -141,6 +140,10 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 				"waiting for the replacement to reach JoiningNewMember, current stage is %s", replacement.Stage)
 			g.Expect(rank).To(gomega.BeNumerically("<=", replaceE2EStageRank(operatorv1.ReplacementStageCommitting)),
 				"replacement has already reached %s before interruption", replacement.Stage)
+			// Interrupt after both SIDs issued by OVSDB have been recorded,
+			// but before the new placement commits.
+			g.Expect(replacement.Northbound.NewServerID).NotTo(gomega.BeNil())
+			g.Expect(replacement.Southbound.NewServerID).NotTo(gomega.BeNil())
 			midway = *current.DeepCopy()
 		}).WithContext(ctx).WithTimeout(timeout).WithPolling(replaceE2EPoll()).Should(gomega.Succeed())
 
@@ -330,16 +333,9 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 		gomega.Expect(movedAfter.Pod.Spec.NodeName).To(gomega.Equal(targetNodeName))
 		gomega.Expect(centralE2EPodHasAddress(&movedAfter.Pod, targetAddress)).To(gomega.BeTrue())
 
-		storageID, found := replaceE2EPodEnv(&movedAfter.Pod.Spec, replaceE2EEnvStorageID)
-		gomega.Expect(found).To(gomega.BeTrue(), "replacement Central Pod has no %s environment variable", replaceE2EEnvStorageID)
-		gomega.Expect(movedObservation.StorageID).NotTo(gomega.BeEmpty())
-		gomega.Expect(movedObservation.StorageID).To(gomega.Equal(storageID))
-		dbIPs, found := replaceE2EPodEnv(&movedAfter.Pod.Spec, replaceE2EEnvOVNDBIPs)
-		gomega.Expect(found).To(gomega.BeTrue())
-		gomega.Expect(dbIPs).To(gomega.Equal(replaceE2EMemberServiceIPList(afterSlots)))
-		nodeIPs, found := replaceE2EPodEnv(&movedAfter.Pod.Spec, replaceE2EEnvNodeIPs)
-		gomega.Expect(found).To(gomega.BeTrue())
-		gomega.Expect(nodeIPs).To(gomega.Equal(strings.Join(finalNodeIPs, ",")))
+		gomega.Expect(movedObservation.StorageID).To(gomega.Equal(targetStorageID))
+		services := strings.Split(replaceE2EMemberServiceIPList(afterSlots), ",")
+		expectNativeCentral(gomega.Default, &movedAfter.Pod.Spec, services, slot, targetAddress, finalNodeIPs, true)
 
 		for i := range afterSlots {
 			if i == slot {
@@ -475,10 +471,7 @@ func replaceE2ENodeReady(node *corev1.Node) bool {
 
 func replaceE2EExpectNodeSelector(in *operatorv1.KubeOVNInstallation, node *corev1.Node) {
 	ginkgo.GinkgoHelper()
-	if in.Spec.Config == nil || in.Spec.Config.Central == nil {
-		return
-	}
-	for key, want := range in.Spec.Config.Central.NodeSelector {
+	for key, want := range expectedCentralSelector(in) {
 		got, found := node.Labels[key]
 		gomega.Expect(found).To(gomega.BeTrue(), "replacement Node %s does not have selector label %s", node.Name, key)
 		gomega.Expect(got).To(gomega.Equal(want), "replacement Node %s label %s does not match spec.config.central.nodeSelector", node.Name, key)

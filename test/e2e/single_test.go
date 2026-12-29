@@ -14,11 +14,11 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/raft"
 )
 
-var _ = ginkgo.Describe("Single-voter OVN Central safety", ginkgo.Label("single"), ginkgo.Serial, func() {
+var _ = ginkgo.Describe("Single-replica OVN Central safety", ginkgo.Label("single"), ginkgo.Serial, func() {
 	ginkgo.It("should reject a Node move without changing workloads or databases", func(ctx ginkgo.SpecContext) {
 		targetNodeName := requiredEnv(replaceE2ENodeEnv)
 		before := waitReady(ctx)
-		gomega.Expect(centralE2EReplicaCount(before)).To(gomega.Equal(1), "the single suite requires a one-voter Central installation")
+		gomega.Expect(centralE2EReplicaCount(before)).To(gomega.Equal(1), "the single suite requires a single-replica Central installation")
 		namespace := operandNamespace(ctx)
 		beforeSlots := centralE2ELoadSlots(ctx, namespace, 1)
 		dbClient, err := raft.New(f.Config, f.Client)
@@ -56,7 +56,7 @@ var _ = ginkgo.Describe("Single-voter OVN Central safety", ginkgo.Label("single"
 			g.Expect(degraded).NotTo(gomega.BeNil())
 			g.Expect(degraded.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(degraded.Reason).To(gomega.Equal("UnsupportedMemberReplacement"))
-			g.Expect(degraded.Message).To(gomega.ContainSubstring("single-voter Central member replacement is not supported"))
+			g.Expect(degraded.Message).To(gomega.ContainSubstring("single-replica Central member replacement is not supported"))
 			g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: source.Member.Name}, currentMember)).To(gomega.Succeed())
 			g.Expect(currentMember.Status.ObservedGeneration).NotTo(gomega.BeNil())
 			g.Expect(*currentMember.Status.ObservedGeneration).To(gomega.Equal(currentMember.Generation))

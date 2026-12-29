@@ -2,9 +2,11 @@ package adoption
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -17,6 +19,44 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/helmimport"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
+
+func TestSingleMemberAdoptionPreservesObservedModel(t *testing.T) {
+	for _, standalone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("standalone=%v", standalone), func(t *testing.T) {
+			f := newAdoptionFixture(t, 1)
+			bindings := f.helmSource().Bindings
+			b := &bindings[0]
+			b.StorageID, b.NBCID, b.SBCID, b.NBSID, b.SBSID = "", "", "", "", ""
+			useStandalone := standalone
+			f.observeHook = func(_ int, o *model.Observation) {
+				if useStandalone {
+					o.Standalone = true
+					o.NB, o.SB = model.Database{Connected: true}, model.Database{Connected: true}
+				}
+			}
+			observe := func() error {
+				return observeImportedBindings(t.Context(), f.pass, f.shared.UID, testNamespace, bindings)
+			}
+			if err := observe(); err != nil {
+				t.Fatal(err)
+			}
+			if b.Standalone != standalone || b.HasRaftIDs() == standalone || b.StorageID != f.bindings[0].StorageID {
+				t.Fatalf("incorrect imported binding: %+v", b)
+			}
+			f.pass.State.Bindings = bindings
+			if err := verifyMemberDatabase(f.pass.Observations[0], *b); err != nil {
+				t.Fatal(err)
+			}
+			if result, err := verifyVoterGroups(f.pass); err != nil || !result.Done {
+				t.Fatalf("valid source rejected: %+v, %v", result, err)
+			}
+			useStandalone = !standalone
+			if err := observe(); err == nil {
+				t.Fatal("accepted a change of database model after the source was verified")
+			}
+		})
+	}
+}
 
 func TestPrepareImportsConfigurationAndPublishesVerifiedPreview(t *testing.T) {
 	f := newAdoptionFixture(t, 3)
@@ -1120,4 +1160,116 @@ func replaceSourcePod(t *testing.T, f *adoptionFixture, slot int, uid types.UID)
 	f.sourcePods[slot] = replacement
 	f.refresh()
 	return replacement
+}
+
+func TestDedicatedRestartAllowsEmptyBoundStorage(t *testing.T) {
+	f := newAdoptionFixture(t, 3)
+	stubAdoptionFunctions(t)
+	f.installJournal(checkpointVerifyingMember)
+	f.hostHook = func(b model.Binding) model.Host {
+		return model.Host{StorageID: b.StorageID, Idle: true, Clean: true}
+	}
+	live, changed, err := ensureCentralDeployment(t.Context(), f.pass, 0, 1)
+	if err != nil || !changed || live == nil || deploymentReplicaCount(live) != 1 || dedicatedDeploymentCount(t, f.client) != 1 {
+		t.Fatalf("expected a dedicated Deployment on the original disk: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestDepartureWaitsForHostInspectionDuringOVSRollout(t *testing.T) {
+	f := newAdoptionFixture(t, 3)
+	stubAdoptionFunctions(t)
+	f.installJournal(checkpointApplyPending)
+	f.migrateUntil(t, func(p *model.Pass) bool {
+		return currentCheckpoint(p) == checkpointDeparturePending
+	}, 20)
+	ovs := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ovs-ovn", Namespace: testNamespace, Generation: 2},
+		Spec: appsv1.DaemonSetSpec{UpdateStrategy: appsv1.DaemonSetUpdateStrategy{
+			Type: appsv1.RollingUpdateDaemonSetStrategyType,
+		}},
+	}
+	if err := f.client.Create(t.Context(), ovs); err != nil {
+		t.Fatal(err)
+	}
+	inspect := f.db.inspect
+	f.db.inspect = func(context.Context, string, model.Binding) (model.Host, error) {
+		return model.Host{}, errors.New("storage probe /proc/1/root does not exist")
+	}
+	slot := slotIndex(f.pass, adoptString(f.pass, "currentMember"))
+	res, err := runAdoptionStep(t, f)
+	if err != nil || res.Reason != "WaitingForHostInspection" || !strings.Contains(res.Message, "storage probe") || res.After <= 0 {
+		t.Fatalf("temporary inspection failure: %+v, %v", res, err)
+	}
+	if currentCheckpoint(f.pass) != checkpointDeparturePending || f.sharedReplicas() != 2 || deploymentReplicaCount(f.dedicatedDeployment(slot)) != 0 {
+		t.Fatal("inspection failure advanced the transfer")
+	}
+	ovs.Status = appsv1.DaemonSetStatus{
+		ObservedGeneration: ovs.Generation, DesiredNumberScheduled: 3, UpdatedNumberScheduled: 3,
+		NumberReady: 3, NumberAvailable: 3,
+	}
+	if err := f.client.Status().Update(t.Context(), ovs); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := runAdoptionStep(t, f); err != nil || res.Reason != "RecoveryRequired" {
+		t.Fatalf("inspection still unavailable after rollout: %+v, %v", res, err)
+	}
+	ovs.Status.UpdatedNumberScheduled = 2
+	if err := f.client.Status().Update(t.Context(), ovs); err != nil {
+		t.Fatal(err)
+	}
+	f.db.inspect = inspect
+	f.hostHook = func(model.Binding) model.Host { return model.Host{StorageID: "other", Idle: true} }
+	if res, err := runAdoptionStep(t, f); err != nil || res.Reason != "RecoveryRequired" {
+		t.Fatalf("disk mismatch during rollout: %+v, %v", res, err)
+	}
+	f.hostHook = nil
+	if res, err := runAdoptionStep(t, f); err != nil || currentCheckpoint(f.pass) != checkpointStartPending {
+		t.Fatalf("successful inspection did not resume the transfer: %+v, %v", res, err)
+	}
+}
+
+func TestCompletedMemberReactivationChecksStorage(t *testing.T) {
+	f := newAdoptionFixture(t, 3)
+	stubAdoptionFunctions(t)
+	f.installJournal(checkpointApplyPending)
+	f.migrateUntil(t, func(p *model.Pass) bool {
+		return currentCheckpoint(p) == checkpointComponentsReady && len(completedMembers(p)) == 1
+	}, 30)
+
+	slot := slotIndex(f.pass, completedMembers(f.pass)[0])
+	deployment := f.dedicatedDeployment(slot)
+	deployment.Spec.Replicas = int32Pointer(0)
+	if err := f.client.Update(t.Context(), deployment); err != nil {
+		t.Fatal(err)
+	}
+	f.settle()
+	f.writer.ensureCalls = nil
+	for _, tc := range []struct {
+		idle          bool
+		differentDisk bool
+		want          string
+	}{
+		{false, false, "WaitingForProcessExit"},
+		{true, true, "RecoveryRequired"},
+	} {
+		f.hostHook = func(b model.Binding) model.Host {
+			if tc.differentDisk {
+				return model.Host{StorageID: "other", Idle: tc.idle}
+			}
+			return model.Host{StorageID: b.StorageID, Idle: tc.idle}
+		}
+		result, err := Migrate(t.Context(), f.pass)
+		if err != nil || result.Reason != tc.want {
+			t.Fatalf("wanted %s, got %+v, %v", tc.want, result, err)
+		}
+		if len(f.writer.ensureCalls) != 0 || deploymentReplicaCount(f.dedicatedDeployment(slot)) != 0 || f.sharedReplicas() != 2 {
+			t.Fatalf("changed replica targets while blocked by %s", tc.want)
+		}
+	}
+	f.hostHook = func(b model.Binding) model.Host {
+		return model.Host{StorageID: b.StorageID, Idle: true, Clean: true}
+	}
+	if res, err := Migrate(t.Context(), f.pass); err != nil || deploymentReplicaCount(f.dedicatedDeployment(slot)) != 1 || f.sharedReplicas() != 2 {
+		t.Fatalf("failed to restore the verified member before the next reduction: %+v, %v", res, err)
+	}
 }

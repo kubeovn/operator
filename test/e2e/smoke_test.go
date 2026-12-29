@@ -147,12 +147,11 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 	central := current.Status.Central
 	g.Expect(central).NotTo(gomega.BeNil(), "Installation status.central must be present")
 	g.Expect(central.Mode).NotTo(gomega.BeNil())
-	g.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeCluster))
 	g.Expect(central.Layout).NotTo(gomega.BeNil())
 	g.Expect(*central.Layout).To(gomega.Equal(operatorv1.CentralLayoutPerMember))
 	g.Expect(central.Replicas).NotTo(gomega.BeNil())
 	replicas := int(*central.Replicas)
-	g.Expect([]int{1, 3}).To(gomega.ContainElement(replicas), "Central supports one or three voters, got %d", replicas)
+	g.Expect(replicas).To(gomega.BeElementOf(1, 3))
 	g.Expect(central.TopologyRevision).NotTo(gomega.BeNil())
 	g.Expect(*central.TopologyRevision).To(gomega.BeNumerically(">=", 1))
 	g.Expect(central.NodeIPs).To(gomega.HaveLen(replicas))
@@ -161,6 +160,13 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 	g.Expect(reconciliation.Applied).NotTo(gomega.BeNil())
 	g.Expect(reconciliation.Applied.TopologyRevision).To(gomega.Equal(*central.TopologyRevision))
 	g.Expect(reconciliation.Applied.Bindings).To(gomega.HaveLen(replicas))
+	standalone := reconciliation.Applied.Bindings[0].Standalone
+	if standalone {
+		g.Expect(replicas).To(gomega.Equal(1))
+		g.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeStandalone))
+	} else {
+		g.Expect(*central.Mode).To(gomega.Equal(operatorv1.CentralStatusModeCluster))
+	}
 
 	seenIPs := make(map[string]bool, replicas)
 	canonicalNodeIPs := make([]string, replicas)
@@ -226,10 +232,10 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 		g.Expect(binding.StorageID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d storageID", slot)
 		g.Expect(member.Status.Storage).NotTo(gomega.BeNil(), "OVNCentralMember/%s status.storage", name)
 		g.Expect(binding.StoragePath).To(gomega.Equal(member.Status.Storage.Path), "status.reconciliation binding %d storagePath", slot)
-		g.Expect(binding.NBCID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d nbCID", slot)
-		g.Expect(binding.NBSID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d nbSID", slot)
-		g.Expect(binding.SBCID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d sbCID", slot)
-		g.Expect(binding.SBSID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d sbSID", slot)
+		g.Expect(binding.Standalone).To(gomega.Equal(standalone))
+		for _, id := range []string{binding.NBCID, binding.NBSID, binding.SBCID, binding.SBSID} {
+			g.Expect(id == "").To(gomega.Equal(standalone), "unexpected Raft identity for slot %d", slot)
+		}
 
 		node := &corev1.Node{}
 		g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: member.Spec.NodeName}, node)).To(gomega.Succeed())
@@ -267,6 +273,15 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 		g.Expect(pod.Spec.NodeName).To(gomega.Equal(member.Spec.NodeName), "Pod/%s placement", pod.Name)
 		g.Expect(smokePodHasAddress(&pod, address)).To(gomega.BeTrue(), "Pod/%s must expose Central address %s", pod.Name, address)
 
+		slots[slot] = pod
+		for _, condition := range []string{"StorageReady", "NorthboundReady", "SouthboundReady"} {
+			smokeExpectCondition(g, "OVNCentralMember/"+name, member.Status.Conditions, condition, metav1.ConditionTrue)
+		}
+		if standalone {
+			g.Expect(member.Status.Northbound).To(gomega.BeNil())
+			g.Expect(member.Status.Southbound).To(gomega.BeNil())
+			continue
+		}
 		g.Expect(member.Status.Northbound).NotTo(gomega.BeNil(), "OVNCentralMember/%s status.northbound", name)
 		g.Expect(member.Status.Southbound).NotTo(gomega.BeNil(), "OVNCentralMember/%s status.southbound", name)
 		nb := member.Status.Northbound
@@ -296,19 +311,20 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 		if sb.Role == operatorv1.DatabaseRoleLeader {
 			sbLeaders = append(sbLeaders, slot)
 		}
-
-		slots[slot] = pod
 	}
 
+	g.Expect(central.NorthboundHealthyMembers).To(gomega.HaveValue(gomega.Equal(int32(replicas))))
+	g.Expect(central.SouthboundHealthyMembers).To(gomega.HaveValue(gomega.Equal(int32(replicas))))
+	if standalone {
+		g.Expect(central.NorthboundLeader).To(gomega.BeNil())
+		g.Expect(central.SouthboundLeader).To(gomega.BeNil())
+		return slots
+	}
 	g.Expect(nbClusterIDs).To(gomega.HaveLen(1), "all Central members must share one Northbound cluster identity")
 	g.Expect(sbClusterIDs).To(gomega.HaveLen(1), "all Central members must share one Southbound cluster identity")
 	g.Expect(nbLeaders).To(gomega.HaveLen(1), "Northbound must have exactly one leader")
 	g.Expect(sbLeaders).To(gomega.HaveLen(1), "Southbound must have exactly one leader")
 
-	g.Expect(central.NorthboundHealthyMembers).NotTo(gomega.BeNil())
-	g.Expect(*central.NorthboundHealthyMembers).To(gomega.Equal(int32(replicas)))
-	g.Expect(central.SouthboundHealthyMembers).NotTo(gomega.BeNil())
-	g.Expect(*central.SouthboundHealthyMembers).To(gomega.Equal(int32(replicas)))
 	g.Expect(central.NorthboundLeader).NotTo(gomega.BeNil())
 	g.Expect(*central.NorthboundLeader).To(gomega.Equal(slots[nbLeaders[0]].Name))
 	g.Expect(central.SouthboundLeader).NotTo(gomega.BeNil())

@@ -639,6 +639,17 @@ type templateMatcher struct {
 	spec                map[string]any
 }
 
+// PodTemplateMatches checks the managed fields using the same list semantics
+// as rollout health checks. A merge can append a new variable to an existing
+// container even when the rendered template places it earlier in the list.
+func PodTemplateMatches(target, live *corev1.PodTemplateSpec) (bool, error) {
+	matcher, err := newTemplateMatcher(target)
+	if err != nil {
+		return false, err
+	}
+	return matcher.matches(live.Labels, live.Annotations, &live.Spec)
+}
+
 func newTemplateMatcher(template *corev1.PodTemplateSpec) (templateMatcher, error) {
 	spec, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&template.Spec)
 	if err != nil {

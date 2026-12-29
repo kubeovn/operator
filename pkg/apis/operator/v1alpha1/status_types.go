@@ -216,6 +216,7 @@ type MemberBinding struct {
 	SBSID       string    `json:"sbSID,omitempty"`
 	StartupIPs  []string  `json:"startupIPs"`
 	Mode        string    `json:"mode,omitempty"`
+	Standalone  bool      `json:"standalone,omitempty"`
 }
 
 func (in MemberBinding) MarshalJSON() ([]byte, error) {

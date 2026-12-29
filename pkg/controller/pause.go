@@ -127,7 +127,7 @@ func observePause(ctx context.Context, p *model.Pass) (model.Result, bool, error
 	// ActiveSlot is written before the Deployment update. Clear it only when
 	// the recorded workload, Pod and both original voters have been verified.
 	activeVerified := false
-	if p.State.ActiveSlot != "" && len(p.State.Move) == 0 && state.Done && topologyMatches(p) && quorum(p) {
+	if p.State.ActiveSlot != "" && len(p.State.Move) == 0 && state.Done && topologyMatches(p) && databasesAvailable(p) {
 		for slot := range p.Bindings {
 			if p.State.ActiveSlot == model.SlotName(slot) && p.State.Inventory[model.Key("Deployment", p.Namespace, model.CentralName(slot))].UID != "" {
 				activeVerified = true
@@ -187,7 +187,7 @@ func holdRelease(ctx context.Context, p *model.Pass) (bool, model.Result, error)
 		cause = "a release transition has already dispatched work"
 	case bundle.TemplateRevision != snap.Bundle.TemplateRevision || bundle.ProfileID != snap.Bundle.ProfileID:
 		cause = "the exact installed template and parameter profile are unavailable"
-	case !ready || !coreAvailable(p) || !topologyMatches(p) || !quorum(p) || res.Reason != "UpgradePaused":
+	case !ready || !coreAvailable(p) || !topologyMatches(p) || !databasesAvailable(p) || res.Reason != "UpgradePaused":
 		cause = "the installed workloads and Central identities are not verified"
 	default:
 		ok, err := installedImages(p)

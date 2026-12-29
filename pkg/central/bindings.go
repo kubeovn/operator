@@ -72,7 +72,7 @@ func topologyPendingPublication(p *model.Pass) bool {
 	for i := range p.State.Bindings {
 		applied := p.State.Applied.Bindings[i]
 		working := p.State.Bindings[i]
-		if applied.NodeUID != working.NodeUID || applied.Node != working.Node ||
+		if applied.NodeUID != working.NodeUID || applied.Node != working.Node || applied.Standalone != working.Standalone ||
 			!sameAddress(applied.Address, working.Address) ||
 			!sameUUID(applied.NBCID, working.NBCID) || !sameUUID(applied.SBCID, working.SBCID) ||
 			!sameUUID(applied.NBSID, working.NBSID) || !sameUUID(applied.SBSID, working.SBSID) {
@@ -111,7 +111,7 @@ func loadBindings(p *model.Pass) ([]model.Binding, error) {
 		}
 	}
 	if len(bindings) > 1 && len(bindings) != 3 {
-		return nil, fmt.Errorf("central supports one or three voters, got %d", len(bindings))
+		return nil, fmt.Errorf("central supports one or three instances, got %d", len(bindings))
 	}
 	if err := fillStartupIPs(bindings); err != nil {
 		return nil, err
@@ -124,7 +124,7 @@ func fillStartupIPs(bindings []model.Binding) error {
 	addresses := make([]string, len(bindings))
 	for i := range bindings {
 		if bindings[i].Address == "" {
-			return fmt.Errorf("central slot %d has no raft address", i)
+			return fmt.Errorf("central slot %d has no address", i)
 		}
 		addresses[i] = bindings[i].Address
 	}

@@ -16,8 +16,9 @@ import (
 )
 
 func projectCentralStatus(p *model.Pass, bindings []model.Binding) {
-	central := map[string]any{"mode": "Cluster"}
+	central := map[string]any{}
 	if p.State.Applied != nil && (len(bindings) == 1 || len(bindings) == 3) {
+		central["mode"] = model.CentralStatusMode(bindings)
 		central["replicas"] = int64(len(bindings))
 		nodeIPs := make([]string, 0, len(bindings))
 		allValid := true
@@ -67,7 +68,7 @@ func summarizeDatabases(bindings []model.Binding, pods map[int]*corev1.Pod, obse
 	for slot, binding := range bindings {
 		pod, observation := pods[slot], observations[slot]
 		if pod == nil || pod.DeletionTimestamp != nil || pod.UID == "" || pod.UID != observation.PodUID ||
-			pod.Spec.NodeName != binding.Node || !podMatchesAddress(pod, binding.Address) {
+			pod.Spec.NodeName != binding.Node || !binding.MatchesPodAddress(pod) {
 			continue
 		}
 		count := func(s *databaseSummary, db model.Database, cid, sid string) {
@@ -84,9 +85,15 @@ func summarizeDatabases(bindings []model.Binding, pods map[int]*corev1.Pod, obse
 	return nb, sb
 }
 
-// databaseHealthy verifies one Raft database against the committed binding.
+// databaseHealthy verifies one database against the committed binding.
 func databaseHealthy(db model.Database, observation model.Observation, binding model.Binding, cid, sid string) bool {
-	if !db.Connected || !db.CaughtUp || observation.StorageID == "" {
+	if !db.Connected || observation.StorageID == "" || binding.Standalone != observation.Standalone {
+		return false
+	}
+	if binding.Standalone {
+		return !binding.HasRaftIDs() && observation.StorageID == binding.StorageID
+	}
+	if !db.CaughtUp {
 		return false
 	}
 	role := normalizeRole(db.Role)
@@ -426,6 +433,9 @@ func memberRecovery(
 	if !dbObserved || pod == nil {
 		return "", ""
 	}
+	if observation.StorageID != "" && binding.Standalone != observation.Standalone {
+		return "CentralIdentityMismatch", "NB/SB storage model differs from the recorded binding"
+	}
 	if replacement != nil {
 		if binding.NBCID != "" && observation.NB.CID != "" && !sameID(observation.NB.CID, binding.NBCID) {
 			return "CentralIdentityMismatch", "Northbound CID differs from the committed binding during replacement"
@@ -527,9 +537,6 @@ func memberPhase(
 		return "RecoveryRequired"
 	}
 	if dbObserved && observation.NB.Connected && observation.SB.Connected {
-		if !observation.NB.CaughtUp || !observation.SB.CaughtUp {
-			return "Joining"
-		}
 		if memberReady(binding, pod, observation) {
 			return "Ready"
 		}
@@ -552,7 +559,7 @@ func memberReady(binding model.Binding, pod *corev1.Pod, observation model.Obser
 	if binding.Node != "" && pod.Spec.NodeName != binding.Node {
 		return false
 	}
-	if binding.Address != "" && !podMatchesAddress(pod, binding.Address) {
+	if binding.Address != "" && !binding.MatchesPodAddress(pod) {
 		return false
 	}
 	return true
@@ -578,8 +585,8 @@ func memberConditions(
 	}
 	generation := member.GetGeneration()
 	storageOK, storageReason, storageMessage := storageCondition(p, slot, binding, observation, dbObserved, replacement)
-	nbOK, nbReason, nbMessage := databaseCondition("Northbound", observation.NB, binding.NBCID, binding.NBSID, binding.Address, dbObserved, replacement)
-	sbOK, sbReason, sbMessage := databaseCondition("Southbound", observation.SB, binding.SBCID, binding.SBSID, binding.Address, dbObserved, replacement)
+	nbOK, nbReason, nbMessage := databaseCondition("Northbound", observation.NB, binding.NBCID, binding.NBSID, binding, dbObserved, observation.Standalone, replacement)
+	sbOK, sbReason, sbMessage := databaseCondition("Southbound", observation.SB, binding.SBCID, binding.SBSID, binding, dbObserved, observation.Standalone, replacement)
 	if dbErr != nil {
 		nbOK, sbOK = false, false
 		nbReason, sbReason = "NorthboundObservationFailed", "SouthboundObservationFailed"
@@ -644,10 +651,21 @@ func storageCondition(
 func databaseCondition(
 	label string,
 	db model.Database,
-	cid, sid, address string,
-	dbObserved bool,
+	cid, sid string,
+	binding model.Binding,
+	dbObserved, standalone bool,
 	replacement map[string]any,
 ) (bool, string, string) {
+	if dbObserved && standalone != binding.Standalone {
+		return false, label + "IdentityMismatch", label + " storage model differs from the recorded binding"
+	}
+	if dbObserved && standalone {
+		if !db.Connected {
+			return false, label + "Unavailable", label + " standalone database storage is unhealthy"
+		}
+		return true, label + "Ready", label + " standalone database storage is healthy"
+	}
+	address := binding.Address
 	if !dbObserved || db.CID == "" || db.SID == "" {
 		return false, label + "NotObserved", label + " database identity is not observed"
 	}
@@ -700,7 +718,7 @@ func readyCondition(
 	if binding.Node != "" && pod.Spec.NodeName != binding.Node {
 		return false, "NodeMismatch", "Central Pod is not running on the committed Node"
 	}
-	if binding.Address != "" && !podMatchesAddress(pod, binding.Address) {
+	if binding.Address != "" && !binding.MatchesPodAddress(pod) {
 		return false, "AddressMismatch", "Central Pod address differs from the committed binding"
 	}
 	if !endpoints || !observation.Endpoints {
@@ -724,7 +742,7 @@ func readyCondition(
 	if !observation.Synced {
 		return false, "DatabaseNotSynchronized", "database replication has not synchronized"
 	}
-	return true, "Ready", "Central member is ready and both database clients are synchronized"
+	return true, "Ready", "Central member is ready and both database clients are connected"
 }
 
 func conditionStatus(ok bool) string {

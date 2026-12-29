@@ -252,7 +252,7 @@ func (d *fakeDatabase) Inspect(ctx context.Context, namespace string, binding mo
 	if d.inspect != nil {
 		return d.inspect(ctx, namespace, binding)
 	}
-	return model.Host{StorageID: binding.StorageID, Clean: true, Idle: true}, nil
+	return model.Host{StorageID: binding.StorageID, Idle: true}, nil
 }
 
 func (d *fakeDatabase) Remove(_ context.Context, _ *corev1.Pod, database, cid, sid string) error {
@@ -329,14 +329,14 @@ func newAdoptionFixture(t *testing.T, voters int) *adoptionFixture {
 
 	objects := []client.Object{installation.DeepCopy()}
 	nodes := map[string]*corev1.Node{}
-	for i, binding := range bindings {
+	for _, binding := range bindings {
 		node := &corev1.Node{
 			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
 			ObjectMeta: metav1.ObjectMeta{Name: binding.Node, UID: binding.NodeUID, ResourceVersion: "1", Generation: 1},
 			Status: corev1.NodeStatus{
 				NodeInfo: corev1.NodeSystemInfo{Architecture: "amd64"},
 				Addresses: []corev1.NodeAddress{
-					{Type: corev1.NodeInternalIP, Address: fmt.Sprintf("192.0.2.%d", 100+i)},
+					{Type: corev1.NodeInternalIP, Address: binding.Address},
 				},
 			},
 		}
@@ -505,7 +505,7 @@ func newAdoptionFixture(t *testing.T, voters int) *adoptionFixture {
 		if f.hostHook != nil {
 			return f.hostHook(binding), nil
 		}
-		return model.Host{StorageID: binding.StorageID, Clean: true, Idle: true}, nil
+		return model.Host{StorageID: binding.StorageID, Idle: true}, nil
 	}
 	f.refresh()
 	return f

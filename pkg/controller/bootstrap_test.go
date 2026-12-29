@@ -73,9 +73,9 @@ func TestCRDReadyWaitsForNewVersionDiscovery(t *testing.T) {
 	}
 }
 
-func (db *bootstrapDB) Inspect(context.Context, string, model.Binding) (model.Host, error) {
+func (db *bootstrapDB) Inspect(_ context.Context, _ string, b model.Binding) (model.Host, error) {
 	db.inspections++
-	return model.Host{StorageID: "original-disk", Idle: true, Clean: true}, nil
+	return model.Host{StorageID: "original-disk", Idle: true, Clean: b.StorageID == ""}, nil
 }
 
 func (*bootstrapDB) Observe(context.Context, *corev1.Pod, string) (model.Observation, error) {

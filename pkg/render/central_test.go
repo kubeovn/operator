@@ -48,6 +48,9 @@ func centralInput(t *testing.T, voters int) model.RenderInput {
 	for i := range bindings {
 		b := &bindings[i]
 		b.StorageID = "fs-" + b.Node + ":" + b.StoragePath
+		if b.Standalone {
+			continue
+		}
 		b.NBCID = "11111111-1111-4111-8111-111111111111"
 		b.SBCID = "22222222-2222-4222-8222-222222222222"
 		b.NBSID = fmt.Sprintf("33333333-3333-4333-8333-%012d", i)
@@ -80,6 +83,39 @@ func centralEnv(t *testing.T, c corev1.Container) map[string]string {
 		result[e.Name] = e.Value
 	}
 	return result
+}
+
+func TestNativeCentralPeerAddresses(t *testing.T) {
+	in := centralInput(t, 3)
+	for slot := range in.Bindings {
+		b := &in.Bindings[slot]
+		b.NBSID, b.SBSID = "", ""
+		if slot == 0 {
+			b.NBCID, b.SBCID = "", ""
+		}
+		want := slices.Clone(in.ServiceIPs)
+		want[slot] = b.Address
+		for _, c := range centralDeployment(t, in, slot, 1).Spec.Template.Spec.Containers {
+			env := centralEnv(t, c)
+			if _, ok := env["KUBE_OVN_OPERATOR"]; ok {
+				t.Fatalf("%s is using the managed entrypoint", c.Name)
+			}
+			ips := b.StartupIPs
+			switch c.Name {
+			case "ovn-central":
+				ips = want
+			case "ovn-northd":
+				ips = in.ServiceIPs
+			}
+			if got := env["NODE_IPS"]; got != strings.Join(ips, ",") {
+				t.Fatalf("%s NODE_IPS=%s, want %v", c.Name, got, ips)
+			}
+		}
+	}
+	in.Bindings[0].Mode = "join"
+	if _, err := render.Central(in, 0, 1); err == nil {
+		t.Fatal("a joiner cannot be its own fallback seed")
+	}
 }
 
 func TestCentralServices(t *testing.T) {
@@ -145,9 +181,29 @@ func TestCentralServices(t *testing.T) {
 	}
 }
 
-func TestCentralBoundSeedTemplate(t *testing.T) {
+func TestSingleReplicaRequiresStandaloneOrExistingRaftIdentity(t *testing.T) {
 	in := centralInput(t, 1)
-	b := in.Bindings[0]
+	b := &in.Bindings[0]
+	b.Standalone = false
+	if _, err := render.Central(in, 0, 1); err == nil {
+		t.Fatal("accepted an unverified single Raft seed")
+	}
+	b.Mode = "restart"
+	b.NBCID, b.NBSID = "nb-cluster", "nb-server"
+	b.SBCID, b.SBSID = "sb-cluster", "sb-server"
+	for _, c := range centralDeployment(t, in, 0, 1).Spec.Template.Spec.Containers {
+		if got := centralEnv(t, c)["NODE_IPS"]; got != b.Address {
+			t.Fatalf("existing Raft address = %s, want %s", got, b.Address)
+		}
+	}
+	b.Standalone = true
+	if _, err := render.Central(in, 0, 1); err == nil {
+		t.Fatal("accepted a standalone binding containing Raft identities")
+	}
+}
+
+func TestCentralStandaloneTemplate(t *testing.T) {
+	in := centralInput(t, 1)
 	d := centralDeployment(t, in, 0, 1)
 	if d.Name != "ovn-central1" || d.Kind != "Deployment" || d.APIVersion != "apps/v1" || d.Namespace != in.Namespace ||
 		metav1.GetControllerOf(d).UID != in.UID || *d.Spec.Replicas != 1 ||
@@ -182,11 +238,14 @@ func TestCentralBoundSeedTemplate(t *testing.T) {
 			t.Fatalf("container %d unexpected command, image or security: %#v", i, c)
 		}
 		env := centralEnv(t, c)
+		for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_MEMBER", "OVN_START_MODE", "OVN_STORAGE_ID", "OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID", "OVN_DB_IPS", "LOCAL_SERVICE_IP"} {
+			if _, found := env[key]; found {
+				t.Fatalf("unexpected managed setting %s on %s", key, c.Name)
+			}
+		}
 		for key, want := range map[string]string{
-			"KUBE_OVN_OPERATOR": "true", "OVN_CENTRAL_COMPONENT": []string{"manager", "nb", "sb", "northd"}[i],
-			"OVN_MEMBER": "central-0", "OVN_START_MODE": "seed", "OVN_STORAGE_ID": b.StorageID,
-			"OVN_NB_CID": b.NBCID, "OVN_NB_SID": b.NBSID, "OVN_SB_CID": b.SBCID, "OVN_SB_SID": b.SBSID,
-			"NODE_IPS": "2001:db8::2", "OVN_DB_IPS": "10.96.0.42", "LOCAL_SERVICE_IP": "10.96.0.42", "ENABLE_SSL": "false",
+			"OVN_CENTRAL_COMPONENT": []string{"manager", "nb", "sb", "northd"}[i],
+			"NODE_IPS":              "2001:db8::2", "ENABLE_SSL": "false",
 		} {
 			if env[key] != want {
 				t.Fatalf("%s %s = %q, want %q", c.Name, key, env[key], want)
@@ -338,15 +397,28 @@ func TestCentralReplacementDoesNotRollPeers(t *testing.T) {
 		t.Fatal("legacy Service or dedicated Deployment selected the wrong Pod")
 	}
 	for _, c := range joined.Spec.Template.Spec.Containers {
-		env := centralEnv(t, c)
-		for key, value := range map[string]string{
-			"NODE_IPS": "2001:db8::2,2001:db8::4,2001:db8::1", "OVN_DB_IPS": "10.96.0.42,10.96.0.7,10.96.0.19",
-			"OVN_MEMBER": "central-1", "LOCAL_SERVICE_IP": "10.96.0.7", "OVN_START_MODE": "join", "OVN_STORAGE_ID": b.StorageID,
-			"OVN_NB_CID": b.NBCID, "OVN_SB_CID": b.SBCID, "OVN_NB_SID": b.NBSID, "OVN_SB_SID": b.SBSID,
-		} {
-			if env[key] != value {
-				t.Fatalf("%s %s = %q, want %q", c.Name, key, env[key], value)
-			}
+		want := "2001:db8::2,2001:db8::4,2001:db8::1"
+		switch c.Name {
+		case "ovn-central":
+			want = "10.96.0.42,2001:db8::4,10.96.0.19"
+		case "ovn-northd":
+			want = "10.96.0.42,10.96.0.7,10.96.0.19"
+		}
+		if ips := centralEnv(t, c)["NODE_IPS"]; ips != want {
+			t.Fatalf("%s NODE_IPS = %q, want %q", c.Name, ips, want)
+		}
+	}
+}
+
+func TestCentralSelectorOverridesGlobalPlacement(t *testing.T) {
+	for _, selector := range []map[string]any{{}, {"role": "control"}} {
+		in := centralInput(t, 3)
+		in.Config["global"] = map[string]any{"nodeSelector": map[string]any{"pool": "other"}}
+		in.Config["central"].(map[string]any)["nodeSelector"] = selector
+		pod := centralDeployment(t, in, 0, 1).Spec.Template.Spec
+		if pod.NodeName != in.Bindings[0].Node || pod.Affinity.NodeAffinity != nil ||
+			!maps.Equal(pod.NodeSelector, map[string]string{"kubernetes.io/os": "linux"}) {
+			t.Fatalf("bound Pod has unexpected placement constraints for %v: %q, %v, %v", selector, pod.NodeName, pod.NodeSelector, pod.Affinity)
 		}
 	}
 }
@@ -398,8 +470,7 @@ func TestCentralRestartTLSAndOverrides(t *testing.T) {
 		env := centralEnv(t, c)
 		for key, want := range map[string]string{
 			"ENABLE_SSL": "true", "TLS_MIN_VERSION": "TLS12", "TLS_MAX_VERSION": "TLS13", "TLS_CIPHER_SUITES": "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384",
-			"OVN_START_MODE": "restart", "OVN_MEMBER": "central-2", "OVN_DB_IPS": "fd00:96::20,fd00:96::1,fd00:96::f", "LOCAL_SERVICE_IP": "fd00:96::f",
-			"NODE_IPS": "192.0.2.2,192.0.2.3,192.0.2.1", "PROBE_INTERVAL": "10000", "OVN_NORTHD_N_THREADS": "4", "OVN_NORTHD_PROBE_INTERVAL": "80",
+			"PROBE_INTERVAL": "10000", "OVN_NORTHD_N_THREADS": "4", "OVN_NORTHD_PROBE_INTERVAL": "80",
 			"OVN_LEADER_PROBE_INTERVAL": "8", "ENABLE_COMPACT": "true",
 		} {
 			if env[key] != want {
@@ -435,17 +506,11 @@ func TestCentralBootstrapHealthTargets(t *testing.T) {
 	in.Bindings[2].StorageID = ""
 	for slot := range in.Bindings {
 		c := centralDeployment(t, in, slot, 1).Spec.Template.Spec.Containers[0]
-		env := centralEnv(t, c)
-		if env["OVN_STORAGE_ID"] != in.Bindings[slot].StorageID {
-			t.Fatal("unverified disk identity was synthesized")
-		}
 		want := []string{
 			"ENABLE_SSL", "TLS_MIN_VERSION", "TLS_MAX_VERSION", "TLS_CIPHER_SUITES", "TLS_CURVE_PREFERENCES",
 			"OVN_CENTRAL_COMPONENT", "NODE_IPS", "POD_IP", "POD_NAME", "POD_NAMESPACE", "POD_IPS",
 			"ENABLE_BIND_LOCAL_IP", "PROBE_INTERVAL", "OVN_NORTHD_PROBE_INTERVAL",
 			"OVN_LEADER_PROBE_INTERVAL", "OVN_NORTHD_N_THREADS", "ENABLE_COMPACT",
-			"KUBE_OVN_OPERATOR", "OVN_MEMBER", "OVN_DB_IPS", "LOCAL_SERVICE_IP",
-			"OVN_START_MODE", "OVN_STORAGE_ID", "OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID",
 		}
 		var names []string
 		for _, e := range c.Env {

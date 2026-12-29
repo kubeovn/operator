@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"sort"
 	"strings"
@@ -27,7 +28,7 @@ type selection struct {
 	storagePath  string
 }
 
-// Select binds the configured number of Central voters to the first eligible
+// Select binds the configured number of Central instances to the first eligible
 // Nodes in ascending name order. Node readiness is intentionally ignored because
 // host-network Central Pods can start before the primary CNI.
 func Select(nodes []corev1.Node, cfg map[string]any) ([]model.Binding, error) {
@@ -67,6 +68,7 @@ func Select(nodes []corev1.Node, cfg map[string]any) ([]model.Binding, error) {
 			StoragePath: options.storagePath,
 			StartupIPs:  append([]string(nil), addresses...),
 			Mode:        mode,
+			Standalone:  options.replicas == 1,
 		}
 	}
 	return bindings, nil
@@ -154,25 +156,20 @@ func centralReplicas(cfg map[string]any) (int64, error) {
 }
 
 func centralNodeSelector(cfg map[string]any) (map[string]string, error) {
-	section, err := centralConfig(cfg)
-	if err != nil {
-		return nil, err
+	for _, name := range []string{"central", "global"} {
+		section, ok := cfg[name].(map[string]any)
+		if !ok && cfg[name] != nil {
+			return nil, fmt.Errorf("config.%s must be an object", name)
+		}
+		selector, ok := stringMap(section["nodeSelector"])
+		if !ok {
+			return nil, fmt.Errorf("config.%s.nodeSelector must contain string labels", name)
+		}
+		if selector != nil {
+			return selector, nil
+		}
 	}
-	if section == nil {
-		return map[string]string{defaultCentralSelector: defaultCentralValue}, nil
-	}
-	raw, found := section["nodeSelector"]
-	if !found {
-		return map[string]string{defaultCentralSelector: defaultCentralValue}, nil
-	}
-	if raw == nil {
-		return map[string]string{}, nil
-	}
-	selector, ok := stringMap(raw)
-	if !ok {
-		return nil, errors.New("config.central.nodeSelector must contain string labels")
-	}
-	return selector, nil
+	return map[string]string{defaultCentralSelector: defaultCentralValue}, nil
 }
 
 func centralStoragePath(cfg map[string]any) (string, error) {
@@ -207,13 +204,14 @@ func centralConfig(cfg map[string]any) (map[string]any, error) {
 
 func stringMap(value any) (map[string]string, bool) {
 	switch typed := value.(type) {
+	case nil:
+		return nil, true
 	case map[string]string:
-		out := make(map[string]string, len(typed))
-		for key, item := range typed {
-			out[key] = item
-		}
-		return out, true
+		return maps.Clone(typed), true
 	case map[string]any:
+		if typed == nil {
+			return nil, true
+		}
 		out := make(map[string]string, len(typed))
 		for key, item := range typed {
 			text, ok := item.(string)

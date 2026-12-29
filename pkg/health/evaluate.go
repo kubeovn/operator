@@ -157,10 +157,7 @@ func (h *healthChecks) central(p *model.Pass, items []*workloadResult) {
 	if len(p.State.Move) != 0 {
 		h.wait("WaitingForCentral", "Central member replacement has not committed")
 	}
-	nb, sb := summarizeDatabases(bindings, p.Pods, p.Observations)
-	quorum := len(bindings)/2 + 1
-	if !nb.quorum(quorum) || !sb.quorum(quorum) {
-		detail := fmt.Sprintf("Central requires %d voters and one leader per database, NB has %d healthy and %d leaders, SB has %d healthy and %d leaders", quorum, nb.healthy, len(nb.leaders), sb.healthy, len(sb.leaders))
+	if detail := RaftQuorumProblem(p, bindings); detail != "" {
 		if p.State.Applied != nil {
 			h.add("CentralQuorumLost", detail)
 		} else {
@@ -182,10 +179,10 @@ func (h *healthChecks) central(p *model.Pass, items []*workloadResult) {
 			}
 		}
 		if !memberReady(binding, pod, observation) {
-			h.wait("WaitingForCentral", name+" is waiting for its bound Pod, storage, both voters, Service backend and synchronized clients")
+			h.wait("WaitingForCentral", name+" is waiting for its bound Pod, storage, both databases, Service backend and clients")
 			continue
 		}
-		if !matchesVoters(bindings, observation.NB, true) || !matchesVoters(bindings, observation.SB, false) {
+		if !binding.Standalone && (!matchesVoters(bindings, observation.NB, true) || !matchesVoters(bindings, observation.SB, false)) {
 			h.wait("WaitingForCentral", name+" has not confirmed the expected NB and SB voter sets")
 			continue
 		}
@@ -207,6 +204,38 @@ func (h *healthChecks) central(p *model.Pass, items []*workloadResult) {
 			h.wait("WaitingForCentral", name+" has no current Pod matching the database observation")
 		}
 	}
+}
+
+// RaftQuorumProblem describes both groups so the Installation identifies
+// which database lost its majority or leader.
+func RaftQuorumProblem(p *model.Pass, bindings []model.Binding) string {
+	if model.Standalone(bindings) {
+		return ""
+	}
+	nb, sb := summarizeDatabases(bindings, p.Pods, p.Observations)
+	quorum := len(bindings)/2 + 1
+	if nb.quorum(quorum) && sb.quorum(quorum) {
+		return ""
+	}
+	return fmt.Sprintf("Each Raft group requires a majority (%d) and one leader. NB healthy voters=%d, leaders=%d. SB healthy voters=%d, leaders=%d.",
+		quorum, nb.healthy, len(nb.leaders), sb.healthy, len(sb.leaders))
+}
+
+// RaftGroupsConverged checks the live databases independently of Service
+// routing. Legacy Pods may still need their member label during handover.
+func RaftGroupsConverged(p *model.Pass, bindings []model.Binding) bool {
+	nb, sb := summarizeDatabases(bindings, p.Pods, p.Observations)
+	if !nb.quorum(len(bindings)) || !sb.quorum(len(bindings)) {
+		return false
+	}
+	for slot, b := range bindings {
+		o := p.Observations[slot]
+		if b.Standalone || b.StorageID == "" || !o.Ready || !podReady(p.Pods[slot]) ||
+			!matchesVoters(bindings, o.NB, true) || !matchesVoters(bindings, o.SB, false) {
+			return false
+		}
+	}
+	return true
 }
 
 // The local SID is full, while OVSDB may publish short peer SID prefixes.

@@ -95,6 +95,8 @@ helm install kube-ovn-operator ./charts/kube-ovn-operator \
 
 Then run the same rollout and Available checks above.
 
+For Central on Nodes without the master label, use `cluster.spec.config.central.nodeSelector: {}`. Omitting the field or setting it to `null` inherits `global.nodeSelector`, falling back to `kube-ovn/role=master`. On empty hostPath storage the upstream image starts standalone databases for `replicas: 1` and three-member Raft groups for `replicas: 3`. Existing one-member Raft groups retain their format during adoption.
+
 Template validation rejects an empty `cluster.spec`, an unsupported `spec.adoption.mode`, a fresh Installation without a `spec.config` object, and an `Adopt` Installation that includes `spec.config` or lacks `adoption.releaseName` and `adoption.releaseNamespace`.
 
 Adoption values use only the adoption coordinates and omit `spec.config`.

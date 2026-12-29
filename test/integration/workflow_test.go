@@ -402,15 +402,8 @@ func assertWorkflowRendered(ctx context.Context, t *testing.T, env *testEnvironm
 		binding.StorageID != "local-"+workflowNodeName || binding.StoragePath == "" || binding.NodeUID == "" {
 		t.Fatalf("reconciliation binding = %#v", binding)
 	}
-	for field, value := range map[string]string{
-		"NBCID": binding.NBCID,
-		"NBSID": binding.NBSID,
-		"SBCID": binding.SBCID,
-		"SBSID": binding.SBSID,
-	} {
-		if value == "" {
-			t.Fatalf("reconciliation %s is empty", field)
-		}
+	if !binding.Standalone || binding.HasRaftIDs() {
+		t.Fatalf("unexpected fresh standalone identities: %+v", binding)
 	}
 	if started, _ := store.State.Bootstrap["startedCentral0"].(bool); !started {
 		t.Fatalf("reconciliation bootstrap state = %#v", store.State.Bootstrap)
@@ -486,16 +479,12 @@ func assertWorkflowRendered(ctx context.Context, t *testing.T, env *testEnvironm
 		t.Fatal("Central Deployment is not controlled by the Installation")
 	}
 	deploymentEnv := workflowDeploymentEnv(&central)
-	for key, want := range map[string]string{
-		"OVN_START_MODE": "seed",
-		"OVN_STORAGE_ID": binding.StorageID,
-		"OVN_NB_CID":     binding.NBCID,
-		"OVN_NB_SID":     binding.NBSID,
-		"OVN_SB_CID":     binding.SBCID,
-		"OVN_SB_SID":     binding.SBSID,
-	} {
-		if deploymentEnv[key] != want {
-			t.Fatalf("Central env %s = %q, want %q", key, deploymentEnv[key], want)
+	if deploymentEnv["NODE_IPS"] != binding.Address {
+		t.Fatalf("Central NODE_IPS = %q, want %q", deploymentEnv["NODE_IPS"], binding.Address)
+	}
+	for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_START_MODE", "OVN_STORAGE_ID", "OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID"} {
+		if _, found := deploymentEnv[key]; found {
+			t.Fatalf("unexpected managed-image variable %s in native Central", key)
 		}
 	}
 	var controllerDeployment appsv1.Deployment

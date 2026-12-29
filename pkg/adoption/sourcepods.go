@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/central"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
@@ -41,6 +42,9 @@ func BindSourcePods(ctx context.Context, p *model.Pass) (result model.Result, er
 		return recoveryResult(errors.New("shared ovn-central Deployment is missing during adoption")), nil
 	}
 	if err := verifySharedTemplate(p, shared); err != nil {
+		return recoveryResult(err), nil
+	}
+	if err := central.RefreshRejoinedMember(ctx, p); err != nil {
 		return recoveryResult(err), nil
 	}
 	expected, err := sharedReplicas(shared)
@@ -239,7 +243,8 @@ func verifySourceReplacement(p *model.Pass, slot string, binding model.Binding, 
 		return &model.Result{Reason: "RecoveryRequired", Message: fmt.Sprintf("unknown source slot %s", slot)}, nil
 	}
 	observation, ok := p.Observations[index]
-	if !ok || observation.NB.CID == "" || observation.SB.CID == "" || observation.NB.SID == "" || observation.SB.SID == "" {
+	if !ok || observation.Standalone && observation.StorageID == "" ||
+		!observation.Standalone && (observation.NB.CID == "" || observation.SB.CID == "" || observation.NB.SID == "" || observation.SB.SID == "") {
 		return &model.Result{
 			Reason:  "WaitingForSourceIdentity",
 			Message: fmt.Sprintf("waiting to verify replacement source Pod for %s", slot),
@@ -277,6 +282,9 @@ func verifySourcePod(ctx context.Context, p *model.Pass, slot int, binding model
 }
 
 func observationMatchesBinding(observation model.Observation, binding model.Binding) bool {
+	if observation.StorageID != "" && observation.Standalone != binding.Standalone {
+		return false
+	}
 	if observation.NB.CID != "" && binding.NBCID != "" && observation.NB.CID != binding.NBCID {
 		return false
 	}

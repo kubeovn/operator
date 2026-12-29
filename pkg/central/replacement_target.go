@@ -294,26 +294,19 @@ func beginJoiningTarget(ctx context.Context, p *model.Pass, move moveState, sour
 	if blocked != nil {
 		return *blocked, nil
 	}
-	applyMoveTarget(&move, target, view.Generation)
-	used := identityUniverse(p.State.Bindings, move)
-	nbSID, err := allocateReplacementSID(used)
-	if err != nil {
-		return recoveryResult(err.Error()), nil
-	}
-	sbSID, err := allocateReplacementSID(used)
-	if err != nil {
-		return recoveryResult(err.Error()), nil
-	}
-	binding := joinBinding(p, move.Slot, target, source, nbSID, sbSID)
-	p.State.Bindings[move.Slot] = binding
-	setBindings(p, p.State.Bindings)
 	allowed := withoutSlot(len(p.State.Bindings), move.Slot)
 	move.JoinNBIndex = observeGroup(p, allowed, "nb", source.NBCID).index
 	move.JoinSBIndex = observeGroup(p, allowed, "sb", source.SBCID).index
+	if move.JoinNBIndex <= 0 || move.JoinSBIndex <= 0 {
+		return pendingResult(reasonReplacementPending, "waiting for both retained database log positions"), nil
+	}
+	applyMoveTarget(&move, target, view.Generation)
+	p.State.Bindings[move.Slot] = joinBinding(p, move.Slot, target, source)
+	setBindings(p, p.State.Bindings)
 	move.Northbound.Phase = raftPhaseJoining
-	move.Northbound.NewServerID = nbSID
+	move.Northbound.NewServerID = ""
 	move.Southbound.Phase = raftPhaseJoining
-	move.Southbound.NewServerID = sbSID
+	move.Southbound.NewServerID = ""
 	move.Stage = replacementStageJoiningNewMember
 	storeMove(p, move)
 	if err := p.Writer.Save(ctx); err != nil {
@@ -329,13 +322,18 @@ func beginJoiningTarget(ctx context.Context, p *model.Pass, move moveState, sour
 		fmt.Sprintf("starting %s replacement voter on %s", model.SlotName(move.Slot), target.Node)), nil
 }
 
-func joinBinding(p *model.Pass, slot int, target replacementTarget, source model.Binding, nbSID, sbSID string) model.Binding {
+func joinBinding(p *model.Pass, slot int, target replacementTarget, source model.Binding) model.Binding {
 	addresses := bindingAddresses(p.State.Bindings)
 	addresses[slot] = target.Address
+	if slot == 0 {
+		// The native entrypoint treats the first IP as the bootstrap seed
+		// when no peer responds. A replacement must only ever join.
+		addresses[0], addresses[1] = addresses[1], addresses[0]
+	}
 	return model.Binding{
 		Node: target.Node, NodeUID: types.UID(target.NodeUID), Address: target.Address,
 		StorageID: target.StorageID, StoragePath: target.StoragePath,
-		NBCID: source.NBCID, NBSID: nbSID, SBCID: source.SBCID, SBSID: sbSID,
+		NBCID: source.NBCID, SBCID: source.SBCID,
 		StartupIPs: addresses, Mode: "join",
 	}
 }
@@ -352,9 +350,14 @@ func replacementBindingProblem(p *model.Pass, move moveState, binding model.Bind
 	if !sameUUID(binding.NBCID, source.NBCID) || !sameUUID(binding.SBCID, source.SBCID) {
 		return "replacement binding changed a committed cluster ID"
 	}
+	if move.Stage == replacementStageJoiningNewMember &&
+		move.Northbound.Phase == raftPhaseJoining && move.Southbound.Phase == raftPhaseJoining &&
+		binding.NBSID == "" && binding.SBSID == "" && move.Northbound.NewServerID == "" && move.Southbound.NewServerID == "" {
+		return ""
+	}
 	if !validIdentity(binding.NBSID) || !sameUUID(binding.NBSID, move.Northbound.NewServerID) ||
 		!validIdentity(binding.SBSID) || !sameUUID(binding.SBSID, move.Southbound.NewServerID) {
-		return "replacement binding does not match its preallocated server IDs"
+		return "replacement binding does not match its recorded server IDs"
 	}
 	if sameUUID(binding.NBSID, source.NBSID) || sameUUID(binding.SBSID, source.SBSID) {
 		return "replacement binding reuses an outgoing server ID"
@@ -467,6 +470,29 @@ func targetEndpointsReady(p *model.Pass, slot int, binding model.Binding) bool {
 	}
 	return databaseHealthy(observation.NB, binding.NBCID, binding.NBSID, binding.Address) &&
 		databaseHealthy(observation.SB, binding.SBCID, binding.SBSID, binding.Address)
+}
+
+// A join intent can survive a crash before the Deployment write. Resume or
+// supersede it only if the old destination is still empty and each retained
+// voter confirms there is no provisional voter in either database.
+func resumeUnstartedJoin(ctx context.Context, p *model.Pass, move moveState, b model.Binding, view memberView) (model.Result, error) {
+	if _, err := checkFreshStorage(ctx, p, b); err != nil {
+		return recoveryResult(err.Error()), nil
+	}
+	allowed := withoutSlot(len(p.State.Bindings), move.Slot)
+	for _, db := range []string{"nb", "sb"} {
+		expected := expectedMembers(p.State.Bindings, db)
+		for _, slot := range allowed {
+			if !membershipMatches(groupDatabase(p.Observations[slot], db).Members, expected) {
+				return pendingResult(reasonReplacementPending, "waiting for both retained voters to confirm "+db+" membership"), nil
+			}
+		}
+	}
+	source, err := committedBinding(p, move.Slot)
+	if err != nil {
+		return recoveryResult(err.Error()), nil
+	}
+	return beginJoiningTarget(ctx, p, move, source, view)
 }
 
 func retargetJoinedMember(ctx context.Context, p *model.Pass, move *moveState, view memberView) (bool, *model.Result, error) {
@@ -685,10 +711,6 @@ func removeProvisionalVoter(ctx context.Context, p *model.Pass, move *moveState,
 }
 
 func switchRetargetDestination(ctx context.Context, p *model.Pass, move *moveState, view memberView) (bool, *model.Result, error) {
-	target, blocked, err := validateReplacementTarget(ctx, p, move.Slot, view.Node)
-	if err != nil || blocked != nil {
-		return true, blocked, err
-	}
 	source, err := committedBinding(p, move.Slot)
 	if err != nil {
 		result := recoveryResult(err.Error())
@@ -699,45 +721,12 @@ func switchRetargetDestination(ctx context.Context, p *model.Pass, move *moveSta
 		result := recoveryResult(err.Error())
 		return true, &result, nil
 	}
-	move.RetiredNBSIDs = appendUniqueIdentity(move.RetiredNBSIDs, current.NBSID)
-	move.RetiredSBSIDs = appendUniqueIdentity(move.RetiredSBSIDs, current.SBSID)
-	used := identityUniverse(p.State.Bindings, *move)
-	nbSID, err := allocateReplacementSID(used)
-	if err != nil {
-		result := recoveryResult(err.Error())
-		return true, &result, nil
-	}
-	sbSID, err := allocateReplacementSID(used)
-	if err != nil {
-		result := recoveryResult(err.Error())
-		return true, &result, nil
-	}
-	binding := joinBinding(p, move.Slot, target, source, nbSID, sbSID)
-	p.State.Bindings[move.Slot] = binding
-	setBindings(p, p.State.Bindings)
-	allowed := withoutSlot(len(p.State.Bindings), move.Slot)
-	move.JoinNBIndex = observeGroup(p, allowed, "nb", source.NBCID).index
-	move.JoinSBIndex = observeGroup(p, allowed, "sb", source.SBCID).index
-	applyMoveTarget(move, target, view.Generation)
-	move.Northbound.Phase = raftPhaseJoining
-	move.Northbound.NewServerID = nbSID
-	move.Southbound.Phase = raftPhaseJoining
-	move.Southbound.NewServerID = sbSID
-	move.Retarget = nil
-	move.Stage = replacementStageJoiningNewMember
-	storeMove(p, *move)
-	if err := p.Writer.Save(ctx); err != nil {
-		return true, nil, err
-	}
-	if err := p.Writer.Check(ctx); err != nil {
-		return true, nil, err
-	}
-	if _, err := ensureSlotDeployment(ctx, p, move.Slot, 1); err != nil {
-		return true, nil, err
-	}
-	result := changedResult(reasonReplacementPending,
-		fmt.Sprintf("starting replacement voter on latest target %s", target.Node))
-	return true, &result, nil
+	next := *move
+	next.RetiredNBSIDs = appendUniqueIdentity(next.RetiredNBSIDs, current.NBSID)
+	next.RetiredSBSIDs = appendUniqueIdentity(next.RetiredSBSIDs, current.SBSID)
+	next.Retarget = nil
+	result, err := beginJoiningTarget(ctx, p, next, source, view)
+	return true, &result, err
 }
 
 func appendUniqueIdentity(values []string, value string) []string {

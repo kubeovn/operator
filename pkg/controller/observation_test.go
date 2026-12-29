@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -167,6 +169,54 @@ func TestReportUsesUnknownWithoutIdentityEvidence(t *testing.T) {
 	report(p, model.Result{Done: true}, nil)
 	checkCondition(t, p.Status, "CentralTopologyConsistent", "Unknown", "TopologyNotObserved")
 	checkCondition(t, p.Status, "Degraded", "True", "CentralQuorumLost")
+}
+
+func TestReportQuorumLossAndNativeRecovery(t *testing.T) {
+	p := statusOnlyPass()
+	template := p.Bindings[0]
+	p.Bindings = make([]model.Binding, 3)
+	for i, name := range []string{"a", "b", "c"} {
+		b := template
+		b.Node, b.Address = name, fmt.Sprintf("192.0.2.%d", i+1)
+		b.NodeUID = types.UID("node-" + name)
+		b.StorageID = "disk-" + name
+		b.NBSID = "10000000-0000-4000-8000-00000000000" + name
+		b.SBSID = "20000000-0000-4000-8000-00000000000" + name
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "central-" + name, UID: types.UID("pod-" + name)},
+			Spec:       corev1.PodSpec{NodeName: b.Node},
+			Status:     corev1.PodStatus{PodIP: b.Address},
+		}
+		o, err := (&installedObservationDB{binding: b}).Observe(t.Context(), pod, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i != 0 {
+			o.NB.Role, o.SB.Role = "Follower", "Follower"
+			o.SB.Connected = false
+		}
+		p.Bindings[i], p.Pods[i], p.Observations[i] = b, pod, o
+	}
+	p.State.Applied.Bindings = p.Bindings
+	p.Status["components"] = []any{
+		map[string]any{"name": "kube-ovn-controller", "desired": int64(1), "ready": int64(1)},
+		map[string]any{"name": "kube-ovn-cni", "desired": int64(1), "ready": int64(1)},
+		map[string]any{"name": "ovs-ovn", "desired": int64(1), "ready": int64(1)},
+	}
+	report(p, model.Result{Reason: "CentralMemberUnavailable"}, nil)
+	checkCondition(t, p.Status, "Available", "False", "CentralQuorumLost")
+	checkCondition(t, p.Status, "Degraded", "True", "CentralQuorumLost")
+	message := conditionMessage(p.Status, "Available")
+	if !strings.Contains(message, "NB healthy voters=3, leaders=1") || !strings.Contains(message, "SB healthy voters=1, leaders=1") {
+		t.Fatalf("missing database-specific outage evidence: %q", message)
+	}
+	for slot, o := range p.Observations {
+		o.SB.Connected = true
+		p.Observations[slot] = o
+	}
+	report(p, model.Result{Done: true}, nil)
+	checkCondition(t, p.Status, "Available", "True", "AsExpected")
+	checkCondition(t, p.Status, "Degraded", "False", "AsExpected")
 }
 
 func TestCommittedObservationFailurePreservesValidationReason(t *testing.T) {

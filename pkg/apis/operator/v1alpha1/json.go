@@ -6,8 +6,8 @@ import (
 )
 
 // marshalWithoutNulls serializes API objects while preserving the difference
-// between an omitted list (nil) and an explicitly empty list. List fields omit
-// "omitempty" so encoding/json emits null for nil and [] for empty; nil values
+// between omitted collections (nil) and explicit [] or {}. These fields omit
+// "omitempty" so encoding/json emits null only for nil. Null values
 // are then removed to keep the result valid for non-nullable CRD properties.
 func marshalWithoutNulls(v any) ([]byte, error) {
 	data, err := json.Marshal(v)

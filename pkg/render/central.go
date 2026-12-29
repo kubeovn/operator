@@ -17,8 +17,8 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-// Central renders one independently stoppable voter. replicas is the target
-// for this Deployment, not the size of the Raft group.
+// Central renders one independently stoppable member. replicas is the target
+// for this Deployment.
 func Central(in model.RenderInput, slot int, replicas int32) (*appsv1.Deployment, error) {
 	if err := centralLayout(in); err != nil {
 		return nil, err
@@ -37,8 +37,7 @@ func Central(in model.RenderInput, slot int, replicas int32) (*appsv1.Deployment
 		return nil, fmt.Errorf("unsupported central.mode %q", mode)
 	}
 	binding := in.Bindings[slot]
-	managed, err := centralStartup(in, slot)
-	if err != nil {
+	if err := validateCentralStartup(in, slot); err != nil {
 		return nil, fmt.Errorf("render %s: %w", model.CentralName(slot), err)
 	}
 
@@ -70,62 +69,47 @@ func Central(in model.RenderInput, slot int, replicas int32) (*appsv1.Deployment
 	if err := centralVolumes(&template.Spec, in.Config, binding.StoragePath, tls); err != nil {
 		return nil, err
 	}
-	if err := centralContainers(&template.Spec, in, slot, managed, tls); err != nil {
+	if err := centralContainers(&template.Spec, in, slot, tls); err != nil {
 		return nil, err
 	}
 	return deployment, nil
 }
 
-func centralStartup(in model.RenderInput, slot int) ([]corev1.EnvVar, error) {
+func validateCentralStartup(in model.RenderInput, slot int) error {
 	b := in.Bindings[slot]
 	if b.Node == "" || b.NodeUID == "" || b.Address == "" {
-		return nil, errors.New("incomplete Node binding")
+		return errors.New("incomplete Node binding")
 	}
 	switch b.Mode {
 	case "seed", "join", "restart":
 	default:
-		return nil, fmt.Errorf("invalid OVN_START_MODE %q", b.Mode)
+		return fmt.Errorf("invalid Central startup mode %q", b.Mode)
 	}
-	if b.NBCID == "" || b.SBCID == "" || b.NBSID == "" || b.SBSID == "" {
-		return nil, errors.New("missing persisted NB or SB identity")
+	count := len(in.Bindings)
+	if b.Standalone {
+		if count != 1 || b.Mode == "join" || b.HasRaftIDs() {
+			return errors.New("invalid standalone Central binding")
+		}
+	} else if count == 1 || b.Mode == "restart" || b.NBSID != "" || b.SBSID != "" {
+		if b.NBCID == "" || b.SBCID == "" || b.NBSID == "" || b.SBSID == "" {
+			return errors.New("missing persisted NB or SB identity")
+		}
 	}
 	// Health evaluation renders join targets before the bootstrap inspection.
-	// Only the start path can authorize and persist their actual storage ID.
 	if b.StorageID == "" && b.Mode != "join" {
-		return nil, errors.New("missing OVN_STORAGE_ID")
+		return errors.New("missing Central storage identity")
 	}
-
-	count := len(in.Bindings)
 	if _, err := centralAddresses("OVN_DB_IPS", in.ServiceIPs, count, slot); err != nil {
-		return nil, err
+		return err
 	}
-	address, err := netip.ParseAddr(b.Address)
-	if err != nil || address.Zone() != "" || address.IsUnspecified() {
-		return nil, fmt.Errorf("invalid bound Raft address %q", b.Address)
+	// Native joiners fall back to the first address when no peer replies.
+	// A replacement can therefore have a different peer order from its slot.
+	index := slices.Index(b.StartupIPs, b.Address)
+	if index < 0 || b.Mode == "join" && index == 0 || b.Mode == "seed" && index != 0 {
+		return fmt.Errorf("invalid native %s address order for %s", b.Mode, b.Address)
 	}
-	// Retained voters must not roll when a peer moves. Use only this slot's
-	// original startup list, never a list reconstructed from current Nodes.
-	if b.Mode != "restart" || len(b.StartupIPs) != 0 {
-		local, err := centralAddresses("NODE_IPS", b.StartupIPs, count, slot)
-		if err != nil {
-			return nil, err
-		}
-		if local.Unmap() != address.Unmap() {
-			return nil, fmt.Errorf("NODE_IPS[%d] does not match the bound address %q", slot, b.Address)
-		}
-	}
-	return []corev1.EnvVar{
-		{Name: "KUBE_OVN_OPERATOR", Value: "true"},
-		{Name: "OVN_MEMBER", Value: model.SlotName(slot)},
-		{Name: "OVN_DB_IPS", Value: componentServiceIPList(in)},
-		{Name: "LOCAL_SERVICE_IP", Value: in.ServiceIPs[slot]},
-		{Name: "OVN_START_MODE", Value: b.Mode},
-		{Name: "OVN_STORAGE_ID", Value: b.StorageID},
-		{Name: "OVN_NB_CID", Value: b.NBCID},
-		{Name: "OVN_NB_SID", Value: b.NBSID},
-		{Name: "OVN_SB_CID", Value: b.SBCID},
-		{Name: "OVN_SB_SID", Value: b.SBSID},
-	}, nil
+	_, err := centralAddresses("NODE_IPS", b.StartupIPs, count, index)
+	return err
 }
 
 func centralAddresses(name string, addresses []string, count, slot int) (netip.Addr, error) {
@@ -185,7 +169,7 @@ func centralVolumes(pod *corev1.PodSpec, config map[string]any, storage string, 
 	return nil
 }
 
-func centralContainers(pod *corev1.PodSpec, in model.RenderInput, slot int, managed []corev1.EnvVar, tls bool) error {
+func centralContainers(pod *corev1.PodSpec, in model.RenderInput, slot int, tls bool) error {
 	image, err := componentImage(in, "kubeovn")
 	if err != nil {
 		return err
@@ -207,16 +191,26 @@ func centralContainers(pod *corev1.PodSpec, in model.RenderInput, slot int, mana
 		return err
 	}
 	values["ENABLE_SSL"] = strconv.FormatBool(tls)
-	values["NODE_IPS"] = strings.Join(in.Bindings[slot].StartupIPs, ",")
 	for i := range pod.Containers {
 		c := &pod.Containers[i]
 		c.Image, c.ImagePullPolicy = image, policy
+		addresses := in.Bindings[slot].StartupIPs
+		if len(in.Bindings) == 3 {
+			switch c.Name {
+			case "ovn-northd":
+				addresses = in.ServiceIPs
+			case "ovn-central":
+				// The native leader checker excludes itself by Pod IP.
+				addresses = slices.Clone(in.ServiceIPs)
+				addresses[slot] = in.Bindings[slot].Address
+			}
+		}
+		values["NODE_IPS"] = strings.Join(addresses, ",")
 		for j := range c.Env {
 			if value, ok := values[c.Env[j].Name]; ok {
 				c.Env[j].Value = value
 			}
 		}
-		c.Env = append(c.Env, managed...)
 		if !tls {
 			c.VolumeMounts = slices.DeleteFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == "kube-ovn-tls" })
 		}

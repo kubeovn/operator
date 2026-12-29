@@ -312,18 +312,6 @@ func choosePod(pods []*corev1.Pod, binding model.Binding) *corev1.Pod {
 	return selected
 }
 
-func podMatchesAddress(pod *corev1.Pod, address string) bool {
-	if pod == nil || canonicalIP(address) == "" {
-		return false
-	}
-	for _, ip := range pod.Status.PodIPs {
-		if sameIP(ip.IP, address) {
-			return true
-		}
-	}
-	return sameIP(pod.Status.PodIP, address)
-}
-
 func podReady(pod *corev1.Pod) bool {
 	if pod == nil || pod.DeletionTimestamp != nil {
 		return false

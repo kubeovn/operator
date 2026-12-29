@@ -101,6 +101,21 @@ func TestInspectReadsMountedStorageFromHostPIDHelper(t *testing.T) {
 	}
 }
 
+func TestInspectBoundStorageDoesNotReadDatabaseFiles(t *testing.T) {
+	pod := helperPod("ovs-node-b", "node-b", map[string]string{"app": "ovs"}, true, "openvswitch", "")
+	b := model.Binding{Node: "node-b", StorageID: "fs:/etc/origin/ovn", NBCID: "nc", NBSID: "ns", SBCID: "sc", SBSID: "ss"}
+	exec := &scriptedExecutor{handle: func(call execCall) (string, string, error) {
+		if strings.Contains(strings.Join(call.command, " "), "ovsdb-tool") {
+			t.Fatal("bound storage inspection must not run offline database checks")
+		}
+		return "storage_id=" + b.StorageID + "\nclean=true\nidle=true\n", "", nil
+	}}
+	host, err := newDatabaseClient(inspectClient(t, pod), exec).Inspect(t.Context(), testNamespace, b)
+	if err != nil || host.StorageID != b.StorageID || !host.Clean || !host.Idle {
+		t.Fatalf("bound storage inspection: %+v, %v", host, err)
+	}
+}
+
 func TestInspectUsesHostRootWhenHelperDoesNotMountStorage(t *testing.T) {
 	pod := helperPod("ovs-node-b", "node-b", map[string]string{"app": "ovs"},
 		true, "openvswitch", "")

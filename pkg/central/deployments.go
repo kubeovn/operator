@@ -9,6 +9,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/journal"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 	"github.com/kubeovn/kube-ovn-operator/pkg/render"
@@ -94,10 +95,11 @@ func deploymentNeedsUpdate(p *model.Pass, slot int, desired, live *appsv1.Deploy
 	if !equality.Semantic.DeepEqual(desired.Spec.Selector, live.Spec.Selector) {
 		return true, nil
 	}
-	if !equality.Semantic.DeepDerivative(desired.Spec.Template, live.Spec.Template) {
-		return true, nil
+	matches, err := health.PodTemplateMatches(&desired.Spec.Template, &live.Spec.Template)
+	if err != nil {
+		return false, fmt.Errorf("compare Central Deployment %s template: %w", desired.Name, err)
 	}
-	return false, nil
+	return !matches, nil
 }
 
 func deploymentReplicas(deployment *appsv1.Deployment) int32 {

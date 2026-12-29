@@ -387,18 +387,18 @@ spec:
                         replicas:
                           type: integer
                           default: 3
-                          description: Number of OVN Central voting members, one per selected Node. Defaults to three. The Operator rejects count changes after initial placement. A single voter has planned downtime on restart.
+                          description: Number of Central instances, one per selected Node. Fresh installs use standalone databases for one replica and Raft for three. Fixed after placement. A single replica has planned downtime on restart.
                           enum:
                             - 1
                             - 3
                         nodeSelector:
                           type: object
-                          description: On a fresh install all labels must match. Omit to use kube-ovn/role=master. Bind the first eligible Nodes in ascending name order. Adoption uses the original bindings.
+                          description: On a fresh install, an omitted or null selector inherits global.nodeSelector and otherwise defaults to kube-ovn/role=master. An explicit {} overrides the global selector and matches all eligible Nodes. Bind the first matches in ascending name order. Adoption preserves the original bindings.
                           additionalProperties:
                             type: string
                         mode:
                           type: string
-                          description: Local clustered NB and SB databases for one or three voting members. spec.config.central.mode uses the Helm-compatible lower-case cluster while public status.central.mode reports Cluster.
+                          description: Helm-compatible local Central deployment mode. The replica count and existing NB/SB storage determine the database model reported in status.central.mode.
                           enum:
                             - cluster
                         resources:
@@ -2323,19 +2323,19 @@ spec:
                               description: Oldest stable Helm source version admitted for adoption.
                         bindings:
                           type: array
-                          description: Applied Central voter bindings in slot order.
+                          description: Applied Central bindings in slot order.
                           items: &memberBindingItem
                             type: object
                             properties:
                               node:
                                 type: string
-                                description: Kubernetes Node name bound to the Central voter slot.
+                                description: Kubernetes Node name bound to the Central slot.
                               nodeUID:
                                 type: string
                                 description: Kubernetes metadata.uid of the bound Node.
                               address:
                                 type: string
-                                description: Committed host IPv4 or IPv6 address of the Raft voter.
+                                description: Committed host IPv4 or IPv6 address of the Central instance.
                               storageID:
                                 type: string
                                 description: Stable host storage identity verified for the member.
@@ -2362,6 +2362,9 @@ spec:
                               mode:
                                 type: string
                                 description: Slot startup mode such as seed, join or restart.
+                              standalone:
+                                type: boolean
+                                description: True for a single standalone NB and SB pair. Raft bindings omit this flag and retain their database identities.
                         completedAt:
                           type: string
                           format: date-time
@@ -2372,7 +2375,7 @@ spec:
                           description: Installation metadata.generation captured when the snapshot completed.
                     bindings:
                       type: array
-                      description: Active Central voter bindings in slot order.
+                      description: Active Central bindings in slot order.
                       items: *memberBindingItem
                     inventory:
                       type: object
@@ -3135,12 +3138,13 @@ spec:
                       enum:
                         - 1
                         - 3
-                      description: Committed member count in each Raft group. Readiness changes do not change the replica count.
+                      description: Committed Central instance count. Readiness changes do not change the replica count.
                     mode:
                       type: string
-                      description: Active OVN Central hostPath Raft deployment mode. status.central.mode reports Cluster while the compatible v1alpha1 input spec.config.central.mode uses lower-case cluster.
+                      description: Database model for the Central instances. A single replica preserves existing Raft data. Standalone has no Raft leaders or member IDs.
                       enum:
                         - Cluster
+                        - Standalone
                     layout:
                       type: string
                       description: Committed layout with one dedicated Deployment per slot. Absent during bootstrap or adoption until the first topology commit.
@@ -3155,7 +3159,7 @@ spec:
                       type: array
                       minItems: 1
                       maxItems: 3
-                      description: One committed IPv4 or IPv6 host address per Raft voter in slot order. Member Service ClusterIPs are excluded.
+                      description: One committed IPv4 or IPv6 host address per Central instance in slot order. Member Service ClusterIPs are excluded.
                       items:
                         type: string
                         anyOf:
@@ -3169,10 +3173,10 @@ spec:
                       description: Pod name of the current OVN Southbound Raft leader.
                     northboundHealthyMembers:
                       type: integer
-                      description: Number of OVN Northbound database members reporting healthy storage and Raft participation.
+                      description: Number of OVN Northbound instances reporting healthy storage and, for clustered databases, Raft participation.
                     southboundHealthyMembers:
                       type: integer
-                      description: Number of OVN Southbound database members reporting healthy storage and Raft participation.
+                      description: Number of OVN Southbound instances reporting healthy storage and, for clustered databases, Raft participation.
                 tls:
                   type: object
                   description: Observed OVN TLS transport and active certificate metadata. Contains no key material.
