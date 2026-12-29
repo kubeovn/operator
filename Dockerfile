@@ -4,11 +4,11 @@ ARG GO_VERSION=1.27.5
 ARG GO_IMAGE=golang:${GO_VERSION}
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot
 
-FROM --platform=${BUILDPLATFORM:-linux/amd64} ${GO_IMAGE} AS builder
+FROM --platform=${BUILDPLATFORM} ${GO_IMAGE} AS builder
 WORKDIR /src
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=dev
 
 COPY go.mod go.sum ./

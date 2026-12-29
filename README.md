@@ -112,6 +112,16 @@ The integration harness installs the exact CRDs and rendered admission policies 
 
 ## Build and test
 
+[GitHub Actions](.github/workflows/ci.yaml) runs on pull requests, pushes to `main`,
+`release-*` and `feature/**` branches, and manual dispatch. It checks Go
+formatting, lint, unit tests, the Helm Chart and Kind fixtures, and runs
+the API and controller integration tests in envtest. Native Linux amd64
+and arm64 runners each build and start the Operator image. Download either
+image artifact and run `docker load -i operator.tar` to use it locally.
+The three-node Kind job loads the amd64 artifact and tests installation,
+readiness, admission and Pod traffic against the branch's Kube-OVN version.
+CI saves JUnit reports and publishes no images to a registry.
+
 Prerequisites for the local gates are Go `1.27.5`, Helm for the Chart fixture and lint, Docker for image builds, and `golangci-lint` for `make lint`. OLM bundle generation and validation additionally require `operator-sdk` `1.42.3`. Chart users need no OLM or SDK. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Integration tests require etcd, kube-apiserver, and kubectl from envtest. End-to-end targets require Kubernetes `1.30` or later.
 
 ```sh
