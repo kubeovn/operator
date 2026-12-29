@@ -112,7 +112,7 @@ func TestManagerOptions(t *testing.T) {
 		Namespace:              "operator-system",
 		HealthProbeBindAddress: "127.0.0.1:9091",
 		LeaderElection:         true,
-		BundlePath:             "/tmp/bundle.json",
+		ReleasePath:            "/tmp/release.json",
 	}
 	got := managerOptions(opts, scheme)
 	if got.Scheme != scheme || got.LeaderElectionNamespace != "operator-system" || !got.LeaderElection {

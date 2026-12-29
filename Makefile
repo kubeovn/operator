@@ -7,7 +7,7 @@ TAG ?= $(VERSION)
 BINARY := bin/kube-ovn-operator
 LDFLAGS ?= -s -w -X main.version=$(VERSION)
 
-.PHONY: all build test unit-test fmt fmt-check vet lint check verify-bundle image clean
+.PHONY: all build test unit-test fmt fmt-check vet lint check verify-release image clean
 
 all: build
 
@@ -32,12 +32,12 @@ vet:
 lint: fmt-check vet
 	$(GOLANGCI_LINT) run ./...
 
-check: fmt-check vet unit-test build
+check: fmt-check vet verify-release unit-test build
 
-verify-bundle: bundle.json
-	$(GO) run -mod=readonly ./cmd/verify-bundle "$<"
+verify-release: config/kube-ovn/release.json
+	$(GO) run -mod=readonly ./cmd/verify-release "$<"
 
-image: verify-bundle
+image: verify-release
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG) .
 
 clean:

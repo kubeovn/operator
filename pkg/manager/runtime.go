@@ -82,9 +82,9 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("create direct Kubernetes client: %w", err)
 	}
-	bundle, err := release.Load(opts.BundlePath)
+	bundle, err := release.Load(opts.ReleasePath)
 	if err != nil {
-		return fmt.Errorf("load release bundle %s: %w", opts.BundlePath, err)
+		return fmt.Errorf("load release manifest %s: %w", opts.ReleasePath, err)
 	}
 	database, err := raft.New(restConfig, direct)
 	if err != nil {

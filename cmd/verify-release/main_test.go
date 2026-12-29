@@ -81,14 +81,14 @@ func TestCrossVersionSources(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	t.Run("syntax only", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5"}, "v1.16.23")
+		releasePath := writeTestRelease(t, "v1.18.0", []string{"v1.17.5"}, "v1.16.23")
 		called := false
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			called = true
 			return nil
 		}
 		var stdout, stderr bytes.Buffer
-		if code := run([]string{bundlePath}, &stdout, &stderr, execute); code != 0 {
+		if code := run([]string{releasePath}, &stdout, &stderr, execute); code != 0 {
 			t.Fatalf("run() exit code = %d, stderr = %q", code, stderr.String())
 		}
 		if called {
@@ -100,14 +100,14 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("opaque version without cross-version sources skips schema inputs", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "dev", nil, "")
+		releasePath := writeTestRelease(t, "dev", nil, "")
 		called := false
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			called = true
 			return nil
 		}
 		var stdout, stderr bytes.Buffer
-		args := []string{"-verify-schema", "-kube-ovn-dir", "missing", "-schema-dir", "missing", bundlePath}
+		args := []string{"-verify-schema", "-kube-ovn-dir", "missing", "-schema-dir", "missing", releasePath}
 		if code := run(args, &stdout, &stderr, execute); code != 0 {
 			t.Fatalf("run() exit code = %d, stderr = %q", code, stderr.String())
 		}
@@ -120,14 +120,14 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("same version skips schema inputs", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.18.0"}, "v1.18.0")
+		releasePath := writeTestRelease(t, "v1.18.0", []string{"v1.18.0"}, "v1.18.0")
 		called := false
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			called = true
 			return nil
 		}
 		var stdout, stderr bytes.Buffer
-		args := []string{"-verify-schema", "-kube-ovn-dir", "missing", "-schema-dir", "missing", bundlePath}
+		args := []string{"-verify-schema", "-kube-ovn-dir", "missing", "-schema-dir", "missing", releasePath}
 		if code := run(args, &stdout, &stderr, execute); code != 0 {
 			t.Fatalf("run() exit code = %d, stderr = %q", code, stderr.String())
 		}
@@ -137,7 +137,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("cross version invokes helper with sorted distinct sources", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5", "v1.18.0", "v1.17.5"}, "v1.16.23")
+		releasePath := writeTestRelease(t, "v1.18.0", []string{"v1.17.5", "v1.18.0", "v1.17.5"}, "v1.16.23")
 		schemaDir := filepath.Join(t.TempDir(), "schemas with space")
 		helperPath, err := filepath.Abs("hack/verify-ovn-schema.go")
 		if err != nil {
@@ -151,7 +151,7 @@ func TestRun(t *testing.T) {
 			return nil
 		}
 		var stdout, stderr bytes.Buffer
-		args := []string{"-verify-schema", "-kube-ovn-dir", "target with space", "-schema-dir", schemaDir, bundlePath}
+		args := []string{"-verify-schema", "-kube-ovn-dir", "target with space", "-schema-dir", schemaDir, releasePath}
 		if code := run(args, &stdout, &stderr, execute); code != 0 {
 			t.Fatalf("run() exit code = %d, stderr = %q", code, stderr.String())
 		}
@@ -168,13 +168,13 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("helper failure is propagated", func(t *testing.T) {
-		bundlePath := writeTestBundle(t, "v1.18.0", []string{"v1.17.5"}, "v1.16.23")
+		releasePath := writeTestRelease(t, "v1.18.0", []string{"v1.17.5"}, "v1.16.23")
 		sentinel := errors.New("schema helper rejected source")
 		execute := func(context.Context, string, []string, io.Writer, io.Writer) error {
 			return sentinel
 		}
 		var stdout, stderr bytes.Buffer
-		args := []string{"-verify-schema", bundlePath}
+		args := []string{"-verify-schema", releasePath}
 		if code := run(args, &stdout, &stderr, execute); code != 1 {
 			t.Fatalf("run() exit code = %d, want 1", code)
 		}
@@ -184,7 +184,7 @@ func TestRun(t *testing.T) {
 	})
 }
 
-func writeTestBundle(t *testing.T, version string, upgradeFrom []string, minimumAdoptVersion string) string {
+func writeTestRelease(t *testing.T, version string, upgradeFrom []string, minimumAdoptVersion string) string {
 	t.Helper()
 	raw, err := json.Marshal(model.Bundle{
 		OperatorVersion:  "v0.1.0",
@@ -203,7 +203,7 @@ func writeTestBundle(t *testing.T, version string, upgradeFrom []string, minimum
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "bundle.json")
+	path := filepath.Join(t.TempDir(), "release.json")
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}

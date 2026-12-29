@@ -15,8 +15,8 @@ const (
 
 	// DefaultHealthProbeBindAddr is the listen address for /healthz and /readyz.
 	DefaultHealthProbeBindAddr = ":8081"
-	// DefaultBundlePath is the immutable component release bundle baked into the image.
-	DefaultBundlePath = "/etc/kube-ovn-operator/bundle.json"
+	// DefaultReleasePath is the component release manifest baked into the image.
+	DefaultReleasePath = "/etc/kube-ovn-operator/release.json"
 )
 
 // Options configures the long-running Operator process.
@@ -24,7 +24,7 @@ type Options struct {
 	Namespace              string
 	HealthProbeBindAddress string
 	LeaderElection         bool
-	BundlePath             string
+	ReleasePath            string
 }
 
 func defaultOptions(getenv func(string) string) Options {
@@ -32,7 +32,7 @@ func defaultOptions(getenv func(string) string) Options {
 		Namespace:              getenv("POD_NAMESPACE"),
 		HealthProbeBindAddress: DefaultHealthProbeBindAddr,
 		LeaderElection:         true,
-		BundlePath:             DefaultBundlePath,
+		ReleasePath:            DefaultReleasePath,
 	}
 }
 
@@ -43,8 +43,8 @@ func (o Options) validate() error {
 	if strings.TrimSpace(o.HealthProbeBindAddress) == "" {
 		return errors.New("--health-probe-bind-address must not be empty")
 	}
-	if strings.TrimSpace(o.BundlePath) == "" {
-		return errors.New("--bundle must not be empty")
+	if strings.TrimSpace(o.ReleasePath) == "" {
+		return errors.New("--release must not be empty")
 	}
 	return nil
 }
@@ -56,7 +56,15 @@ func parseRunOptions(args []string, stderr io.Writer, getenv func(string) string
 	flags.StringVar(&opts.Namespace, "namespace", opts.Namespace, "Namespace containing the Operator Deployment and leader Lease")
 	flags.StringVar(&opts.HealthProbeBindAddress, "health-probe-bind-address", opts.HealthProbeBindAddress, "Address for the /healthz and /readyz endpoints")
 	flags.BoolVar(&opts.LeaderElection, "leader-elect", opts.LeaderElection, "Elect one Network Controller before dispatching network changes")
-	flags.StringVar(&opts.BundlePath, "bundle", opts.BundlePath, "Path to the release bundle bound to this Operator build")
+	flags.StringVar(&opts.ReleasePath, "release", opts.ReleasePath, "Path to the component release manifest")
+	flags.Func("bundle", "Deprecated alias for --release", func(path string) error {
+		// Older Helm and OLM Deployments keep this argument during image-only upgrades.
+		if path == "/etc/kube-ovn-operator/bundle.json" {
+			path = DefaultReleasePath
+		}
+		opts.ReleasePath = path
+		return nil
+	})
 	if err := flags.Parse(args); err != nil {
 		return Options{}, err
 	}

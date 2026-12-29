@@ -5,7 +5,6 @@
 *.prof
 .DS_Store
 .idea/
-/bundle.json
 /ovn-schemas/
 /hack/e2e/__pycache__/
 /.gocache/

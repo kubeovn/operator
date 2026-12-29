@@ -16,10 +16,10 @@ func TestExecuteDispatch(t *testing.T) {
 		},
 		getenv: func(string) string { return "ops" },
 	}
-	if err := execute(context.Background(), []string{"--leader-elect=false", "--bundle=/tmp/bundle.json"}, &bytes.Buffer{}, deps); err != nil {
+	if err := execute(context.Background(), []string{"--leader-elect=false", "--release=/tmp/release.json"}, &bytes.Buffer{}, deps); err != nil {
 		t.Fatalf("execute() error = %v", err)
 	}
-	if got.Namespace != "ops" || got.LeaderElection || got.BundlePath != "/tmp/bundle.json" {
+	if got.Namespace != "ops" || got.LeaderElection || got.ReleasePath != "/tmp/release.json" {
 		t.Fatalf("run options = %+v", got)
 	}
 }

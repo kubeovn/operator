@@ -11,7 +11,7 @@ Helm and OLM Classic are independent management-plane alternatives. Install only
 - Kubernetes `1.30` or later (`kubeVersion: ">=1.30.0-0"`) with `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` enabled.
 - Helm. The Chart is rendered with `--kube-version 1.30.0` or newer and rejects earlier Kubernetes versions.
 - API access before the primary CNI exists, with `kube-proxy` or equivalent forwarding ClusterIPs from `hostNetwork` Pods.
-- An Operator image whose entrypoint implements the Controller. The image carries the immutable component release bundle at `/etc/kube-ovn-operator/bundle.json` and runs as a non-root user. It has no `init` subcommand.
+- An Operator image whose entrypoint implements the Controller. The image carries the read-only component release manifest at `/etc/kube-ovn-operator/release.json` and runs as a non-root user. It has no `init` subcommand.
 
 ## Install the management plane
 

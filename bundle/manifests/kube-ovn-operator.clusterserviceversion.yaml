@@ -325,7 +325,6 @@ spec:
                 - --namespace=$(POD_NAMESPACE)
                 - --health-probe-bind-address=:8081
                 - --leader-elect=true
-                - --bundle=/etc/kube-ovn-operator/bundle.json
                 env:
                 - name: POD_NAMESPACE
                   valueFrom:

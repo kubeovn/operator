@@ -51,7 +51,7 @@ func testNodes(architectures ...string) []corev1.Node {
 
 func TestLoadNormalizesJSONAndYAML(t *testing.T) {
 	directory := t.TempDir()
-	path := filepath.Join(directory, "bundle.json")
+	path := filepath.Join(directory, "release.json")
 	raw := `{
   "operatorVersion": " v0.1.0 ",
   "version": "v1.18.0",
@@ -86,7 +86,7 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
 		t.Fatalf("minimumAdoptVersion = %q", bundle.MinimumAdoptVersion)
 	}
 
-	yamlPath := filepath.Join(directory, "bundle.yaml")
+	yamlPath := filepath.Join(directory, "release.yaml")
 	data, err := Marshal(bundle)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +139,7 @@ func TestDecodeRejectsUnsafeBundleInputs(t *testing.T) {
 }
 
 func TestWriteFileRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "bundle.json")
+	path := filepath.Join(t.TempDir(), "release.json")
 	bundle := testBundle()
 	if err := WriteFile(path, bundle); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
@@ -155,7 +155,7 @@ func TestWriteFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "bundle.json" {
+	if len(entries) != 1 || entries[0].Name() != "release.json" {
 		t.Fatalf("temporary files left behind: %v", entries)
 	}
 }

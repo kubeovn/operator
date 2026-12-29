@@ -343,5 +343,5 @@ Use these additional checks on the corresponding fixtures. Their IDs are separat
 
 - Every mutating run records the exact kubeconfig context, Operator image and installed bundle revision outside the repository.
 - A failed or timed-out lifecycle run is inspected before cluster reuse because an API operation can still be in progress on the server.
-- Keep private TLS material, kubeconfigs, registry credentials and release bundles out of reports and commits.
+- Keep private TLS material, kubeconfigs, registry credentials and local test overrides out of reports and commits.
 - A scenario is accepted only when the observed API objects, status conditions and live data-plane behavior match the row. Collect resource or traffic evidence alongside relevant logs.

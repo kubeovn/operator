@@ -26,8 +26,8 @@ func TestParseRunOptionsDefaults(t *testing.T) {
 	if opts.HealthProbeBindAddress != DefaultHealthProbeBindAddr || !opts.LeaderElection {
 		t.Fatalf("probe/leader defaults = %q/%v", opts.HealthProbeBindAddress, opts.LeaderElection)
 	}
-	if opts.BundlePath != DefaultBundlePath {
-		t.Fatalf("BundlePath = %q, want %q", opts.BundlePath, DefaultBundlePath)
+	if opts.ReleasePath != DefaultReleasePath {
+		t.Fatalf("ReleasePath = %q, want %q", opts.ReleasePath, DefaultReleasePath)
 	}
 }
 
@@ -37,7 +37,7 @@ func TestParseRunOptionsOverrides(t *testing.T) {
 		"--namespace=ops",
 		"--health-probe-bind-address=127.0.0.1:9090",
 		"--leader-elect=false",
-		"--bundle=/tmp/bundle.json",
+		"--release=/tmp/release.json",
 	}
 	opts, err := parseRunOptions(args, &stderr, func(string) string { return "" })
 	if err != nil {
@@ -46,8 +46,20 @@ func TestParseRunOptionsOverrides(t *testing.T) {
 	if opts.Namespace != "ops" {
 		t.Fatalf("Namespace = %q, want ops", opts.Namespace)
 	}
-	if opts.HealthProbeBindAddress != "127.0.0.1:9090" || opts.LeaderElection || opts.BundlePath != "/tmp/bundle.json" {
+	if opts.HealthProbeBindAddress != "127.0.0.1:9090" || opts.LeaderElection || opts.ReleasePath != "/tmp/release.json" {
 		t.Fatalf("unexpected options: %+v", opts)
+	}
+}
+
+func TestLegacyBundleArgument(t *testing.T) {
+	for _, tt := range []struct{ path, want string }{
+		{"/etc/kube-ovn-operator/bundle.json", DefaultReleasePath},
+		{"/custom/bundle.json", "/custom/bundle.json"},
+	} {
+		opts, err := parseRunOptions([]string{"--bundle=" + tt.path}, &bytes.Buffer{}, func(string) string { return "ops" })
+		if err != nil || opts.ReleasePath != tt.want {
+			t.Errorf("--bundle=%s: ReleasePath = %q, err = %v, want %q", tt.path, opts.ReleasePath, err, tt.want)
+		}
 	}
 }
 
@@ -56,9 +68,9 @@ func TestParseRunOptionsRejectsInvalidInput(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "missing namespace", args: []string{"--bundle=/bundle.json"}},
+		{name: "missing namespace", args: []string{"--release=/release.json"}},
 		{name: "empty health address", args: []string{"--namespace=ops", "--health-probe-bind-address="}},
-		{name: "empty bundle", args: []string{"--namespace=ops", "--bundle="}},
+		{name: "empty release", args: []string{"--namespace=ops", "--release="}},
 		{name: "positional argument", args: []string{"--namespace=ops", "extra"}},
 		{name: "removed webhook port", args: []string{"--namespace=ops", "--webhook-port=9443"}},
 		{name: "removed webhook cert dir", args: []string{"--namespace=ops", "--webhook-cert-dir=/etc/webhook"}},
@@ -80,7 +92,7 @@ func TestParseRunOptionsHelp(t *testing.T) {
 		t.Fatalf("parseRunOptions(--help) error = %v, want flag.ErrHelp", err)
 	}
 	help := stderr.String()
-	for _, flagName := range []string{"-bundle", "-health-probe-bind-address", "-leader-elect", "-namespace"} {
+	for _, flagName := range []string{"-release", "-health-probe-bind-address", "-leader-elect", "-namespace"} {
 		if !strings.Contains(help, flagName) {
 			t.Errorf("help output does not list %s: %s", flagName, help)
 		}

@@ -1,4 +1,4 @@
-// Command verify-bundle validates a release profile before image assembly.
+// Command verify-release validates a release profile before image assembly.
 package main
 
 import (
@@ -27,7 +27,7 @@ type options struct {
 	verifySchema bool
 	kubeOVNDir   string
 	schemaDir    string
-	bundlePath   string
+	releasePath  string
 }
 
 type commandExecutor func(context.Context, string, []string, io.Writer, io.Writer) error
@@ -48,7 +48,7 @@ func run(args []string, stdout, stderr io.Writer, execute commandExecutor) int {
 		return 2
 	}
 
-	bundle, err := release.Load(opts.bundlePath)
+	bundle, err := release.Load(opts.releasePath)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -69,7 +69,7 @@ func run(args []string, stdout, stderr io.Writer, execute commandExecutor) int {
 }
 
 func parseOptions(args []string) (options, error) {
-	flags := flag.NewFlagSet("verify-bundle", flag.ContinueOnError)
+	flags := flag.NewFlagSet("verify-release", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var opts options
 	flags.BoolVar(&opts.verifySchema, "verify-schema", false, "validate cross-version sources against the target OVN models")
@@ -79,15 +79,15 @@ func parseOptions(args []string) (options, error) {
 		return options{}, err
 	}
 	if flags.NArg() != 1 {
-		return options{}, errors.New("verify-bundle requires exactly one bundle path")
+		return options{}, errors.New("verify-release requires exactly one release manifest path")
 	}
-	opts.bundlePath = flags.Arg(0)
+	opts.releasePath = flags.Arg(0)
 	return opts, nil
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: verify-bundle PATH")
-	fmt.Fprintln(w, "       verify-bundle -verify-schema [-kube-ovn-dir DIR] [-schema-dir DIR] PATH")
+	fmt.Fprintln(w, "usage: verify-release PATH")
+	fmt.Fprintln(w, "       verify-release -verify-schema [-kube-ovn-dir DIR] [-schema-dir DIR] PATH")
 }
 
 func crossVersionSources(bundle model.Bundle) ([]string, error) {

@@ -2,7 +2,7 @@
 
 `kube-ovn-operator` manages the primary Kube-OVN network directly through Kubernetes APIs. It renders and reconciles Kube-OVN components from its own templates and observes their state from live resources. The Operator management plane is installed by either the Helm Chart or OLM Classic. These are independent alternatives for installing, upgrading, removing and packaging this Operator. Never run the Helm-installed and OLM-installed Kube-OVN Operator managers in the same cluster. Installing Helm tooling and OLM Classic tooling together is not itself a conflict. Helm is also used during phase-one adoption to read an existing Kube-OVN operand release. Operand release import is independent of the management-plane installer. Helm is not part of ongoing component reconciliation.
 
-Supported component versions and transitions come from the immutable release bundle built into each Operator image.
+See [`config/kube-ovn/release.json`](config/kube-ovn/release.json) for the Kube-OVN version and image digests on this branch. The [Kube-OVN release guide](config/kube-ovn/README.md) explains each field and how to update it.
 
 Kube-OVN Operator is licensed under the [Apache License, Version 2.0](LICENSE).
 
@@ -76,7 +76,8 @@ Admission is native Kubernetes admission:
 | Path | Responsibility |
 |---|---|
 | `cmd/main.go` | SDK-compatible long-running Operator entrypoint built from `./cmd`. |
-| `cmd/verify-bundle` | Release bundle validation used during image assembly. |
+| [`config/kube-ovn/release.json`](config/kube-ovn/release.json) | Kube-OVN release manifest for this branch. |
+| `cmd/verify-release` | Release manifest validation for `make check` and `make image`. |
 | `pkg/manager` | controller-runtime setup, leader election, readiness checks for CRDs and native admission policies, watches, and CLI dispatch. |
 | `pkg/apis/operator/v1alpha1` | Typed phase-one API, status protocol types, and generated deepcopy code. |
 | `pkg/controller` | Singleton reconciliation, status commit, checkpoint ordering and lifecycle evaluation. |
@@ -100,7 +101,7 @@ Admission is native Kubernetes admission:
 
 The project uses an Operator SDK `go/v4` layout with controller-runtime. The reviewed API schema is shared by both management-plane paths. `charts/kube-ovn-operator/crds/` and `config/crd/bases/` match, with parity tests guarding the equivalence. `controller-gen` generates only `pkg/apis/operator/v1alpha1/zz_generated.deepcopy.go` from the Go API types.
 
-Helm and OLM packaging are independent build paths. OLM packaging uses the SDK release inputs under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`, plus the separate `config/olm/prerequisites.yaml`. The generated OLM `bundle/` is independent of the runtime component `bundle.json` and is not built from the Helm Chart.
+Helm and OLM packaging are independent build paths. OLM packaging uses the SDK release inputs under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`, plus the separate `config/olm/prerequisites.yaml`. The generated OLM `bundle/` is independent of the component release manifest `config/kube-ovn/release.json` and is not built from the Helm Chart.
 
 Use these commands after API type changes:
 
@@ -122,36 +123,20 @@ helm template kube-ovn-operator ./charts/kube-ovn-operator \
   --namespace kube-ovn-system --include-crds
 ```
 
-`make check` runs formatting verification, `go vet`, unit tests, and `make build`, producing `bin/kube-ovn-operator` from `./cmd`. `make test-integration` runs `./test/integration/...` with the `integration` build tag. When `KUBEBUILDER_ASSETS` is unset, the test tries to download envtest `1.34.1`. Set `KUBEBUILDER_ASSETS` to an existing binary directory for offline runs.
+`make check` runs formatting verification, `go vet`, `make verify-release`, unit tests, and `make build`, producing `bin/kube-ovn-operator` from `./cmd`. `make test-integration` runs `./test/integration/...` with the `integration` build tag. When `KUBEBUILDER_ASSETS` is unset, the test tries to download envtest `1.34.1`. Set `KUBEBUILDER_ASSETS` to an existing binary directory for offline runs.
 
 Use `make test-kind` to validate the Kind runner, fixtures and helper scripts offline, including the native admission dry-run enforcement check and no-wait management bootstrap regression, and `make test-e2e-list` to discover Ginkgo cases. With a local Operator image, `make e2e` provisions a three-node Kind cluster, installs the Operator, runs fresh installation and network checks, and deletes the cluster. For an existing cluster, `make test-e2e` defaults to read-only checks and requires an explicit kubeconfig and context. See the [E2E guide](test/e2e/README.md) for image requirements, adoption and debugging.
 
 A passing suite covers only its fixture and build. The [scenario matrix](test/e2e/scenarios.md) distinguishes automated, partial, qualification, integration, fault-injection and manual evidence; this repository does not claim that every scenario is tested for every build.
 
-## Release bundle and image
+## Kube-OVN release manifest and Operator image
 
-The image must contain one qualified release bundle at `/etc/kube-ovn-operator/bundle.json`. `bundle.json` is not committed to this repository because component versions, image digests, and compatibility ranges belong to a release build. It is independent of the OLM bundle under `bundle/`.
-
-Required fields are `operatorVersion`, `version`, `templateRevision`, `profileID`, `digests`, and `architectures`. `digests` must contain lowercase `sha256` digests for `kubeovn`, `natGw`, and `dpdk`.
-
-The optional `minimumAdoptVersion` is a stable semantic version no newer than `version`. Adoption admits stable Helm source versions from `minimumAdoptVersion` through `version`, inclusive. Omitting it disables adoption. The v1.18.0 baseline sets the minimum to `v1.16.23`. The optional `upgradeFrom` lists exact Operator-managed releases admitted for an upgrade. Version qualification is offline and never inferred at runtime.
+Each branch carries its own [`config/kube-ovn/release.json`](config/kube-ovn/release.json). Both Helm and OLM use the Operator image built with that manifest. See the [Kube-OVN release guide](config/kube-ovn/README.md) for field definitions, image digests, adoption and upgrade rules, and the optional OVN schema check.
 
 ```sh
-go run -mod=readonly ./cmd/verify-bundle bundle.json
-make verify-bundle
+make verify-release
 make image VERSION=v0.1.0 IMAGE=registry.example.com/kubeovn/kube-ovn-operator TAG=v0.1.0
 ```
-
-`go run -mod=readonly ./cmd/verify-bundle bundle.json` and `make verify-bundle` check bundle structure and syntax only. They do not require target clients to read every source schema, adjacent source trees, or access to an image registry. `make image` runs `verify-bundle` before building the image. Running `docker build` directly skips it. The container runs as UID `65532`.
-
-Release engineers can run an optional offline model diagnostic:
-
-```sh
-go run -mod=readonly ./cmd/verify-bundle -verify-schema \
-  -kube-ovn-dir ../kube-ovn -schema-dir ovn-schemas bundle.json
-```
-
-This diagnostic checks the target Kube-OVN checkout's NB and SB `libovsdb` models against the source and target schemas. `-kube-ovn-dir` defaults to `../kube-ovn`. `-schema-dir` defaults to `ovn-schemas/` and must contain `<VERSION>/ovn-nb.ovsschema` and `<VERSION>/ovn-sb.ovsschema` for the target `version`, `minimumAdoptVersion` when set, and every `upgradeFrom` source. A model mismatch indicates a possible transient wait during a mixed-version rollout. The boundary check does not prove compatibility across the full admitted adoption range. Raise `minimumAdoptVersion` or add explicit upgrade sources only after qualifying storage compatibility, client behavior, mixed-version rollout, readiness, and the actual images.
 
 ## Install the management plane
 
@@ -295,7 +280,7 @@ Fresh installation applies only to an empty primary-network install. Existing Ku
 
 The Operator selects the first matching Nodes in ascending name order. An omitted or null `spec.config.central.nodeSelector` inherits `spec.config.global.nodeSelector`. If neither selector is set, Central requires `kube-ovn/role=master`. Set `central.nodeSelector: {}` to allow any eligible Node, even when a global selector is set. Immediately after fresh binding, `replicas`, `nodeSelector`, network stack, network identity, MTU, and TLS trust mode become fixed by the safe-change rules.
 
-Pin the upstream Kube-OVN v1.18.0 image digest in the release bundle. The standard Central entrypoint initializes empty hostPath storage according to `spec.config.central.replicas`.
+The Operator uses the upstream Kube-OVN image pinned in [`config/kube-ovn/release.json`](config/kube-ovn/release.json). The standard Central entrypoint initializes empty hostPath storage according to `spec.config.central.replicas`.
 
 | Replicas | Fresh NB and SB databases | `status.central.mode` |
 | --- | --- | --- |
@@ -337,11 +322,11 @@ Moving a single replica from the shared Deployment to its dedicated Deployment i
 
 ## Reconcile configuration and component versions
 
-For the Operator, `spec.config` and its bundled component release are both desired state. A configuration edit, a newly deployed Operator bundle, or both enter the same managed update path. A configuration-only change can retain the applied component version. A bundle that changes any effective template, image digest, or component version creates a component release transition.
+For the Operator, `spec.config` and its bundled component release are both desired state. A configuration edit, a newly deployed Operator image, or both enter the same managed update path. A configuration-only change can retain the applied component version. A manifest change to the template revision, image digests, or component version creates a component release transition.
 
 `spec.upgrade.paused: true` holds an eligible component release transition at its next verified safe checkpoint. It does not stop observation or a compatible configuration change that the installed renderer can apply. To suspend all managed writes, set `spec.managementState: Unmanaged` and wait for `ReconciliationPaused=True`. The next reconciliation pass samples the state before writing, stops managed changes, and continues status observation. Return to `Managed` to resume from durable checkpoints stored in structured status.
 
-The controller never waits forever on a vanished previous Pod. It verifies issued writes and applies the latest compatible target. Central updates remain serial. A new target must be admitted by the running bundle. Incompatible downgrades and unqualified transitions are rejected instead of being guessed.
+The controller never waits forever on a vanished previous Pod. It verifies issued writes and applies the latest compatible target. Central updates remain serial. The running Operator checks each transition against its release manifest. Incompatible downgrades and unqualified transitions are rejected instead of being guessed.
 
 If a workload remains unavailable, inspect `status.reconciliation`, `status.components`, `status.upgrade`, Pod events, and logs. Fix the configuration, scheduling, image availability, or cluster prerequisite and let reconciliation continue.
 
@@ -416,7 +401,7 @@ There is no automatic rollback. The Operator repairs supported drift only after 
 
 OLM Classic is a standalone management-plane alternative. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Both alternatives use the same Operator image. The Operator command entrypoint is `cmd/main.go`, built from `./cmd`. The OLM package is `kube-ovn-operator` on the stable channel, version `0.1.0`, default namespace `kube-ovn-operator-system`, ServiceAccount `kube-ovn-operator`, with `minKubeVersion` `1.30.0`. No `KubeOVNInstallation` instance ships alongside the CSV.
 
-SDK release inputs live under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`. `make bundle` builds the OLM bundle from these inputs with `operator-sdk` `1.42.3`, not from the Helm Chart. `make bundle-validate` validates the bundle. `make bundle-build` builds the bundle image. The generated OLM `bundle/` is independent of the runtime component `bundle.json`. The bundle contains the two management CRDs, RBAC, the Operator Deployment with the same hostNetwork, single-replica, `RollingUpdate` limits and default NotReady toleration, and CSV metadata. It contains no operand CRDs, singleton CR instance, ConfigMap, admission webhook or TLS material, or init resources.
+SDK release inputs live under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`. `make bundle` builds the OLM bundle from these inputs with `operator-sdk` `1.42.3`, not from the Helm Chart. `make bundle-validate` validates the bundle. `make bundle-build` builds the bundle image. The generated OLM `bundle/` is independent of the component release manifest `config/kube-ovn/release.json`. The bundle contains the two management CRDs, RBAC, the Operator Deployment with the same hostNetwork, single-replica, `RollingUpdate` limits and default NotReady toleration, and CSV metadata. It contains no operand CRDs, singleton CR instance, ConfigMap, admission webhook or TLS material, or init resources.
 
 SDK `1.42.3` rejects ValidatingAdmissionPolicy and binding objects in a `registry+v1` bundle. Separately deliver `config/olm/prerequisites.yaml` as a release artifact ready for `kubectl apply --server-side -f config/olm/prerequisites.yaml` before the Subscription. The artifact contains the five policy and binding pairs and uses the actual Operator ServiceAccount identity in the deployment namespace. The default namespace is `kube-ovn-operator-system`. For a custom namespace run `make olm-prerequisites-render OLM_NAMESPACE=<namespace>` and apply `dist/olm/prerequisites.yaml`. Only the exact Operator ServiceAccount identities change and the renderer needs no Helm. See [docs/olm.md](docs/olm.md) for the standalone OLM administrator procedure.
 
@@ -428,4 +413,4 @@ The OLM targets are `make bundle`, `make bundle-validate`, `make bundle-build`, 
 
 Phase one supports primary CNI on standalone Kubernetes, Geneve, IPv4, IPv6, or dual stack, hostPath database storage, and one or three Central instances. Kubernetes `1.30` or later is required for native ValidatingAdmissionPolicy admission. It relies on `kube-proxy` or equivalent ClusterIP forwarding from `hostNetwork` Pods before the primary CNI is ready. ANP is disabled by default; enabling it requires the externally supplied Network Policy API CRDs described in [Network Policy APIs (ANP)](#network-policy-apis-anp).
 
-Unsupported profiles include mixed NB/SB database models, database format conversion, PVC-backed databases, hosted control planes, secondary CNI, and unsupported network modes. The project does not implement `KubeOVNOperation`, database backup/restore, image pre-pull, registry preflight, automatic rollback, or a rollback token. Supported Operator/component version pairs must be declared by a tested release bundle. This repository does not claim a production compatibility matrix without that release qualification.
+Unsupported profiles include mixed NB/SB database models, database format conversion, PVC-backed databases, hosted control planes, secondary CNI, and unsupported network modes. The project does not implement `KubeOVNOperation`, database backup/restore, image pre-pull, registry preflight, automatic rollback, or a rollback token. Supported Operator/component version pairs must be declared in a tested release manifest. This repository does not claim a production compatibility matrix without that release qualification.

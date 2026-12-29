@@ -1,0 +1,14 @@
+{
+  "operatorVersion": "v0.1.0",
+  "version": "v1.18.0",
+  "templateRevision": "native-1fe8e86",
+  "profileID": "kube-ovn-v1.18.0-amd64",
+  "digests": {
+    "kubeovn": "sha256:7774a64509637ab9bd6d7f05078586f2d177427c2ada163782cc0fbb5a9a78ce",
+    "natGw": "sha256:8f109f8b92c2e7bf67bff2d75446f4a83295a450c2bba9bd28856944b7544737",
+    "dpdk": "sha256:6e606ec6760b323f9dee354d454702e9b328b806a538d8cf8f0fc1985137e8aa"
+  },
+  "architectures": ["amd64"],
+  "upgradeFrom": ["v1.17.5"],
+  "minimumAdoptVersion": "v1.16.23"
+}

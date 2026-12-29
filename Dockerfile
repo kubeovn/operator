@@ -16,13 +16,15 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
-    -o /out/kube-ovn-operator ./cmd
+    -o /out/usr/local/bin/kube-ovn-operator ./cmd
 
-FROM --platform=${TARGETPLATFORM:-linux/amd64} ${RUNTIME_IMAGE}
+# COPY --chmod=0444 can also remove search permission from new parent directories.
+RUN install -D -m 0444 config/kube-ovn/release.json /out/etc/kube-ovn-operator/release.json && \
+    install -D -m 0444 LICENSE /out/usr/share/licenses/kube-ovn-operator/LICENSE && \
+    install -D -m 0444 pkg/render/assets/crds/LICENSE.network-policy-api /out/usr/share/licenses/network-policy-api/LICENSE
+
+FROM ${RUNTIME_IMAGE}
 WORKDIR /
-COPY --from=builder /out/kube-ovn-operator /usr/local/bin/kube-ovn-operator
-COPY --chmod=0444 LICENSE /usr/share/licenses/kube-ovn-operator/LICENSE
-COPY --chmod=0444 pkg/render/assets/crds/LICENSE.network-policy-api /usr/share/licenses/network-policy-api/LICENSE
-COPY --chmod=0444 bundle.json /etc/kube-ovn-operator/bundle.json
+COPY --from=builder /out/ /
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/kube-ovn-operator"]

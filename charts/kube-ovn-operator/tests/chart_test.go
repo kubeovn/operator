@@ -30,7 +30,6 @@ var expectedArgs = []string{
 	"--namespace=$(POD_NAMESPACE)",
 	"--health-probe-bind-address=:8081",
 	"--leader-elect=true",
-	"--bundle=/etc/kube-ovn-operator/bundle.json",
 }
 
 func TestManagementCRDs(t *testing.T) {
