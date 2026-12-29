@@ -1580,8 +1580,13 @@ spec:
                         description: Enable Kubernetes network policies.
                         type: boolean
                       enforcement:
-                        description: Lowercase mode passed to --np-enforcement. The
-                          Operator defaults to standard and also supports lax.
+                        description: Network policy enforcement mode passed to --np-enforcement.
+                          The API leaves this field unset when omitted. The Operator
+                          uses the release profile on fresh installations and imports
+                          the source setting on adoption.
+                        enum:
+                        - standard
+                        - lax
                         type: string
                     type: object
                   networking:
@@ -1642,9 +1647,9 @@ spec:
                             type: string
                         type: object
                       networkType:
-                        description: Default network mode. The Operator resolves an
-                          omitted value to geneve and checks the release profile during
-                          reconciliation.
+                        description: Network mode. The API leaves this field unset
+                          when omitted. The Operator resolves and validates the mode
+                          against the selected release profile during reconciliation.
                         type: string
                       nodeLocalDnsIp:
                         description: Comma-separated IPv4 or IPv6 addresses for node-local
@@ -1692,9 +1697,14 @@ spec:
                             minimum: 0
                             type: integer
                           nicType:
-                            description: Lowercase Pod interface type passed to --pod-nic-type.
-                              The Operator defaults to veth-pair and also supports
-                              offload-port and dpdk-port.
+                            description: Pod interface type passed to --pod-nic-type.
+                              The API leaves this field unset when omitted. The Operator
+                              uses the release profile on fresh installations and
+                              imports the source setting on adoption.
+                            enum:
+                            - veth-pair
+                            - offload-port
+                            - dpdk-port
                             type: string
                           subnetName:
                             description: Default Pod subnet name.
@@ -1776,8 +1786,9 @@ spec:
                             type: boolean
                         type: object
                       tunnelType:
-                        description: Tunnel encapsulation protocol. The Operator resolves
-                          an omitted value to geneve and checks the release profile
+                        description: Tunnel encapsulation protocol. The API leaves
+                          this field unset when omitted. The Operator resolves and
+                          validates the protocol against the selected release profile
                           during reconciliation.
                         type: string
                       vlan:

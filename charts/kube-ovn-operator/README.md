@@ -115,6 +115,13 @@ The hook has annotations `helm.sh/hook: post-install`, `helm.sh/resource-policy:
 
 ### Upgrade and update CRDs explicitly
 
+Before applying the CRDs, run `kubectl get kubeovninstallation cluster --ignore-not-found -o yaml`. If the command succeeds with no output, skip this check. Otherwise, inspect the stored `spec.config` on the existing Installation. Earlier CRDs could accept invalid strings.
+
+- If present, `networking.pods.nicType` must be `veth-pair`, `offload-port` or `dpdk-port`.
+- If present, `networkPolicies.enforcement` must be `standard` or `lax`.
+
+Leave omitted fields unset. An explicit empty string is invalid. Stop on a read error or invalid value. Confirm the intended settings against the running Controller, correct the existing Installation and recheck it before applying the CRDs. Changing `cluster.spec` in Helm values cannot update the existing Installation.
+
 Helm installs the files in `crds/` only on a fresh install and never upgrades or deletes them on `helm upgrade` or `helm uninstall`. Apply the updated CRDs explicitly before upgrading the Chart. Helm 3.19 installs ordinary CRDs with field manager `helm` via Update, so changing `.spec.versions` with `kubectl apply --server-side` conflicts with Helm. Review the CRD differences first. Use plain client-side apply without `--server-side` or `--force-conflicts`, optionally checking the update with a server dry-run.
 
 ```sh

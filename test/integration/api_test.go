@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,11 +24,13 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 	err := env.admin.Create(ctx, wrong, client.DryRunAll)
 	requireAPIRejected(t, err, "NonSingletonInstallation")
 
-	t.Run("config workload guards match runtime validation", func(t *testing.T) {
+	t.Run("config guards match runtime validation", func(t *testing.T) {
 		for _, tc := range []struct {
 			path  string
 			value any
 		}{
+			{"networking.pods.nicType", "veth"},
+			{"networkPolicies.enforcement", "unknown"},
 			{"controller.startupProbe.successThreshold", int64(2)},
 			{"agent.livenessProbe.successThreshold", int64(2)},
 			{"ovsOvn.updateStrategy.rollingUpdate.maxUnavailable", int64(-1)},
@@ -54,6 +57,30 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 		}
 		if err := env.admin.Create(ctx, freshInstallation(model.Name, config, nil), client.DryRunAll); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("network settings preserve omissions and explicit choices", func(t *testing.T) {
+		for _, tc := range []struct{ pods, policies map[string]any }{
+			{map[string]any{}, map[string]any{}},
+			{map[string]any{"nicType": "veth-pair"}, map[string]any{"enforcement": "standard"}},
+			{map[string]any{"nicType": "offload-port"}, map[string]any{"enforcement": "lax"}},
+			{map[string]any{"nicType": "dpdk-port"}, map[string]any{}},
+		} {
+			want := map[string]any{
+				"networking":      map[string]any{"pods": tc.pods},
+				"networkPolicies": tc.policies,
+			}
+			obj := freshInstallation(model.Name, want, nil).DeepCopy()
+			if err := env.admin.Create(ctx, obj, client.DryRunAll); err != nil {
+				t.Fatalf("network settings %v: %v", want, err)
+			}
+			for key, expected := range want {
+				got, _, err := unstructured.NestedMap(obj.Object, "spec", "config", key)
+				if err != nil || !reflect.DeepEqual(got, expected) {
+					t.Errorf("spec.config.%s = %v, want %v, err=%v", key, got, expected, err)
+				}
+			}
 		}
 	})
 

@@ -230,6 +230,24 @@ Continue with [Fresh installation](#fresh-installation) to create a new network.
 
 Management-plane operations are distinct from network uninstall and apply to either management-plane alternative. Never run both Kube-OVN Operator managers in one cluster. Upgrading, reinstalling or removing either management plane never deletes `KubeOVNInstallation/cluster`, Central members, operand workloads, tenant resources, host database directories, OVN TLS or source Helm release records.
 
+### Check stored network settings before upgrading
+
+Run this check on the target cluster before applying the Helm CRDs or approving an OLM upgrade InstallPlan. An older CRD could store values that the Operator rejected during reconciliation. The new schema checks both fields at admission.
+
+```sh
+kubectl get kubeovninstallation cluster --ignore-not-found \
+  -o go-template='{{printf "nicType=%#v enforcement=%#v\n" .spec.config.networking.pods.nicType .spec.config.networkPolicies.enforcement}}'
+```
+
+If the command succeeds with no output, there is no Installation to check. Otherwise, `<nil>` means the field was omitted and can stay unset. An explicit empty string (`""`) is invalid.
+
+| Field | Allowed explicit values |
+| --- | --- |
+| `spec.config.networking.pods.nicType` | `veth-pair`, `offload-port`, `dpdk-port` |
+| `spec.config.networkPolicies.enforcement` | `standard`, `lax` |
+
+Stop on a read error or an invalid value. Compare invalid settings with the running Controller's `--pod-nic-type` and `--np-enforcement` arguments. Correct the intended settings on the existing Installation and repeat the check before proceeding. Keep valid non-default settings intact.
+
 ### Helm Chart lifecycle
 
 Helm installs the CRDs in `./charts/kube-ovn-operator/crds/` on first install and does not upgrade them on `helm upgrade`. Helm 3.19 records these CRDs with manager `helm` through `Update`, so server-side apply conflicts with that field ownership. Review the CRD differences first, then use client-side apply without `--server-side` or `--force-conflicts`; an optional server dry-run checks the update:
@@ -303,6 +321,10 @@ The adoption example is [examples/adopt-helm.yaml](examples/adopt-helm.yaml). St
 Adoption uses `spec.adoption.mode: Adopt` and supplies `releaseName` and `releaseNamespace`. The CREATE request must omit `spec.config`, including an empty object. The Operator reads the deployed Helm configuration, writes the imported value into that same Installation CR, verifies readback, and during a supported preview publishes the single sanitized preview at `status.reconciliation.adoption.plan`, identified publicly by `status.adoption.planHash`. Verified Helm import evidence is retained even if the target is invalid or unsupported before transfer. Before transfer starts, an invalid or unsupported target hides the public `planHash` until a valid preview or transfer starts. There is no separate preview ConfigMap or `plan.json`. Import failure keeps the source network unchanged. Imported `features.enableAnp` is retained and existing ANP/BANP/CNP APIs are reused; a missing API while enabled reports `PolicyAPIsUnavailable` instead of disabling ANP, and legacy `v1alpha2`-only ClusterNetworkPolicy upgrades in place as described in [Network Policy APIs (ANP)](#network-policy-apis-anp).
 
 Set `spec.upgrade.paused: true` to complete import and preview without starting the component conversion. Inspect `status.reconciliation`, `spec.config`, `status.adoption.planHash`, `status.reconciliation.adoption.plan`, and Central bindings before clearing the pause.
+
+After `status.adoption.configImport.phase` reaches `Succeeded` and before editing the target, run the [network settings check](#check-stored-network-settings-before-upgrading). For example, if the source Controller uses `--pod-nic-type=offload-port` and `--np-enforcement=lax`, expect `nicType="offload-port" enforcement="lax"`. If the values differ, keep takeover paused and compare the original Helm values, live arguments and imported configuration. Resolve the discrepancy before continuing.
+
+Once the preview matches the intended target and the live compatibility checks pass, resume takeover with `spec.managementState: Managed`.
 
 ```sh
 kubectl patch kubeovninstallation cluster --type=merge \

@@ -67,6 +67,7 @@ func TestFreshDefaults(t *testing.T) {
 		"networking.stack": "IPv4", "networking.pods.cidr": object{"v4": "10.16.0.0/16"}, "networking.pods.gateways": object{"v4": "10.16.0.1"},
 		"networking.services.cidr.v4": "10.96.0.0/12", "networking.join.cidr.v4": "100.64.0.0/16",
 		"networking.pods.mtu": int64(0), "networking.networkType": "geneve", "networking.tunnelType": "geneve", "networking.pods.subnetName": "ovn-default",
+		"networking.pods.nicType": "veth-pair", "networkPolicies.enforcement": "standard",
 		"networking.defaultVpcName": "ovn-cluster", "networking.join.subnetName": "join",
 		"networking.tls.enabled": false, "networking.tls.secureServing": false, "networking.tls.minVersion": "TLS13", "networking.tls.maxVersion": "TLS13",
 		"networking.tls.renewalCheckInterval": "8760h", "networking.tls.cipherSuites": nil,

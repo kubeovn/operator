@@ -222,7 +222,8 @@ spec:
                               description: Comma-separated IP addresses or start..end ranges excluded from the default subnet.
                             nicType:
                               type: string
-                              description: Lowercase Pod interface type passed to --pod-nic-type. The Operator defaults to veth-pair and also supports offload-port and dpdk-port.
+                              description: Pod interface type passed to --pod-nic-type. The API leaves this field unset when omitted. The Operator uses the release profile on fresh installations and imports the source setting on adoption.
+                              enum: [veth-pair, offload-port, dpdk-port]
                             subnetName:
                               type: string
                               description: Default Pod subnet name.
@@ -293,10 +294,10 @@ spec:
                           description: Default logical router name.
                         networkType:
                           type: string
-                          description: Default network mode. The Operator resolves an omitted value to geneve and checks the release profile during reconciliation.
+                          description: Network mode. The API leaves this field unset when omitted. The Operator resolves and validates the mode against the selected release profile during reconciliation.
                         tunnelType:
                           type: string
-                          description: Tunnel encapsulation protocol. The Operator resolves an omitted value to geneve and checks the release profile during reconciliation.
+                          description: Tunnel encapsulation protocol. The API leaves this field unset when omitted. The Operator resolves and validates the protocol against the selected release profile during reconciliation.
                         tls:
                           type: object
                           description: TLS settings for the OVN databases and Kube-OVN component HTTPS endpoints.
@@ -1629,7 +1630,8 @@ spec:
                           description: Enable Kubernetes network policies.
                         enforcement:
                           type: string
-                          description: Lowercase mode passed to --np-enforcement. The Operator defaults to standard and also supports lax.
+                          description: Network policy enforcement mode passed to --np-enforcement. The API leaves this field unset when omitted. The Operator uses the release profile on fresh installations and imports the source setting on adoption.
+                          enum: [standard, lax]
                     natGw:
                       type: object
                       description: VPC NAT gateway activation.

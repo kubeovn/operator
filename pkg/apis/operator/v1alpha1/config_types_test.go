@@ -50,7 +50,7 @@ func testNetworkConfig() *NetworkingConfig {
 		Stack: ptr(NetworkStackDual),
 		Pods: &PodNetworkConfig{
 			ExcludeIPs:            ptr("10.16.0.1..10.16.0.10"),
-			NICType:               ptr("veth"),
+			NICType:               ptr("veth-pair"),
 			SubnetName:            ptr("ovn-default"),
 			CIDR:                  &CIDRConfig{V4: ptr("10.16.0.0/16"), V6: ptr("fd00:10:16::/64")},
 			Gateways:              &GatewayConfig{V4: ptr("10.16.0.1"), V6: ptr("fd00:10:16::1")},
