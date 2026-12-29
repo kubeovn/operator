@@ -67,6 +67,18 @@ func checkCondition(t *testing.T, s map[string]any, kind, status, reason string)
 	t.Fatalf("no %s in %v", kind, items)
 }
 
+func TestUnmanagedReportsMissingInitializedTLSSecret(t *testing.T) {
+	r, install := writerFixture(t)
+	w := openPass(t, r, install)
+	w.Managed = false
+	w.State.TLSInitialized = true
+	w.Status["tls"] = map[string]any{"effectiveEnabled": true}
+	res, err := observePaused(t.Context(), w.Pass)
+	if err != nil || res.Reason != "InvalidTLSConfiguration" || section(w.Status, "tls")["effectiveEnabled"] != false {
+		t.Fatalf("paused TLS observation: result=%+v status=%v err=%v", res, w.Status["tls"], err)
+	}
+}
+
 func TestUnmanagedResolvesOnlyRecordedWrite(t *testing.T) {
 	ctx := t.Context()
 	r, install := writerFixture(t)

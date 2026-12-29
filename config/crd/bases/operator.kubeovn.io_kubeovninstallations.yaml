@@ -658,7 +658,7 @@ spec:
                               description: Limits for RollingUpdate. At least one limit must be nonzero.
                               properties:
                                 maxUnavailable:
-                                  description: Maximum unavailable replicas as a nonnegative integer count or a percentage string up to 100% of desired replicas, rounded down.
+                                  description: Maximum unavailable replicas. A nonnegative integer specifies a count. The pattern applies only to strings, which specify a percentage up to 100% of desired replicas, rounded down.
                                   anyOf:
                                     - type: integer
                                     - type: string
@@ -668,7 +668,7 @@ spec:
                                   pattern: ^0*([0-9]{1,2}|100)%$
                                   default: "25%"
                                 maxSurge:
-                                  description: Maximum extra replicas as a nonnegative integer count or a percentage string of desired replicas, rounded up.
+                                  description: Maximum extra replicas. A nonnegative integer specifies a count. The pattern applies only to strings, which specify a percentage of desired replicas, rounded up.
                                   anyOf:
                                     - type: integer
                                     - type: string
@@ -1998,7 +1998,7 @@ spec:
                               description: Limits for RollingUpdate. At least one limit must be nonzero.
                               properties:
                                 maxUnavailable:
-                                  description: Maximum unavailable replicas as a nonnegative integer count or a percentage string up to 100% of desired replicas, rounded down.
+                                  description: Maximum unavailable replicas. A nonnegative integer specifies a count. The pattern applies only to strings, which specify a percentage up to 100% of desired replicas, rounded down.
                                   anyOf:
                                     - type: integer
                                     - type: string
@@ -2008,7 +2008,7 @@ spec:
                                   pattern: ^0*([0-9]{1,2}|100)%$
                                   default: "25%"
                                 maxSurge:
-                                  description: Maximum extra replicas as a nonnegative integer count or a percentage string of desired replicas, rounded up.
+                                  description: Maximum extra replicas. A nonnegative integer specifies a count. The pattern applies only to strings, which specify a percentage of desired replicas, rounded up.
                                   anyOf:
                                     - type: integer
                                     - type: string
@@ -2545,7 +2545,7 @@ spec:
                           type: integer
                           minimum: 0
                           maximum: 2
-                          description: Absolute shared replica target during migration. Zero records the final scale before removal.
+                          description: Absolute replica count after the requested reduction. Absent until the first ScalePending checkpoint. Zero requests the final reduction.
                         plan: &adoptionPlan
                           type: object
                           description: Sanitized structured adoption preview plan. Variable sibling keys of lastAdoption remain preserved.
@@ -3069,7 +3069,7 @@ spec:
                       type: integer
                       minimum: 0
                       maximum: 2
-                      description: Last shared replica target during migration. Zero records the final scale before removal. A committed installation has no shared Deployment.
+                      description: Latest shared Deployment reduction target. Absent during preview and initial staging. Zero records the final reduction before removal.
                     currentMember:
                       type: string
                       pattern: ^central-[0-2]$

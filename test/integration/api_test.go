@@ -32,6 +32,8 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 			{"networking.pods.nicType", "veth"},
 			{"networkPolicies.enforcement", "unknown"},
 			{"controller.startupProbe.successThreshold", int64(2)},
+			{"controller.strategy.rollingUpdate.maxSurge", "1"},
+			{"monitor.strategy.rollingUpdate.maxUnavailable", "101%"},
 			{"agent.livenessProbe.successThreshold", int64(2)},
 			{"ovsOvn.updateStrategy.rollingUpdate.maxUnavailable", int64(-1)},
 			{"agent.updateStrategy.rollingUpdate.maxSurge", "101%"},
@@ -54,6 +56,14 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 			"maxUnavailable": "0100%", "maxSurge": int64(0),
 		}, "ovsOvn", "updateStrategy", "rollingUpdate"); err != nil {
 			t.Fatal(err)
+		}
+		for component, limits := range map[string]map[string]any{
+			"controller": {"maxUnavailable": int64(0), "maxSurge": int64(1)},
+			"monitor":    {"maxUnavailable": "25%", "maxSurge": "50%"},
+		} {
+			if err := unstructured.SetNestedMap(config, limits, component, "strategy", "rollingUpdate"); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := env.admin.Create(ctx, freshInstallation(model.Name, config, nil), client.DryRunAll); err != nil {
 			t.Fatal(err)

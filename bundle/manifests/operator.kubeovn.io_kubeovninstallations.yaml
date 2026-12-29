@@ -1052,8 +1052,9 @@ spec:
                                 - type: integer
                                 - type: string
                                 default: 25%
-                                description: Maximum extra replicas as a nonnegative
-                                  integer count or a percentage string of desired
+                                description: Maximum extra replicas. A nonnegative
+                                  integer specifies a count. The pattern applies only
+                                  to strings, which specify a percentage of desired
                                   replicas, rounded up.
                                 maximum: 2147483647
                                 minimum: 0
@@ -1064,8 +1065,9 @@ spec:
                                 - type: integer
                                 - type: string
                                 default: 25%
-                                description: Maximum unavailable replicas as a nonnegative
-                                  integer count or a percentage string up to 100%
+                                description: Maximum unavailable replicas. A nonnegative
+                                  integer specifies a count. The pattern applies only
+                                  to strings, which specify a percentage up to 100%
                                   of desired replicas, rounded down.
                                 maximum: 2147483647
                                 minimum: 0
@@ -1495,8 +1497,9 @@ spec:
                                 - type: integer
                                 - type: string
                                 default: 25%
-                                description: Maximum extra replicas as a nonnegative
-                                  integer count or a percentage string of desired
+                                description: Maximum extra replicas. A nonnegative
+                                  integer specifies a count. The pattern applies only
+                                  to strings, which specify a percentage of desired
                                   replicas, rounded up.
                                 maximum: 2147483647
                                 minimum: 0
@@ -1507,8 +1510,9 @@ spec:
                                 - type: integer
                                 - type: string
                                 default: 25%
-                                description: Maximum unavailable replicas as a nonnegative
-                                  integer count or a percentage string up to 100%
+                                description: Maximum unavailable replicas. A nonnegative
+                                  integer specifies a count. The pattern applies only
+                                  to strings, which specify a percentage up to 100%
                                   of desired replicas, rounded down.
                                 maximum: 2147483647
                                 minimum: 0
@@ -2689,9 +2693,9 @@ spec:
                       means the first transfer write or any further transfer is held.
                     type: string
                   sharedReplicasTarget:
-                    description: Last shared replica target during migration. Zero
-                      records the final scale before removal. A committed installation
-                      has no shared Deployment.
+                    description: Latest shared Deployment reduction target. Absent
+                      during preview and initial staging. Zero records the final reduction
+                      before removal.
                     maximum: 2
                     minimum: 0
                     type: integer
@@ -3404,8 +3408,9 @@ spec:
                           scale write has started. It is not published in status.adoption.
                         type: boolean
                       sharedReplicasTarget:
-                        description: Absolute shared replica target during migration.
-                          Zero records the final scale before removal.
+                        description: Absolute replica count after the requested reduction.
+                          Absent until the first ScalePending checkpoint. Zero requests
+                          the final reduction.
                         maximum: 2
                         minimum: 0
                         type: integer
@@ -4137,8 +4142,9 @@ spec:
                             type: boolean
                         type: object
                       sharedReplicasTarget:
-                        description: Absolute shared replica target during migration.
-                          Zero records the final scale before removal.
+                        description: Absolute replica count after the requested reduction.
+                          Absent until the first ScalePending checkpoint. Zero requests
+                          the final reduction.
                         maximum: 2
                         minimum: 0
                         type: integer

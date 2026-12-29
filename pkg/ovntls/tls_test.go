@@ -106,10 +106,11 @@ func newTLSFixture(t *testing.T, cfg map[string]any) (*model.Pass, *tlsTestWrite
 			UID:       types.UID("installation-uid"),
 			Config:    cfg,
 		},
-		State:  model.NewState("installation-uid"),
-		Status: map[string]any{},
-		Now:    time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC),
-		DB:     nil,
+		State:   model.NewState("installation-uid"),
+		Managed: true,
+		Status:  map[string]any{},
+		Now:     time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC),
+		DB:      nil,
 	}
 	writer := &tlsTestWriter{pass: p}
 	p.Writer = writer
@@ -274,6 +275,29 @@ func TestReconcileInitializesTLSOnceAndPreservesNativeRotation(t *testing.T) {
 		t.Fatalf("rotation annotation = %q, want %q", afterRotation.Annotations[CertificateHashAnnotation], rotatedHash)
 	}
 	assertTLSStatusMatchesSecret(t, p, &afterRotation)
+
+	// A pause must still publish native rotation, even with a pending config edit.
+	p.Managed, p.Config, p.Status, writer.calls = false, nil, nil, nil
+	result, err = Reconcile(t.Context(), p)
+	if err != nil || !result.Done || result.Changed || len(writer.calls) != 0 {
+		t.Fatalf("unmanaged observation = (%+v, %v), writes %v", result, err, writer.calls)
+	}
+	assertTLSStatusMatchesSecret(t, p, &afterRotation)
+}
+
+func TestUnmanagedNeverCreatesTLSSecret(t *testing.T) {
+	p, writer, builder := newTLSFixture(t, enabledTLSConfig())
+	p.Client, p.Managed = buildTLSClient(t, builder), false
+	for _, initialized := range []bool{false, true} {
+		p.State.TLSInitialized = initialized
+		result, err := Reconcile(t.Context(), p)
+		if err != nil || result.Done == initialized || result.Changed || len(writer.calls) != 0 {
+			t.Fatalf("initialized=%t, result=(%+v, %v), writes %v", initialized, result, err, writer.calls)
+		}
+		if initialized && result.Reason != invalidReason {
+			t.Fatalf("missing initialized Secret: %+v", result)
+		}
+	}
 }
 
 func TestReconcileResumesInterruptedCreateWithoutRegenerating(t *testing.T) {

@@ -56,12 +56,17 @@ func Reconcile(ctx context.Context, p *model.Pass) (model.Result, error) {
 	if err := validatePass(ctx, p); err != nil {
 		return model.Result{}, err
 	}
-	enabled, err := ovnTLSEnabled(p.Config)
-	if err != nil {
-		return invalidTLS(p, err.Error()), nil
-	}
-	if !enabled {
-		setTLSStatus(p, false, nil)
+	if p.Managed {
+		enabled, err := ovnTLSEnabled(p.Config)
+		if err != nil {
+			return invalidTLS(p, err.Error()), nil
+		}
+		if !enabled {
+			setTLSStatus(p, false, nil)
+			return model.Result{Done: true}, nil
+		}
+	} else if p.State == nil || !p.State.TLSInitialized {
+		// While unmanaged, observe only the trust already in use. Ignore spec edits.
 		return model.Result{Done: true}, nil
 	}
 
@@ -161,7 +166,7 @@ func initializeSecret(ctx context.Context, p *model.Pass, now time.Time) (model.
 }
 
 func canInitializeTLS(p *model.Pass) bool {
-	if p.Legacy {
+	if !p.Managed || p.Legacy {
 		return false
 	}
 	if p.State == nil {
@@ -181,6 +186,10 @@ func observeSecret(ctx context.Context, p *model.Pass, secret *corev1.Secret, no
 	info, err := validateSecret(secret, now)
 	if err != nil {
 		return invalidTLS(p, fmt.Sprintf("Secret %s/%s is invalid: %v", p.Namespace, SecretName, err)), nil
+	}
+	if !p.Managed {
+		setTLSStatus(p, true, &info)
+		return model.Result{Done: true}, nil
 	}
 	changed, err := syncExistingMetadata(ctx, p, secret)
 	if err != nil {

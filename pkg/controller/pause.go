@@ -16,6 +16,7 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/health"
 	"github.com/kubeovn/kube-ovn-operator/pkg/journal"
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
+	"github.com/kubeovn/kube-ovn-operator/pkg/ovntls"
 	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
 
@@ -106,6 +107,15 @@ func observePaused(ctx context.Context, p *model.Pass) (model.Result, error) {
 	state, err := observeRecorded(ctx, p)
 	if err != nil {
 		return blocked("ObservationFailed", err), err
+	}
+	if !p.Managed && p.State.TLSInitialized {
+		tls, err := ovntls.Reconcile(ctx, p)
+		if err != nil {
+			return blocked("ObservationFailed", err), err
+		}
+		if !tls.Done && !fault(state.Reason) {
+			state = tls
+		}
 	}
 	res := model.Result{Reason: "ReconciliationPaused", Message: "Unmanaged. Network writes are suspended.", After: state.After}
 	if p.Managed {
