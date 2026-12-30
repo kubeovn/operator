@@ -194,7 +194,7 @@ func TestManagedMultipleUnhealthyMembersPreserveHealthyVoters(t *testing.T) {
 func TestManagedMissingDeploymentRestoresOriginalStorageAndIdentities(t *testing.T) {
 	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
 	original := f.pass.State.Bindings[1]
-	f.db.hosts[original.Node] = model.Host{StorageID: original.StorageID, Idle: true}
+	f.db.hosts[original.Node] = model.Host{Idle: true}
 	f.pass.State.Bindings[1].Mode = "join"
 	f.pass.State.Applied.Bindings[1].Mode = "join"
 	f.deleteDeployment(1)
@@ -206,7 +206,7 @@ func TestManagedMissingDeploymentRestoresOriginalStorageAndIdentities(t *testing
 	saved := f.savedState()
 	restored := saved.Bindings[1]
 	if restored.Mode != "restart" || restored.Node != original.Node || restored.NodeUID != original.NodeUID ||
-		restored.StorageID != original.StorageID || restored.NBSID != original.NBSID || restored.SBSID != original.SBSID {
+		restored.StoragePath != original.StoragePath || restored.NBSID != original.NBSID || restored.SBSID != original.SBSID {
 		t.Fatalf("restored binding = %#v, want restart on %#v", restored, original)
 	}
 	deployment := liveCentralDeployment(t, f.pass, 1)
@@ -217,27 +217,29 @@ func TestManagedMissingDeploymentRestoresOriginalStorageAndIdentities(t *testing
 	assertFirstEffectAfterSave(t, f.writer.events)
 }
 
-func TestManagedMissingDeploymentRejectsChangedStorage(t *testing.T) {
+func TestManagedMissingDeploymentRejectsChangedMountPath(t *testing.T) {
 	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
 	f.deleteDeployment(1)
-	f.db.hosts["node-b"] = model.Host{StorageID: "storage-other", Clean: true, Idle: true}
+	observed := f.pass.Observations[1]
+	observed.StoragePath = "/var/lib/other"
+	f.pass.Observations[1] = observed
 
 	result := mustReconcile(t, f.pass)
 	if result.Done || result.Reason != "RecoveryRequired" || result.Message == "" {
 		t.Fatalf("result = %#v", result)
 	}
 	if len(f.writer.ensureCalls) != 0 {
-		t.Fatalf("Deployment recreated despite storage mismatch: %#v", f.writer.ensureCalls)
+		t.Fatalf("Deployment recreated despite mount path mismatch: %#v", f.writer.ensureCalls)
 	}
 	if liveCentralDeployment(t, f.pass, 1) != nil {
-		t.Fatal("Deployment exists after storage identity mismatch")
+		t.Fatal("Deployment exists after mount path mismatch")
 	}
 }
 
 func TestManagedMissingDeploymentWaitsForStorageProcessExit(t *testing.T) {
 	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
 	f.deleteDeployment(1)
-	f.db.hosts["node-b"] = model.Host{StorageID: "storage-node-b", Idle: false}
+	f.db.hosts["node-b"] = model.Host{Idle: false}
 
 	result := mustReconcile(t, f.pass)
 	if result.Done || result.Reason != reasonUnavailable {
@@ -344,7 +346,7 @@ func TestManagedTargetChangeDuringActiveSlotStartsReplacement(t *testing.T) {
 func TestManagedTargetChangeDuringActiveSlotKeepsSourceUntilTargetIsSafe(t *testing.T) {
 	f := newFixture(t, []string{"node-a", "node-b", "node-c"}, true)
 	f.addNode("node-d", "192.0.2.99")
-	f.db.hosts["node-d"] = model.Host{StorageID: "storage-node-d", Clean: false, Idle: true}
+	f.db.hosts["node-d"] = model.Host{Clean: false, Idle: true}
 	source := f.pass.State.Bindings[0]
 	mutateDeploymentImage(t, f, 0, "registry/drifted:v1")
 	mustReconcile(t, f.pass)
@@ -368,7 +370,7 @@ func TestManagedTargetChangeDuringActiveSlotKeepsSourceUntilTargetIsSafe(t *test
 	}
 	assertDeploymentBinding(t, liveCentralDeployment(t, p, 0), source, 1)
 
-	f.db.hosts["node-d"] = model.Host{StorageID: "storage-node-d", Clean: true, Idle: true}
+	f.db.hosts["node-d"] = model.Host{Clean: true, Idle: true}
 	p = reloadSaved(f)
 	result = mustReconcile(t, p)
 	if result.Done || !result.Changed || moveStage(t, p) != replacementStageStoppingSource {

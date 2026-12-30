@@ -3164,11 +3164,6 @@ func (in *ReplacementMove) DeepCopyInto(out *ReplacementMove) {
 		*out = new(string)
 		**out = **in
 	}
-	if in.TargetStorageID != nil {
-		in, out := &in.TargetStorageID, &out.TargetStorageID
-		*out = new(string)
-		**out = **in
-	}
 	if in.TargetStoragePath != nil {
 		in, out := &in.TargetStoragePath, &out.TargetStoragePath
 		*out = new(string)
@@ -3321,11 +3316,6 @@ func (in *ReplacementRetarget) DeepCopyInto(out *ReplacementRetarget) {
 	}
 	if in.TargetAddress != nil {
 		in, out := &in.TargetAddress, &out.TargetAddress
-		*out = new(string)
-		**out = **in
-	}
-	if in.TargetStorageID != nil {
-		in, out := &in.TargetStorageID, &out.TargetStorageID
 		*out = new(string)
 		**out = **in
 	}

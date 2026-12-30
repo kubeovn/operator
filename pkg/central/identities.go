@@ -16,7 +16,7 @@ import (
 // learnNativeBinding is called only for an authorized first start on inspected
 // empty storage. A later native rejoin uses the recorded cluster IDs.
 func learnNativeBinding(ctx context.Context, p *model.Pass, slot int, b model.Binding, move moveState) (model.Binding, bool, error) {
-	if b.NBSID != "" || b.SBSID != "" || b.StorageID == "" {
+	if b.NBSID != "" || b.SBSID != "" || b.StoragePath == "" {
 		return b, false, fmt.Errorf("slot %d has an incomplete first-start binding", slot)
 	}
 	seed := b.Mode == "seed" && slot == 0 && p.State.Applied == nil
@@ -25,11 +25,8 @@ func learnNativeBinding(ctx context.Context, p *model.Pass, slot int, b model.Bi
 		return b, false, fmt.Errorf("slot %d has invalid initial cluster IDs", slot)
 	}
 	o := p.Observations[slot]
-	if !o.Ready || o.PodUID == "" || !podMatchesBinding(p, slot, b) {
+	if !o.Ready || o.PodUID == "" || o.StoragePath == "" || !podMatchesBinding(p, slot, b) {
 		return b, false, nil
-	}
-	if !sameStorageID(o.StorageID, b.StorageID) {
-		return b, false, fmt.Errorf("slot %d first-start storage changed", slot)
 	}
 	if seed {
 		b.NBCID, b.SBCID = o.NB.CID, o.SB.CID

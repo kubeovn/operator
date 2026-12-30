@@ -73,8 +73,15 @@ var _ = ginkgo.Describe("Single-replica OVN Central safety", ginkgo.Label("singl
 			gomega.Equal([]any{source.Member.UID, source.Member.Status.CurrentNode, source.Member.Status.CurrentNodeUID, source.Member.Status.Address, source.Member.Status.Storage, source.Member.Status.TopologyRevision, source.Member.Status.WorkloadRef, source.Member.Status.Northbound, source.Member.Status.Southbound}),
 		)
 		gomega.Expect([]any{afterSource.Deployment.UID, afterSource.Deployment.Generation, afterSource.Pod.UID, afterSource.Pod.Spec.NodeName}).To(gomega.Equal([]any{source.Deployment.UID, source.Deployment.Generation, source.Pod.UID, source.Pod.Spec.NodeName}))
-		gomega.Expect([]any{afterObservations[0].PodUID, afterObservations[0].StorageID, afterObservations[0].NB.CID, afterObservations[0].NB.SID, afterObservations[0].NB.Members, afterObservations[0].SB.CID, afterObservations[0].SB.SID, afterObservations[0].SB.Members}).To(
-			gomega.Equal([]any{beforeObservations[0].PodUID, beforeObservations[0].StorageID, beforeObservations[0].NB.CID, beforeObservations[0].NB.SID, beforeObservations[0].NB.Members, beforeObservations[0].SB.CID, beforeObservations[0].SB.SID, beforeObservations[0].SB.Members}),
-		)
+		old, current := beforeObservations[0], afterObservations[0]
+		gomega.Expect(current.PodUID).To(gomega.Equal(old.PodUID))
+		gomega.Expect(current.StoragePath).To(gomega.Equal(old.StoragePath))
+		gomega.Expect(current.Standalone).To(gomega.Equal(old.Standalone))
+		gomega.Expect(current.NB.CID).To(gomega.Equal(old.NB.CID))
+		gomega.Expect(current.NB.SID).To(gomega.Equal(old.NB.SID))
+		gomega.Expect(current.NB.Members).To(gomega.Equal(old.NB.Members))
+		gomega.Expect(current.SB.CID).To(gomega.Equal(old.SB.CID))
+		gomega.Expect(current.SB.SID).To(gomega.Equal(old.SB.SID))
+		gomega.Expect(current.SB.Members).To(gomega.Equal(old.SB.Members))
 	})
 })

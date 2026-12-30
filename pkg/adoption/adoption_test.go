@@ -28,7 +28,7 @@ func TestSingleMemberAdoptionPreservesObservedModel(t *testing.T) {
 			f := newAdoptionFixture(t, 1)
 			bindings := f.helmSource().Bindings
 			b := &bindings[0]
-			b.StorageID, b.NBCID, b.SBCID, b.NBSID, b.SBSID = "", "", "", "", ""
+			b.NBCID, b.SBCID, b.NBSID, b.SBSID = "", "", "", ""
 			useStandalone := standalone
 			f.observeHook = func(_ int, o *model.Observation) {
 				if useStandalone {
@@ -42,7 +42,7 @@ func TestSingleMemberAdoptionPreservesObservedModel(t *testing.T) {
 			if err := observe(); err != nil {
 				t.Fatal(err)
 			}
-			if b.Standalone != standalone || b.HasRaftIDs() == standalone || b.StorageID != f.bindings[0].StorageID {
+			if b.Standalone != standalone || b.HasRaftIDs() == standalone || b.StoragePath != f.bindings[0].StoragePath {
 				t.Fatalf("incorrect imported binding: %+v", b)
 			}
 			f.pass.State.Bindings = bindings
@@ -64,14 +64,8 @@ func TestPrepareImportsConfigurationAndPublishesVerifiedPreview(t *testing.T) {
 	f := newAdoptionFixture(t, 3)
 	stubAdoptionFunctions(t)
 	source := f.helmSource()
-	for i := range source.Bindings {
-		// These values must come from live database observation, not Helm values.
-		source.Bindings[i].NBCID = ""
-		source.Bindings[i].NBSID = ""
-		source.Bindings[i].SBCID = ""
-		source.Bindings[i].SBSID = ""
-		source.Bindings[i].StorageID = ""
-	}
+	// Raft IDs come from the live databases. Helm supplies the host path.
+	clearSourceBindingIdentities(source)
 	importRelease = func(context.Context, client.Client, string, string) (*helmimport.Source, error) {
 		return source, nil
 	}
@@ -132,8 +126,8 @@ func TestPrepareImportsConfigurationAndPublishesVerifiedPreview(t *testing.T) {
 		if got.NBCID != want.NBCID || got.NBSID != want.NBSID || got.SBCID != want.SBCID || got.SBSID != want.SBSID {
 			t.Errorf("binding %d database identities = %#v, want %#v", i, got, want)
 		}
-		if got.StorageID != want.StorageID {
-			t.Errorf("binding %d storage ID = %q, want %q", i, got.StorageID, want.StorageID)
+		if got.StoragePath != want.StoragePath {
+			t.Errorf("binding %d storage path = %q, want %q", i, got.StoragePath, want.StoragePath)
 		}
 	}
 
@@ -629,6 +623,17 @@ func TestBindSourcePodsAcceptsEquivalentReplacementAndPreservesOriginalUID(t *te
 		t.Fatalf("replacement UID = %q, want %q", replacement.UID, replacementUID)
 	}
 
+	observation := f.pass.Observations[1]
+	observation.StoragePath = ""
+	f.pass.Observations[1] = observation
+	if result, err := BindSourcePods(t.Context(), f.pass); err != nil || result.Reason != "WaitingForSourceIdentity" {
+		t.Fatalf("replacement without an observed storage path: result=%+v err=%v", result, err)
+	}
+	if got := mapString(sourcePodUIDMap(f.pass), "central-1"); got != string(original) {
+		t.Fatalf("source Pod UID changed before verifying the storage path: got %q, want %q", got, original)
+	}
+
+	f.refresh()
 	result, err := BindSourcePods(t.Context(), f.pass)
 	if err != nil {
 		t.Fatalf("BindSourcePods() error = %v", err)
@@ -1430,12 +1435,12 @@ func TestDedicatedRestartAllowsEmptyBoundStorage(t *testing.T) {
 	f := newAdoptionFixture(t, 3)
 	stubAdoptionFunctions(t)
 	f.installJournal(checkpointVerifyingMember)
-	f.hostHook = func(b model.Binding) model.Host {
-		return model.Host{StorageID: b.StorageID, Idle: true, Clean: true}
+	f.hostHook = func(model.Binding) model.Host {
+		return model.Host{Idle: true, Clean: true}
 	}
 	live, changed, err := ensureCentralDeployment(t.Context(), f.pass, 0, 1)
 	if err != nil || !changed || live == nil || deploymentReplicaCount(live) != 1 || dedicatedDeploymentCount(t, f.client) != 1 {
-		t.Fatalf("expected a dedicated Deployment on the original disk: changed=%v err=%v", changed, err)
+		t.Fatalf("expected a dedicated Deployment on the recorded storage path: changed=%v err=%v", changed, err)
 	}
 }
 
@@ -1482,9 +1487,9 @@ func TestDepartureWaitsForHostInspectionDuringOVSRollout(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.db.inspect = inspect
-	f.hostHook = func(model.Binding) model.Host { return model.Host{StorageID: "other", Idle: true} }
-	if res, err := runAdoptionStep(t, f); err != nil || res.Reason != "RecoveryRequired" {
-		t.Fatalf("disk mismatch during rollout: %+v, %v", res, err)
+	f.hostHook = func(model.Binding) model.Host { return model.Host{Idle: false} }
+	if res, err := runAdoptionStep(t, f); err != nil || res.Reason != "WaitingForProcessExit" {
+		t.Fatalf("old database process during rollout: %+v, %v", res, err)
 	}
 	f.hostHook = nil
 	if res, err := runAdoptionStep(t, f); err != nil || currentCheckpoint(f.pass) != checkpointStartPending {
@@ -1492,7 +1497,7 @@ func TestDepartureWaitsForHostInspectionDuringOVSRollout(t *testing.T) {
 	}
 }
 
-func TestCompletedMemberReactivationChecksStorage(t *testing.T) {
+func TestCompletedMemberReactivationWaitsForProcessExit(t *testing.T) {
 	f := newAdoptionFixture(t, 3)
 	stubAdoptionFunctions(t)
 	f.installJournal(checkpointApplyPending)
@@ -1508,30 +1513,16 @@ func TestCompletedMemberReactivationChecksStorage(t *testing.T) {
 	}
 	f.settle()
 	f.writer.ensureCalls = nil
-	for _, tc := range []struct {
-		idle          bool
-		differentDisk bool
-		want          string
-	}{
-		{false, false, "WaitingForProcessExit"},
-		{true, true, "RecoveryRequired"},
-	} {
-		f.hostHook = func(b model.Binding) model.Host {
-			if tc.differentDisk {
-				return model.Host{StorageID: "other", Idle: tc.idle}
-			}
-			return model.Host{StorageID: b.StorageID, Idle: tc.idle}
-		}
-		result, err := Migrate(t.Context(), f.pass)
-		if err != nil || result.Reason != tc.want {
-			t.Fatalf("wanted %s, got %+v, %v", tc.want, result, err)
-		}
-		if len(f.writer.ensureCalls) != 0 || deploymentReplicaCount(f.dedicatedDeployment(slot)) != 0 || f.sharedReplicas() != 2 {
-			t.Fatalf("changed replica targets while blocked by %s", tc.want)
-		}
+	f.hostHook = func(model.Binding) model.Host { return model.Host{Idle: false} }
+	result, err := Migrate(t.Context(), f.pass)
+	if err != nil || result.Reason != "WaitingForProcessExit" {
+		t.Fatalf("wanted WaitingForProcessExit, got %+v, %v", result, err)
 	}
-	f.hostHook = func(b model.Binding) model.Host {
-		return model.Host{StorageID: b.StorageID, Idle: true, Clean: true}
+	if len(f.writer.ensureCalls) != 0 || deploymentReplicaCount(f.dedicatedDeployment(slot)) != 0 || f.sharedReplicas() != 2 {
+		t.Fatal("changed replica targets while waiting for the old process to exit")
+	}
+	f.hostHook = func(model.Binding) model.Host {
+		return model.Host{Idle: true, Clean: true}
 	}
 	if res, err := Migrate(t.Context(), f.pass); err != nil || deploymentReplicaCount(f.dedicatedDeployment(slot)) != 1 || f.sharedReplicas() != 2 {
 		t.Fatalf("failed to restore the verified member before the next reduction: %+v, %v", res, err)

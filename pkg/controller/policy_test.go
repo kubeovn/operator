@@ -160,8 +160,8 @@ func policyTestAdoptionPass(
 	w.State.Adoption["detectedVersion"] = r.bundle.Version
 	w.State.Bindings = []model.Binding{{
 		Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.10",
-		StorageID: "disk-a", StoragePath: "/var/lib/ovn",
-		NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid",
+		StoragePath: "/var/lib/ovn",
+		NBCID:       "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid",
 	}}
 	w.Bindings = w.State.Bindings
 	return r, w

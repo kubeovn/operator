@@ -31,11 +31,11 @@ func slotHealthy(p *model.Pass, slot int, binding model.Binding) bool {
 	if !ok || !observation.Ready || !observation.Endpoints || !observation.Clients || !observation.Synced {
 		return false
 	}
-	if observation.StorageID == "" || binding.StorageID != "" && observation.StorageID != binding.StorageID {
-		return false
-	}
 	if binding.Standalone {
 		return observation.StandaloneHealthy(binding) && observation.PodUID != "" && podMatchesBinding(p, slot, binding)
+	}
+	if observation.Standalone || !binding.MatchesStoragePath(observation.StoragePath) {
+		return false
 	}
 	if !databaseHealthy(observation.NB, binding.NBCID, binding.NBSID, binding.Address) ||
 		!databaseHealthy(observation.SB, binding.SBCID, binding.SBSID, binding.Address) {
@@ -103,15 +103,12 @@ func identityProblem(p *model.Pass, slot int, binding model.Binding) string {
 	if !ok {
 		return ""
 	}
-	if observation.StorageID != "" {
+	if observation.StoragePath != "" {
 		if binding.Standalone != observation.Standalone {
 			return fmt.Sprintf("slot %d observed a different database storage model", slot)
 		}
-		if binding.StorageID == "" {
-			return fmt.Sprintf("slot %d observed storage %s without a recorded binding", slot, observation.StorageID)
-		}
-		if !sameStorageID(observation.StorageID, binding.StorageID) {
-			return fmt.Sprintf("slot %d observed storage %s, committed %s", slot, observation.StorageID, binding.StorageID)
+		if !binding.MatchesStoragePath(observation.StoragePath) {
+			return fmt.Sprintf("slot %d observed storage path %q, expected %q", slot, observation.StoragePath, binding.StoragePath)
 		}
 	}
 	if problem := databaseIdentityProblem("Northbound", observation.NB, binding.NBCID, binding.NBSID, binding.Address); problem != "" {

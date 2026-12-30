@@ -2332,9 +2332,6 @@ spec:
                               address:
                                 type: string
                                 description: Committed host IPv4 or IPv6 address of the Central instance.
-                              storageID:
-                                type: string
-                                description: Stable host storage identity verified for the member.
                               storagePath:
                                 type: string
                                 description: Absolute host path of the member database files.

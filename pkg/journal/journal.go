@@ -85,7 +85,6 @@ type bindingWire struct {
 	Node        string    `json:"node,omitempty"`
 	NodeUID     types.UID `json:"nodeUID,omitempty"`
 	Address     string    `json:"address,omitempty"`
-	StorageID   string    `json:"storageID,omitempty"`
 	StoragePath string    `json:"storagePath,omitempty"`
 	NBCID       string    `json:"nbCID,omitempty"`
 	NBSID       string    `json:"nbSID,omitempty"`

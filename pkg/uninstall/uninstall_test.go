@@ -94,9 +94,10 @@ func (w *recordingWriter) Delete(ctx context.Context, entry model.Entry) (bool, 
 }
 
 type databaseStub struct {
-	hosts map[string]model.Host
-	err   error
-	calls int
+	hosts     map[string]model.Host
+	err       error
+	calls     int
+	inspected model.Binding
 }
 
 func (d *databaseStub) Observe(context.Context, *corev1.Pod, string) (model.Observation, error) {
@@ -107,6 +108,7 @@ func (d *databaseStub) Remove(context.Context, *corev1.Pod, string, string, stri
 
 func (d *databaseStub) Inspect(_ context.Context, _ string, binding model.Binding) (model.Host, error) {
 	d.calls++
+	d.inspected = binding
 	if d.err != nil {
 		return model.Host{}, d.err
 	}
@@ -211,7 +213,7 @@ func newPass(t *testing.T, install *unstructured.Unstructured, c client.Client, 
 		p.State.Inventory = entries
 	}
 	if len(p.State.Bindings) == 0 {
-		p.State.Bindings = []model.Binding{{Node: "node-a", NodeUID: "node-uid-a", StorageID: "disk-a", Address: "10.0.0.11"}}
+		p.State.Bindings = []model.Binding{{Node: "node-a", NodeUID: "node-uid-a", StoragePath: "/etc/origin/ovn", Address: "10.0.0.11"}}
 	}
 	p.Bindings = p.State.Bindings
 	w := &recordingWriter{client: c, pass: p, fail: map[string]error{}, store: store}
@@ -261,7 +263,7 @@ func TestReconcileRemovesVerifiedInventoryInDependencyOrder(t *testing.T) {
 	crdEntry.Retain = true
 	entries[crdKey] = crdEntry
 	p, writer := newPass(t, install, c, entries)
-	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Clean: false, Idle: true}}}
+	db := &databaseStub{hosts: map[string]model.Host{"node-a": {Clean: false, Idle: true}}}
 	p.DB = db
 
 	result, err := Reconcile(ctx, p)
@@ -289,8 +291,9 @@ func TestReconcileRemovesVerifiedInventoryInDependencyOrder(t *testing.T) {
 	if !reflect.DeepEqual(writer.actions, expected) {
 		t.Fatalf("delete order = %#v, want %#v", writer.actions, expected)
 	}
-	if db.calls != 1 {
-		t.Fatalf("database inspections = %d", db.calls)
+	if db.calls != 1 || db.inspected.Node != "node-a" || db.inspected.NodeUID != "node-uid-a" ||
+		db.inspected.Address != "10.0.0.11" || db.inspected.StoragePath != "/etc/origin/ovn" {
+		t.Fatalf("database inspections = %d, binding = %+v", db.calls, db.inspected)
 	}
 	assertStatusPhase(t, p, "Completed")
 	assertExists(t, c, &apiextv1.CustomResourceDefinition{}, "", "vpcs.kubeovn.io")
@@ -323,7 +326,7 @@ func TestReconcileWaitsForCentralProcessesBeforeRemovingCNI(t *testing.T) {
 		entry("v1", "Service", testNamespace, "ovn-central1", "uid-service"),
 	)
 	p, writer := newPass(t, install, c, entries)
-	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: false}}}
+	db := &databaseStub{hosts: map[string]model.Host{"node-a": {Idle: false}}}
 	p.DB = db
 
 	result, err := Reconcile(ctx, p)
@@ -341,7 +344,7 @@ func TestReconcileWaitsForCentralProcessesBeforeRemovingCNI(t *testing.T) {
 	}
 	assertStatusPhase(t, p, "Deleting")
 
-	db.hosts["node-a"] = model.Host{StorageID: "disk-a", Idle: true}
+	db.hosts["node-a"] = model.Host{Idle: true}
 	result, err = Reconcile(ctx, p)
 	if err != nil || !result.Done {
 		t.Fatalf("resume result=%+v err=%v", result, err)
@@ -361,7 +364,7 @@ func TestReconcilePersistsCleanupPlanAcrossRestart(t *testing.T) {
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: false}}}
+	db := &databaseStub{hosts: map[string]model.Host{"node-a": {Idle: false}}}
 	p.DB = db
 
 	result, err := Reconcile(ctx, p)
@@ -395,7 +398,7 @@ func TestReconcilePersistsCleanupPlanAcrossRestart(t *testing.T) {
 		t.Fatalf("CNI was removed while restored cleanup waited for Central exit: %v", writer.actions)
 	}
 
-	db.hosts["node-a"] = model.Host{StorageID: "disk-a", Idle: true}
+	db.hosts["node-a"] = model.Host{Idle: true}
 	result, err = Reconcile(ctx, p)
 	if err != nil || !result.Done {
 		t.Fatalf("final pass result=%+v err=%v", result, err)
@@ -416,7 +419,7 @@ func TestReconcileResumesAfterCentralCheckpointWithoutObserver(t *testing.T) {
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: true}}}
+	db := &databaseStub{hosts: map[string]model.Host{"node-a": {Idle: true}}}
 	p.DB = db
 	writer.fail[model.Key("DaemonSet", testNamespace, "kube-ovn-cni")] = errors.New("stop after Central checkpoint")
 
@@ -456,7 +459,7 @@ func TestReconcileBlocksNextStageWhenCheckpointCannotPersist(t *testing.T) {
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: true}}}
+	db := &databaseStub{hosts: map[string]model.Host{"node-a": {Idle: true}}}
 	p.DB = db
 	writer.saveErr = errors.New("checkpoint unavailable")
 	writer.failSaveCalls = []int{2}
@@ -497,7 +500,7 @@ func TestReconcileRetainsCleanupPlanAcrossPasses(t *testing.T) {
 		entry("apps/v1", "Deployment", testNamespace, "ovn-central1", "uid-central"),
 		entry("apps/v1", "DaemonSet", testNamespace, "kube-ovn-cni", "uid-cni"),
 	))
-	db := &databaseStub{hosts: map[string]model.Host{"node-a": {StorageID: "disk-a", Idle: false}}}
+	db := &databaseStub{hosts: map[string]model.Host{"node-a": {Idle: false}}}
 	p.DB = db
 
 	for pass := 1; pass <= 2; pass++ {
@@ -516,7 +519,7 @@ func TestReconcileRetainsCleanupPlanAcrossPasses(t *testing.T) {
 		t.Fatalf("database inspections = %d, want 2", db.calls)
 	}
 
-	db.hosts["node-a"] = model.Host{StorageID: "disk-a", Idle: true}
+	db.hosts["node-a"] = model.Host{Idle: true}
 	result, err := Reconcile(ctx, p)
 	if err != nil || !result.Done {
 		t.Fatalf("final pass result=%+v err=%v", result, err)

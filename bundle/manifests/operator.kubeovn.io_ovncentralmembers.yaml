@@ -67,8 +67,7 @@ spec:
                   rule: self == oldSelf
               nodeName:
                 description: Desired Kubernetes Node name. The Operator resolves and
-                  checks the Node UID, address and database storage before moving
-                  a member.
+                  checks the Node UID, address and database path before moving a member.
                 maxLength: 253
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
@@ -478,10 +477,6 @@ spec:
                                 description: Kubernetes metadata.uid of the pending
                                   retarget Node.
                                 type: string
-                              targetStorageId:
-                                description: Storage identity of the pending retarget
-                                  host.
-                                type: string
                               targetStoragePath:
                                 description: Host storage path of the pending retarget
                                   member.
@@ -511,10 +506,6 @@ spec:
                           targetAddress:
                             description: Unbracketed host IPv4 or IPv6 address of
                               the replacement voter, for example 192.0.2.10 or fd00:96::10.
-                            type: string
-                          targetStorageId:
-                            description: Stable storage identity of the replacement
-                              target host.
                             type: string
                           targetStoragePath:
                             description: Host path of the replacement target database
@@ -696,10 +687,6 @@ spec:
                                 description: Kubernetes metadata.uid of the pending
                                   retarget Node.
                                 type: string
-                              targetStorageId:
-                                description: Storage identity of the pending retarget
-                                  host.
-                                type: string
                               targetStoragePath:
                                 description: Host storage path of the pending retarget
                                   member.
@@ -729,10 +716,6 @@ spec:
                           targetAddress:
                             description: Unbracketed host IPv4 or IPv6 address of
                               the replacement voter, for example 192.0.2.10 or fd00:96::10.
-                            type: string
-                          targetStorageId:
-                            description: Stable storage identity of the replacement
-                              target host.
                             type: string
                           targetStoragePath:
                             description: Host path of the replacement target database
@@ -778,8 +761,7 @@ spec:
                 - connected
                 type: object
               storage:
-                description: Host storage at the committed placement. The startup
-                  check also verifies the underlying disk identity.
+                description: Host storage type and path at the committed placement.
                 properties:
                   path:
                     description: Absolute path on the bound Node for the persistent

@@ -60,6 +60,8 @@ def main():
         spec["config"] = {
             "namespace": env["E2E_OPERAND_NAMESPACE"],
             "central": {"replicas": int(env["CENTRAL_REPLICAS"]), "nodeSelector": selector},
+            # Each Kind node keeps its database on its own persistent /var volume.
+            "ovsOvn": {"hostPaths": {"ovn": "/var/lib/kube-ovn-e2e/ovn"}},
             "agent": {"tunnelInterface": {"default": "eth0"}},
             "networking": {
                 "stack": {"ipv4": "IPv4", "ipv6": "IPv6", "dual": "Dual"}[family],

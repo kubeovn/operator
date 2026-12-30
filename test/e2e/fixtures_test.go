@@ -54,7 +54,6 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 			}
 			assertKindProfile(t, fixtureFile(t, state, "kind.json"), nodes, family, selector)
 			raw := fixtureFile(t, state, "installation.json")
-			fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
 			root := fixtureDecode[map[string]any](t, raw)
 			rawSpec := root["spec"].(map[string]any)
 			fixtureEqual(t, "Installation", []any{root["apiVersion"], root["kind"], root["metadata"].(map[string]any)["name"], rawSpec["managementState"]}, []any{operatorv1.GroupVersion.String(), "KubeOVNInstallation", operatorv1.InstallationName, "Managed"})
@@ -96,11 +95,10 @@ func TestKindWorkerFaultPlacement(t *testing.T) {
 	} {
 		t.Run(tc.suite, func(t *testing.T) {
 			state := t.TempDir()
-			runKindFixture(t, state, tc.suite, "ipv4", tc.nodes, tc.voters)
+			request := runKindFixture(t, state, tc.suite, "ipv4", tc.nodes, tc.voters)
 			kind := fixtureDecode[map[string]any](t, fixtureFile(t, state, "kind.json"))
 			values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "operator.json"))
 			operator := values["operator"].(map[string]any)["nodeSelector"].(map[string]any)
-			request := fixtureDecode[operatorv1.KubeOVNInstallation](t, fixtureFile(t, state, "installation.json"))
 			var operatorNodes, candidates []int
 			for i, item := range kind["nodes"].([]any) {
 				labels := item.(map[string]any)["labels"].(map[string]any)
@@ -128,7 +126,6 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 		runKindFixture(t, state, "chart", "ipv4", 3, 3, "E2E_OPERAND_NAMESPACE=network-components")
 		fixtureAssertOperatorDefaults(t, state, 3)
 		raw := fixtureFile(t, state, "installation.json")
-		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
 		values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "values.json"))
 		image := values["operator"].(map[string]any)["image"].(map[string]any)
 		fixtureEqual(t, "chart values", []any{values["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{true, "localhost:5000/kubeovn/operator", "dev"})
@@ -153,22 +150,26 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 			fixtureEqual(t, name+" operator namespace", values["operator"].(map[string]any)["namespace"], "default")
 		}
 	})
-	t.Run("adoption-paused", func(t *testing.T) {
-		state := t.TempDir()
-		runKindFixture(t, state, "adopt", "ipv4", 3, 3, "E2E_HELM_RELEASE=legacy-ovn", "E2E_HELM_NAMESPACE=legacy-system")
-		fixtureAssertOperatorDefaults(t, state, 3)
-		raw := fixtureFile(t, state, "installation.json")
-		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
-		spec := fixtureDecode[map[string]any](t, raw)["spec"].(map[string]any)
-		_, hasConfig := spec["config"]
-		fixtureEqual(t, "adoption", []any{hasConfig, spec["adoption"], spec["upgrade"]}, []any{false, map[string]any{"mode": "Adopt", "releaseName": "legacy-ovn", "releaseNamespace": "legacy-system"}, map[string]any{"paused": true}})
-		values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "values.json"))
-		spec["config"] = nil
-		fixtureEqual(t, "Helm adoption clears the default config", values["cluster"].(map[string]any)["spec"], spec)
-	})
+	for _, suite := range []string{"adopt", "adopt-edit", "adopt-failure"} {
+		t.Run(suite, func(t *testing.T) {
+			state := t.TempDir()
+			runKindFixture(t, state, suite, "ipv4", 3, 3, "E2E_HELM_RELEASE=legacy-ovn", "E2E_HELM_NAMESPACE=legacy-system")
+			fixtureAssertOperatorDefaults(t, state, 3)
+			request := fixtureDecode[map[string]any](t, fixtureFile(t, state, "installation.json"))
+			spec := request["spec"].(map[string]any)
+			if _, found := spec["config"]; found {
+				t.Fatal("Adopt must omit spec.config to import the source storage path")
+			}
+			fixtureEqual(t, "adoption", spec["adoption"], map[string]any{"mode": "Adopt", "releaseName": "legacy-ovn", "releaseNamespace": "legacy-system"})
+			fixtureEqual(t, "upgrade", spec["upgrade"], map[string]any{"paused": true})
+			values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "values.json"))
+			spec["config"] = nil
+			fixtureEqual(t, "Helm adoption clears the default config", values["cluster"].(map[string]any)["spec"], spec)
+		})
+	}
 }
 
-func runKindFixture(t *testing.T, state, suite, family string, nodes, replicas int, extra ...string) {
+func runKindFixture(t *testing.T, state, suite, family string, nodes, replicas int, extra ...string) *operatorv1.KubeOVNInstallation {
 	t.Helper()
 	profile := fixtureFamilies[family]
 	command := exec.Command("python3", "../../hack/e2e/fixtures.py")
@@ -182,6 +183,16 @@ func runKindFixture(t *testing.T, state, suite, family string, nodes, replicas i
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("fixtures.py failed: %v\n%s", err, output)
 	}
+	request := fixtureDecode[operatorv1.KubeOVNInstallation](t, fixtureFile(t, state, "installation.json"))
+	if strings.HasPrefix(suite, "adopt") {
+		return &request
+	}
+	cfg := request.Spec.Config
+	if cfg == nil || cfg.OVSOvn == nil || cfg.OVSOvn.HostPaths == nil || cfg.OVSOvn.HostPaths.OVN == nil {
+		t.Fatal("missing Kind OVN storage path")
+	}
+	fixtureEqual(t, "Kind OVN storage path", *cfg.OVSOvn.HostPaths.OVN, "/var/lib/kube-ovn-e2e/ovn")
+	return &request
 }
 
 func fixtureFile(t *testing.T, state, name string) []byte {

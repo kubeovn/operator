@@ -563,10 +563,6 @@ func centralExitBlockers(ctx context.Context, p *model.Pass) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("inspect Central process on node %s: %w", binding.Node, err)
 		}
-		if binding.StorageID != "" && strings.TrimSpace(host.StorageID) != strings.TrimSpace(binding.StorageID) {
-			return nil, fmt.Errorf("unexpected Central storage on node %s reports %q, expected %q",
-				binding.Node, host.StorageID, binding.StorageID)
-		}
 		if !host.Idle {
 			blockers = append(blockers, "Host/"+binding.Node)
 		}

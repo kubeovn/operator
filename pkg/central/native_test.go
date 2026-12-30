@@ -31,7 +31,10 @@ func TestNativeIdentityChecks(t *testing.T) {
 	check("healthy", func(*model.Observation) {}, true, false)
 	check("partial sync", func(o *model.Observation) { o.SB.CaughtUp = false }, false, false)
 	check("old Pod", func(o *model.Observation) { o.PodUID = "old" }, false, false)
-	check("wrong disk", func(o *model.Observation) { o.StorageID = "other" }, false, true)
+	check("path not observed", func(o *model.Observation) { o.StoragePath = "" }, false, false)
+	check("equivalent mount path", func(o *model.Observation) { o.StoragePath += "/" }, true, false)
+	check("wrong mount path", func(o *model.Observation) { o.StoragePath = "/var/lib/other" }, false, true)
+	check("wrong database model", func(o *model.Observation) { o.Standalone = true }, false, true)
 	check("wrong group", func(o *model.Observation) { o.NB.CID = actual.SBCID }, false, true)
 	check("wrong address", func(o *model.Observation) {
 		o.NB.Members = map[string]string{actual.NBSID: "192.0.2.90"}
@@ -45,7 +48,7 @@ func TestNativeIdentityChecks(t *testing.T) {
 	check("Node recreated with the same name", func(*model.Observation) {}, false, true)
 }
 
-func TestNativeRestartAllowsEmptyDirectoryOnSameDevice(t *testing.T) {
+func TestNativeRestartAllowsEmptyDirectoryAtBoundPath(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		nodes      []string
@@ -65,7 +68,7 @@ func TestNativeRestartAllowsEmptyDirectoryOnSameDevice(t *testing.T) {
 				b.NBCID, b.NBSID, b.SBCID, b.SBSID = "", "", "", ""
 				f.pass.State.Bindings[0], f.pass.State.Applied.Bindings[0] = b, b
 			}
-			f.db.hosts[b.Node] = model.Host{StorageID: b.StorageID, Clean: true, Idle: true}
+			f.db.hosts[b.Node] = model.Host{Clean: true, Idle: true}
 			result := mustReconcile(t, f.pass)
 			if !result.Changed || len(f.db.removed) != 0 || !reflect.DeepEqual(b, f.pass.State.Bindings[0]) {
 				t.Fatalf("expected native restart without changing membership: %+v", result)
@@ -75,14 +78,13 @@ func TestNativeRestartAllowsEmptyDirectoryOnSameDevice(t *testing.T) {
 	}
 }
 
-func TestStandaloneRecoveryRequiresOriginalNodeAndDisk(t *testing.T) {
+func TestStandaloneRecoveryRequiresOriginalNodeAndAddress(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*model.Binding, *model.Host)
+		change func(*model.Binding)
 	}{
-		{"same name, different Node", func(b *model.Binding, _ *model.Host) { b.NodeUID = "previous-uid" }},
-		{"different device", func(_ *model.Binding, h *model.Host) { h.StorageID = "other" }},
-		{"different address", func(b *model.Binding, _ *model.Host) { b.Address = "192.0.2.42" }},
+		{"same name, different Node", func(b *model.Binding) { b.NodeUID = "previous-uid" }},
+		{"different address", func(b *model.Binding) { b.Address = "192.0.2.42" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, []string{"node-a"}, true)
@@ -91,10 +93,9 @@ func TestStandaloneRecoveryRequiresOriginalNodeAndDisk(t *testing.T) {
 			b := &f.pass.State.Bindings[0]
 			b.Standalone = true
 			b.NBCID, b.NBSID, b.SBCID, b.SBSID = "", "", "", ""
-			host := model.Host{StorageID: b.StorageID, Idle: true}
-			tc.change(b, &host)
+			tc.change(b)
 			f.pass.State.Applied.Bindings[0] = *b
-			f.db.hosts[b.Node] = host
+			f.db.hosts[b.Node] = model.Host{Idle: true}
 			result := mustReconcile(t, f.pass)
 			if result.Reason != "RecoveryRequired" || liveCentralDeployment(t, f.pass, 0) != nil || len(f.writer.ensureCalls) != 0 {
 				t.Fatalf("unexpected standalone recovery: %+v", result)
@@ -150,7 +151,7 @@ func interruptedNativeJoin(t *testing.T) *fixture {
 		mustReconcile(t, f.pass)
 		reloadSaved(f)
 	}
-	f.db.hosts["node-d"] = model.Host{StorageID: "storage-node-d", Clean: true, Idle: true}
+	f.db.hosts["node-d"] = model.Host{Clean: true, Idle: true}
 	// Lose the reply to the join-intent save before the Deployment write.
 	p := f.pass
 	move := savedMove(t, p.State)
@@ -191,8 +192,11 @@ func TestNativeJoinReplayChecksDestinationAndBothVoters(t *testing.T) {
 		change func(*fixture)
 		want   string
 	}{
-		{"disk reused", func(f *fixture) {
-			f.db.hosts["node-d"] = model.Host{StorageID: "storage-node-d", Idle: true}
+		{"directory reused", func(f *fixture) {
+			f.db.hosts["node-d"] = model.Host{Idle: true}
+		}, "RecoveryRequired"},
+		{"target path changed", func(f *fixture) {
+			f.pass.State.Move["targetStoragePath"] = "/var/lib/other"
 		}, "RecoveryRequired"},
 		{"pending write", func(f *fixture) {
 			f.pass.State.Pending = &model.Intent{Action: "update"}
@@ -219,18 +223,18 @@ func TestNativeJoinReplayChecksDestinationAndBothVoters(t *testing.T) {
 
 func TestNativeJoinReplayOnSameDestination(t *testing.T) {
 	f := interruptedNativeJoin(t)
-	f.db.hosts["node-d"] = model.Host{StorageID: "different", Idle: true, Clean: true}
+	f.db.hosts["node-d"] = model.Host{Idle: true, Clean: false}
 	if r := mustReconcile(t, f.pass); r.Reason != "RecoveryRequired" || len(f.writer.ensureCalls) != 0 {
-		t.Fatalf("dispatched a join on a different disk: %+v", r)
+		t.Fatalf("dispatched a join in a nonempty directory: %+v", r)
 	}
-	f.db.hosts["node-d"] = model.Host{StorageID: "storage-node-d", Idle: true, Clean: true}
+	f.db.hosts["node-d"] = model.Host{Idle: true, Clean: true}
 	if r := mustReconcile(t, f.pass); !r.Changed || len(f.writer.ensureCalls) != 1 || len(f.db.removed) != 0 {
 		t.Fatalf("failed to resume verified intent: %+v", r)
 	}
 	assertDeploymentBinding(t, liveCentralDeployment(t, f.pass, 0), f.pass.State.Bindings[0], 1)
 }
 
-func TestNativeActivationRequiresOriginalStorage(t *testing.T) {
+func TestNativeActivationWaitsForProcessExit(t *testing.T) {
 	for _, cancel := range []bool{false, true} {
 		f, source := startReplacement(t)
 		if cancel {
@@ -244,11 +248,16 @@ func TestNativeActivationRequiresOriginalStorage(t *testing.T) {
 		f.setSlotObservation(0, nil, nil)
 		f.updateMember(t, 0, source.Node)
 		f.writer.ensureCalls = nil
-		f.db.hosts[source.Node] = model.Host{StorageID: "different", Idle: true}
+		f.db.hosts[source.Node] = model.Host{Idle: false}
 		r := mustReconcile(t, f.pass)
-		if r.Reason != "RecoveryRequired" || len(f.writer.ensureCalls) != 0 || deploymentReplicas(liveCentralDeployment(t, f.pass, 0)) != 0 {
-			t.Fatalf("cancel=%v: reactivated a voter on different storage: %+v", cancel, r)
+		if r.Reason != reasonUnavailable || len(f.writer.ensureCalls) != 0 || deploymentReplicas(liveCentralDeployment(t, f.pass, 0)) != 0 {
+			t.Fatalf("cancel=%v: reactivated a voter while the old process was running: %+v", cancel, r)
 		}
+		f.db.hosts[source.Node] = model.Host{Idle: true}
+		if r := mustReconcile(t, f.pass); !r.Changed || len(f.db.removed) != 0 {
+			t.Fatalf("cancel=%v: failed to resume the original voter: %+v", cancel, r)
+		}
+		assertDeploymentBinding(t, liveCentralDeployment(t, f.pass, 0), source, 1)
 	}
 }
 
@@ -261,7 +270,7 @@ func TestNativeBootstrapRechecksPlacementAndStorageBeforeDispatch(t *testing.T) 
 		{"address changed", func(f *fixture) { f.pass.State.Bindings[0].Address = "192.0.2.42" }},
 		{"directory reused", func(f *fixture) {
 			b := f.pass.State.Bindings[0]
-			f.db.hosts[b.Node] = model.Host{StorageID: b.StorageID, Idle: true}
+			f.db.hosts[b.Node] = model.Host{Idle: true}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

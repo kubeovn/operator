@@ -49,7 +49,7 @@ var _ = ginkgo.Describe("Withdrawal before Helm takeover", ginkgo.Label("adopt-f
 		frameworkAssertNoOperatorStateConfigMapsCluster(ctx)
 		source.verify(ctx, nil)
 		after := readAdoptionSource(ctx, requestedInstallation())
-		gomega.Expect(after.voters).To(gomega.Equal(source.voters), "withdrawal changed the live database or disk identities")
+		gomega.Expect(after.voters).To(gomega.Equal(source.voters), "withdrawal changed the database paths or live voter identities")
 	})
 })
 

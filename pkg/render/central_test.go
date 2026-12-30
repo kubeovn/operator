@@ -47,7 +47,6 @@ func centralInput(t *testing.T, voters int) model.RenderInput {
 	}
 	for i := range bindings {
 		b := &bindings[i]
-		b.StorageID = "fs-" + b.Node + ":" + b.StoragePath
 		if b.Standalone {
 			continue
 		}
@@ -238,7 +237,7 @@ func TestCentralStandaloneTemplate(t *testing.T) {
 			t.Fatalf("container %d unexpected command, image or security: %#v", i, c)
 		}
 		env := centralEnv(t, c)
-		for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_MEMBER", "OVN_START_MODE", "OVN_STORAGE_ID", "OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID", "OVN_DB_IPS", "LOCAL_SERVICE_IP"} {
+		for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_MEMBER", "OVN_START_MODE", "OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID", "OVN_DB_IPS", "LOCAL_SERVICE_IP"} {
 			if _, found := env[key]; found {
 				t.Fatalf("unexpected managed setting %s on %s", key, c.Name)
 			}
@@ -370,7 +369,7 @@ func TestCentralReplacementDoesNotRollPeers(t *testing.T) {
 	}
 	b := &in.Bindings[1]
 	b.Node, b.NodeUID, b.Address = "node-d", "uid-node-d", "2001:db8::4"
-	b.StoragePath, b.StorageID = "/mnt/new-ovn", "fs-node-d:/mnt/new-ovn"
+	b.StoragePath = "/mnt/new-ovn"
 	b.StartupIPs = []string{"2001:db8::2", "2001:db8::4", "2001:db8::1"}
 	b.NBSID, b.SBSID = "55555555-5555-4555-8555-555555555555", "66666666-6666-4666-8666-666666666666"
 	joined := centralDeployment(t, in, 1, 1)
@@ -520,8 +519,6 @@ func TestCentralRestartTLSAndOverrides(t *testing.T) {
 
 func TestCentralBootstrapHealthTargets(t *testing.T) {
 	in := centralInput(t, 3)
-	in.Bindings[1].StorageID = ""
-	in.Bindings[2].StorageID = ""
 	for slot := range in.Bindings {
 		c := centralDeployment(t, in, slot, 1).Spec.Template.Spec.Containers[0]
 		want := []string{
@@ -577,7 +574,6 @@ func TestCentralRejectsInvalidInputs(t *testing.T) {
 		"mode":              func(in *model.RenderInput) { in.Bindings[0].Mode = "init" },
 		"node":              func(in *model.RenderInput) { in.Bindings[0].Node = "" },
 		"image":             func(in *model.RenderInput) { in.Images = nil },
-		"storage":           func(in *model.RenderInput) { in.Bindings[0].StorageID = "" },
 		"path":              func(in *model.RenderInput) { in.Bindings[0].StoragePath = "/mnt/../" },
 		"identity":          func(in *model.RenderInput) { in.Bindings[0].NBSID = "" },
 		"missing service":   func(in *model.RenderInput) { in.ServiceIPs = in.ServiceIPs[:2] },

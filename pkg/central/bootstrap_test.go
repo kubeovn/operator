@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
 
-func TestBootstrapStandalonePersistsStorageBeforeStart(t *testing.T) {
+func TestBootstrapStandalonePersistsBindingBeforeStart(t *testing.T) {
 	f := newFreshFixture(t, []string{"node-a"}, 1)
 
 	result := mustReconcile(t, f.pass)
@@ -25,7 +26,7 @@ func TestBootstrapStandalonePersistsStorageBeforeStart(t *testing.T) {
 	if !binding.Standalone || binding.HasRaftIDs() {
 		t.Fatalf("expected a standalone binding without Raft IDs: %+v", binding)
 	}
-	if binding.Node != "node-a" || binding.StorageID != "storage-node-a" || binding.Mode != "seed" {
+	if binding.Node != "node-a" || binding.StoragePath != defaultStoragePath || binding.Mode != "seed" {
 		t.Fatalf("binding = %#v", binding)
 	}
 	if state.Bootstrap["startedCentral0"] != true {
@@ -81,7 +82,7 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 		if binding.Mode != wantMode {
 			t.Fatalf("slot %d mode = %q, want %q", slot, binding.Mode, wantMode)
 		}
-		if slot > 0 && binding.StorageID != "" {
+		if slot > 0 && state.Bootstrap[fmt.Sprintf("startedCentral%d", slot)] == true {
 			t.Fatalf("join slot %d started before seed: %#v", slot, binding)
 		}
 	}
@@ -101,8 +102,8 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 	}
 	started := f.savedState()
 	for slot := 1; slot < 3; slot++ {
-		if started.Bindings[slot].StorageID == "" {
-			t.Fatalf("slot %d storage identity was not recorded: %#v", slot, started.Bindings[slot])
+		if started.Bootstrap[fmt.Sprintf("startedCentral%d", slot)] != true {
+			t.Fatalf("slot %d start intent was not recorded: %#v", slot, started.Bindings[slot])
 		}
 		b := started.Bindings[slot]
 		if b.NBCID != testNBCID || b.SBCID != testSBCID || b.NBSID != "" || b.SBSID != "" {
@@ -128,17 +129,17 @@ func TestBootstrapThreeVotersStartsSeedBeforeJoiningMembers(t *testing.T) {
 	}
 }
 
-func TestStandaloneLostStorageSaveDoesNotStartBeforeRetry(t *testing.T) {
+func TestStandaloneLostStartIntentSaveDoesNotStartBeforeRetry(t *testing.T) {
 	f := newFreshFixture(t, []string{"node-a"}, 1)
 	f.writer.loseSave = true
 	if _, err := Reconcile(context.Background(), f.pass); err == nil || !strings.Contains(err.Error(), "lost Save response") {
 		t.Fatalf("Reconcile() error = %v, want lost Save response", err)
 	}
 	if len(f.writer.ensureCalls) != 0 {
-		t.Fatalf("Deployments started before identity journal persisted: %#v", f.writer.ensureCalls)
+		t.Fatalf("Deployments started before start intent persisted: %#v", f.writer.ensureCalls)
 	}
 	first := f.savedState()
-	if !model.Standalone(first.Bindings) || first.Bindings[0].StorageID == "" {
+	if !model.Standalone(first.Bindings) || first.Bootstrap["startedCentral0"] != true || first.Bindings[0].StoragePath != defaultStoragePath {
 		t.Fatalf("missing persisted standalone binding: %+v", first.Bindings)
 	}
 
@@ -149,7 +150,7 @@ func TestStandaloneLostStorageSaveDoesNotStartBeforeRetry(t *testing.T) {
 	}
 	second := f.savedState()
 	if !model.Standalone(second.Bindings) || second.Bindings[0].HasRaftIDs() ||
-		second.Bindings[0].StorageID != first.Bindings[0].StorageID {
+		second.Bindings[0].StoragePath != first.Bindings[0].StoragePath {
 		t.Fatalf("standalone binding changed after lost save: %+v", second.Bindings)
 	}
 	if len(f.writer.ensureCalls) != 1 || f.writer.ensureCalls[0].GetName() != model.CentralName(0) {

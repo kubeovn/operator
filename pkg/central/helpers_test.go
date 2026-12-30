@@ -138,7 +138,7 @@ func (d *stubDB) Inspect(_ context.Context, _ string, binding model.Binding) (mo
 	if host, ok := d.hosts[binding.Node]; ok {
 		return host, nil
 	}
-	return model.Host{StorageID: "storage-" + binding.Node, Clean: binding.StorageID == "", Idle: true}, nil
+	return model.Host{Clean: binding.Mode == "join", Idle: true}, nil
 }
 
 func (d *stubDB) Remove(_ context.Context, _ *corev1.Pod, database, cid, sid string) error {
@@ -323,7 +323,7 @@ func newFreshFixture(t *testing.T, nodeNames []string, replicas int64) *fixture 
 	writer := &memoryWriter{t: t, client: c, state: state}
 	db := newStubDB()
 	for _, node := range nodeNames {
-		db.hosts[node] = model.Host{StorageID: "storage-" + node, Clean: true, Idle: true}
+		db.hosts[node] = model.Host{Clean: true, Idle: true}
 	}
 	db.events = &writer.events
 	p := testPass(c, installation, writer, db, state, memberMap, bindings)
@@ -485,8 +485,8 @@ func testBindings(nodes []string) []model.Binding {
 	for i, node := range nodes {
 		bindings[i] = model.Binding{
 			Node: node, NodeUID: types.UID("uid-" + node), Address: addresses[i],
-			StorageID: "storage-" + node, StoragePath: defaultStoragePath,
-			NBCID: testNBCID, NBSID: nbSIDs[i], SBCID: testSBCID, SBSID: sbSIDs[i],
+			StoragePath: defaultStoragePath,
+			NBCID:       testNBCID, NBSID: nbSIDs[i], SBCID: testSBCID, SBSID: sbSIDs[i],
 			StartupIPs: append([]string(nil), addresses...), Mode: "restart",
 		}
 	}
@@ -550,7 +550,7 @@ func healthyObservation(slot int, bindings []model.Binding, pod *corev1.Pod, rol
 			CID: binding.SBCID, SID: binding.SBSID, Role: role,
 			Connected: true, CaughtUp: true, Members: sbMembers, Index: index,
 		},
-		StorageID: binding.StorageID, PodUID: pod.UID,
+		StoragePath: binding.StoragePath, PodUID: pod.UID,
 		Ready: true, Endpoints: true, Clients: true, Synced: true,
 	}
 }

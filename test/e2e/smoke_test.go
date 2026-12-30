@@ -226,7 +226,6 @@ func smokeAssertCentralCoherence(ctx context.Context, g gomega.Gomega, current *
 		bindingAddress, err := smokeCanonicalIP(binding.Address)
 		g.Expect(err).NotTo(gomega.HaveOccurred(), "status.reconciliation binding %d address", slot)
 		g.Expect(bindingAddress).To(gomega.Equal(address), "status.reconciliation binding %d address", slot)
-		g.Expect(binding.StorageID).NotTo(gomega.BeEmpty(), "status.reconciliation binding %d storageID", slot)
 		g.Expect(member.Status.Storage).NotTo(gomega.BeNil(), "OVNCentralMember/%s status.storage", name)
 		g.Expect(binding.StoragePath).To(gomega.Equal(member.Status.Storage.Path), "status.reconciliation binding %d storagePath", slot)
 		g.Expect(binding.Standalone).To(gomega.Equal(standalone))

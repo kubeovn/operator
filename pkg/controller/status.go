@@ -497,7 +497,7 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 			reason = "CentralIdentityMismatch"
 		}
 		degraded = true
-		res.Message = appendStatusMessage(res.Message, "Live Central placement, storage or database identity differs from the committed binding.")
+		res.Message = appendStatusMessage(res.Message, "Live Central placement, hostPath or database identity differs from the committed binding.")
 	}
 	plannedInterruption := committed && observed && p.Managed && stepErr == nil && !res.Done &&
 		reason == dbFailure && plannedSingleRestart(p)
@@ -556,7 +556,7 @@ func report(p *model.Pass, res model.Result, stepErr error) {
 	case topology:
 		condition(p, "CentralTopologyConsistent", true, "TopologyObserved", "Live Central placement and NB/SB identities match the committed bindings.")
 	case identityConflict:
-		condition(p, "CentralTopologyConsistent", false, "CentralIdentityMismatch", "Live Central placement, storage or database identity differs from the committed binding.")
+		condition(p, "CentralTopologyConsistent", false, "CentralIdentityMismatch", "Live Central placement, hostPath or database identity differs from the committed binding.")
 	default:
 		conditionState(p, "CentralTopologyConsistent", "Unknown", "TopologyNotObserved", "Live Central placement and NB/SB identities do not contain sufficient verified evidence.")
 	}
@@ -616,7 +616,7 @@ func databasesAvailable(p *model.Pass) bool {
 		b := p.Bindings[i]
 		pod := p.Pods[i]
 		if pod == nil || o.PodUID == "" || o.PodUID != pod.UID || pod.DeletionTimestamp != nil ||
-			pod.Spec.NodeName != b.Node || !b.MatchesPodAddress(pod) || b.StorageID == "" || o.StorageID != b.StorageID || o.Standalone {
+			pod.Spec.NodeName != b.Node || !b.MatchesPodAddress(pod) || !b.MatchesStoragePath(o.StoragePath) || o.Standalone {
 			continue
 		}
 		if o.NB.Connected && sameDatabase(o.NB, b.NBCID, b.NBSID) {
@@ -661,7 +661,7 @@ func topologyConflict(p *model.Pass) bool {
 	for i, expected := range p.State.Applied.Bindings {
 		current := p.Bindings[i]
 		if expected.Standalone != current.Standalone || identityChanged(expected.Node, current.Node) || identityChanged(string(expected.NodeUID), string(current.NodeUID)) ||
-			identityChanged(expected.Address, current.Address) ||
+			identityChanged(expected.Address, current.Address) || storagePathChanged(expected, current.StoragePath) ||
 			databaseIdentityChanged(expected.NBCID, current.NBCID) || databaseIdentityChanged(expected.NBSID, current.NBSID) ||
 			databaseIdentityChanged(expected.SBCID, current.SBCID) || databaseIdentityChanged(expected.SBSID, current.SBSID) {
 			return true
@@ -680,7 +680,7 @@ func topologyConflict(p *model.Pass) bool {
 				return true
 			}
 		}
-		if observation.StorageID != "" && observation.Standalone != expected.Standalone || identityChanged(expected.StorageID, observation.StorageID) ||
+		if observation.StoragePath != "" && observation.Standalone != expected.Standalone || storagePathChanged(expected, observation.StoragePath) ||
 			databaseIdentityChanged(expected.NBCID, observation.NB.CID) || databaseIdentityChanged(expected.NBSID, observation.NB.SID) ||
 			databaseIdentityChanged(expected.SBCID, observation.SB.CID) || databaseIdentityChanged(expected.SBSID, observation.SB.SID) {
 			return true
@@ -691,6 +691,10 @@ func topologyConflict(p *model.Pass) bool {
 
 func identityChanged(expected, observed string) bool {
 	return expected != "" && observed != "" && expected != observed
+}
+
+func storagePathChanged(expected model.Binding, observed string) bool {
+	return expected.StoragePath != "" && observed != "" && !expected.MatchesStoragePath(observed)
 }
 
 func databaseIdentityChanged(expected, observed string) bool {
@@ -722,7 +726,8 @@ func observationsMatchBindings(p *model.Pass, bindings []model.Binding) bool {
 		if !ok || pod == nil || pod.DeletionTimestamp != nil || pod.UID == "" || o.PodUID != pod.UID ||
 			b.Node == "" || pod.Spec.NodeName != b.Node || !b.MatchesPodAddress(pod) || b.NodeUID == "" || p.Bindings[i].NodeUID != b.NodeUID ||
 			p.Bindings[i].Node != b.Node || p.Bindings[i].Address != b.Address ||
-			b.StorageID == "" || o.StorageID != b.StorageID || b.Standalone != p.Bindings[i].Standalone || b.Standalone != o.Standalone {
+			!b.MatchesStoragePath(p.Bindings[i].StoragePath) || !b.MatchesStoragePath(o.StoragePath) ||
+			b.Standalone != p.Bindings[i].Standalone || b.Standalone != o.Standalone {
 			return false
 		}
 		if !b.Standalone && (!sameDatabase(o.NB, b.NBCID, b.NBSID) || !sameDatabase(o.SB, b.SBCID, b.SBSID)) {

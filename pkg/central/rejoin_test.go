@@ -61,7 +61,7 @@ func TestManagedRetainsBindingsUntilNativeRejoinIsVerified(t *testing.T) {
 			delete(p.Observations[1].SB.Members, rejoinedSB)
 		}},
 		{"wrong CID", func(_ *model.Pass, o *model.Observation) { o.NB.CID = testSBCID }},
-		{"wrong disk", func(_ *model.Pass, o *model.Observation) { o.StorageID = "other" }},
+		{"wrong mount path", func(_ *model.Pass, o *model.Observation) { o.StoragePath = "/var/lib/other" }},
 		{"old Pod", func(_ *model.Pass, o *model.Observation) { o.PodUID = "old" }},
 		{"recreated Node", func(p *model.Pass, _ *model.Observation) { p.State.Bindings[0].NodeUID = "old" }},
 		{"catching up", func(_ *model.Pass, o *model.Observation) { o.SB.CaughtUp = false }},

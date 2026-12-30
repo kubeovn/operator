@@ -230,7 +230,7 @@ func RaftGroupsConverged(p *model.Pass, bindings []model.Binding) bool {
 	}
 	for slot, b := range bindings {
 		o := p.Observations[slot]
-		if b.Standalone || b.StorageID == "" || !o.Ready || !podReady(p.Pods[slot]) ||
+		if b.Standalone || !o.Ready || !podReady(p.Pods[slot]) ||
 			!matchesVoters(bindings, o.NB, true) || !matchesVoters(bindings, o.SB, false) {
 			return false
 		}

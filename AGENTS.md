@@ -9,7 +9,7 @@ Kube-OVN and OVSDB own database operation and recovery.
 ## Central startup and restart
 
 - Use the entrypoint provided by the official Kube-OVN image.
-- Before an in-place restart, verify the node UID, address, and storage binding.
+- Before an in-place restart, verify the node UID, address, and database host path.
   Confirm that the previous database processes have exited.
 - Do not use offline database files to decide whether recovery is possible.
   Never modify, delete, or rebuild database files from the Operator.

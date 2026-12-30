@@ -75,7 +75,7 @@ func TestCRDReadyWaitsForNewVersionDiscovery(t *testing.T) {
 
 func (db *bootstrapDB) Inspect(_ context.Context, _ string, b model.Binding) (model.Host, error) {
 	db.inspections++
-	return model.Host{StorageID: "original-disk", Idle: true, Clean: b.StorageID == ""}, nil
+	return model.Host{Idle: true, Clean: b.Mode != "restart"}, nil
 }
 
 func (*bootstrapDB) Observe(context.Context, *corev1.Pod, string) (model.Observation, error) {
@@ -158,7 +158,7 @@ func TestPausedReleaseAllowsBootstrapAndQuietRetry(t *testing.T) {
 		t.Fatalf("bootstrap retry inspected the seed %d times, writes %v", db.inspections, writes)
 	}
 	w := openPass(t, New(c, contractBundle(), db), installationFor(t, c))
-	if w.State.Pending != nil || w.State.Applied != nil || w.State.Release != nil || len(w.Bindings) != 1 || w.Bindings[0].StorageID != "original-disk" {
+	if w.State.Pending != nil || w.State.Applied != nil || w.State.Release != nil || len(w.Bindings) != 1 || w.Bindings[0].StoragePath != "/etc/origin/ovn" {
 		t.Fatal("unexpected commit, transition or placement")
 	}
 	setManagement := func(mode string) {

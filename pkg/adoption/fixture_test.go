@@ -200,7 +200,7 @@ func (d *fakeDatabase) Inspect(ctx context.Context, namespace string, binding mo
 	if d.inspect != nil {
 		return d.inspect(ctx, namespace, binding)
 	}
-	return model.Host{StorageID: binding.StorageID, Idle: true}, nil
+	return model.Host{Idle: true}, nil
 }
 
 func (d *fakeDatabase) Remove(_ context.Context, _ *corev1.Pod, database, cid, sid string) error {
@@ -447,7 +447,7 @@ func newAdoptionFixture(t *testing.T, voters int) *adoptionFixture {
 		if f.hostHook != nil {
 			return f.hostHook(binding), nil
 		}
-		return model.Host{StorageID: binding.StorageID, Idle: true}, nil
+		return model.Host{Idle: true}, nil
 	}
 	f.refresh()
 	return f
@@ -482,7 +482,6 @@ func testBindings(voters int) []model.Binding {
 			Node:        nodes[i],
 			NodeUID:     types.UID("node-uid-" + nodes[i]),
 			Address:     addresses[i],
-			StorageID:   "storage-" + nodes[i],
 			StoragePath: "/var/lib/ovn/" + nodes[i],
 			NBCID:       "aaaaaaaa-0000-4000-8000-000000000001",
 			NBSID:       fmt.Sprintf("1000000%d-0000-4000-8000-000000000001", i),
@@ -569,12 +568,12 @@ func (f *adoptionFixture) observationForPod(pod *corev1.Pod) model.Observation {
 		role = "Leader"
 	}
 	observation := model.Observation{
-		PodUID:    pod.UID,
-		Ready:     podReady(pod),
-		Endpoints: pod.Labels[model.SlotLabel] == model.SlotName(slot),
-		Clients:   true,
-		Synced:    true,
-		StorageID: binding.StorageID,
+		PodUID:      pod.UID,
+		Ready:       podReady(pod),
+		Endpoints:   pod.Labels[model.SlotLabel] == model.SlotName(slot),
+		Clients:     true,
+		Synced:      true,
+		StoragePath: binding.StoragePath,
 		NB: model.Database{
 			CID: binding.NBCID, SID: binding.NBSID, Role: role,
 			Connected: true, CaughtUp: true, Members: nbMembers,

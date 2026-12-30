@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -169,19 +168,12 @@ func reconcileBootstrapSlot(ctx context.Context, p *model.Pass, slot int) (model
 				return *blocked, nil
 			}
 		} else {
-			storageID, err := checkFreshStorage(ctx, p, binding)
-			if err != nil {
+			if err := checkFreshStorage(ctx, p, binding); err != nil {
 				return recoveryResult(err.Error()), nil
 			}
 			startedKey := fmt.Sprintf("startedCentral%d", slot)
-			if p.State.Bootstrap[startedKey] == true && binding.StorageID == "" {
-				return recoveryResult("missing recorded storage identity for " + model.SlotName(slot)), nil
-			}
 			if p.State.Bootstrap[startedKey] != true {
-				binding.StorageID = storageID
-				p.State.Bindings[slot] = binding
 				p.State.Bootstrap[startedKey] = true
-				setBindings(p, p.State.Bindings)
 				if err := p.Writer.Save(ctx); err != nil {
 					return model.Result{}, err
 				}
@@ -251,21 +243,18 @@ func prepareJoinBindings(ctx context.Context, p *model.Pass) error {
 	return nil
 }
 
-func checkFreshStorage(ctx context.Context, p *model.Pass, binding model.Binding) (string, error) {
+func checkFreshStorage(ctx context.Context, p *model.Pass, binding model.Binding) error {
 	if err := VerifyBindingNode(ctx, p, binding); err != nil {
-		return "", err
+		return err
 	}
 	host, err := inspectBindingHost(ctx, p, binding)
 	if err != nil {
-		return "", err
-	}
-	if host.StorageID == "" || binding.StorageID != "" && !sameStorageID(host.StorageID, binding.StorageID) {
-		return "", fmt.Errorf("storage identity on Node %s is unavailable or changed before first Central start", binding.Node)
+		return err
 	}
 	if !host.Idle || !host.Clean {
-		return "", fmt.Errorf("fresh Central storage on Node %s must be clean and idle", binding.Node)
+		return fmt.Errorf("fresh Central storage on Node %s must be clean and idle", binding.Node)
 	}
-	return host.StorageID, nil
+	return nil
 }
 
 // Initial identities are learned from the running databases after the first dispatch.
@@ -559,10 +548,10 @@ func restartBlocker(ctx context.Context, p *model.Pass, b model.Binding) *model.
 }
 
 // CheckRestart verifies placement and waits for the previous process to exit.
-// The native entrypoint owns database startup and recovery on the bound disk.
+// The native entrypoint owns database startup and recovery at the bound path.
 func CheckRestart(ctx context.Context, p *model.Pass, b model.Binding) (bool, error) {
-	if b.StorageID == "" || b.Standalone && b.HasRaftIDs() || !b.Standalone && !bindingHasIdentities(b) {
-		return false, fmt.Errorf("incomplete Central storage or database identity on Node %s", b.Node)
+	if b.StoragePath == "" || b.Standalone && b.HasRaftIDs() || !b.Standalone && !bindingHasIdentities(b) {
+		return false, fmt.Errorf("missing Central storage path or invalid database identities on Node %s", b.Node)
 	}
 	if err := VerifyBindingNode(ctx, p, b); err != nil {
 		return false, err
@@ -570,9 +559,6 @@ func CheckRestart(ctx context.Context, p *model.Pass, b model.Binding) (bool, er
 	host, err := inspectBindingHost(ctx, p, b)
 	if err != nil {
 		return false, err
-	}
-	if !sameStorageID(host.StorageID, b.StorageID) {
-		return false, fmt.Errorf("storage identity changed on Central Node %s", b.Node)
 	}
 	return host.Idle, nil
 }
@@ -589,13 +575,6 @@ func inspectBindingHost(ctx context.Context, p *model.Pass, binding model.Bindin
 		return model.Host{}, fmt.Errorf("%w on Node %s: %w", ErrHostInspection, binding.Node, err)
 	}
 	return host, nil
-}
-
-func sameStorageID(left, right string) bool {
-	if left == "" || right == "" {
-		return left == right
-	}
-	return strings.TrimSpace(left) == strings.TrimSpace(right)
 }
 
 func allHealthy(p *model.Pass, bindings []model.Binding) bool {

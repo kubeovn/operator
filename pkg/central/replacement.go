@@ -33,7 +33,6 @@ type moveState struct {
 	Northbound        raftChange
 	Southbound        raftChange
 	TargetAddress     string
-	TargetStorageID   string
 	TargetStoragePath string
 	JoinNBIndex       int64
 	JoinSBIndex       int64
@@ -520,14 +519,7 @@ func sourceStopped(ctx context.Context, p *model.Pass, source model.Binding) (bo
 	if err != nil {
 		return false, nil, err
 	}
-	if !sameStorageID(host.StorageID, source.StorageID) {
-		result := recoveryResult(fmt.Sprintf("source storage on %s no longer matches committed disk", source.Node))
-		return false, &result, nil
-	}
-	if !host.Idle {
-		return false, nil, nil
-	}
-	return true, nil, nil
+	return host.Idle, nil, nil
 }
 
 func readMemberView(ctx context.Context, p *model.Pass, slot int) (memberView, error) {
@@ -579,7 +571,6 @@ func applyMoveTarget(move *moveState, target replacementTarget, generation int64
 	move.TargetNode = target.Node
 	move.TargetNodeUID = target.NodeUID
 	move.TargetAddress = target.Address
-	move.TargetStorageID = target.StorageID
 	move.TargetStoragePath = target.StoragePath
 	move.TargetGeneration = generation
 }
@@ -607,7 +598,6 @@ func loadMove(p *model.Pass) (moveState, error) {
 		TargetGeneration:  generation,
 		Stage:             asStringValue(replacement["stage"]),
 		TargetAddress:     asStringValue(p.State.Move["targetAddress"]),
-		TargetStorageID:   asStringValue(p.State.Move["targetStorageId"]),
 		TargetStoragePath: asStringValue(p.State.Move["targetStoragePath"]),
 		RetiredNBSIDs:     asStringSlice(p.State.Move["retiredNorthboundSids"]),
 		RetiredSBSIDs:     asStringSlice(p.State.Move["retiredSouthboundSids"]),
@@ -657,7 +647,6 @@ func storeMove(p *model.Pass, move moveState) {
 		"slot":                model.SlotName(move.Slot),
 		"replacement":         replacement,
 		"targetAddress":       move.TargetAddress,
-		"targetStorageId":     move.TargetStorageID,
 		"targetStoragePath":   move.TargetStoragePath,
 		"joinNorthboundIndex": move.JoinNBIndex,
 		"joinSouthboundIndex": move.JoinSBIndex,

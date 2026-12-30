@@ -204,7 +204,6 @@ type MemberBinding struct {
 	Node        string    `json:"node,omitempty"`
 	NodeUID     types.UID `json:"nodeUID,omitempty"`
 	Address     string    `json:"address,omitempty"`
-	StorageID   string    `json:"storageID,omitempty"`
 	StoragePath string    `json:"storagePath,omitempty"`
 	NBCID       string    `json:"nbCID,omitempty"`
 	NBSID       string    `json:"nbSID,omitempty"`
@@ -300,7 +299,6 @@ type ReplacementMove struct {
 	Slot                  *string                 `json:"slot,omitempty"`
 	Replacement           *ReplacementMoveDetails `json:"replacement,omitempty"`
 	TargetAddress         *string                 `json:"targetAddress,omitempty"`
-	TargetStorageID       *string                 `json:"targetStorageId,omitempty"`
 	TargetStoragePath     *string                 `json:"targetStoragePath,omitempty"`
 	JoinNorthboundIndex   *int64                  `json:"joinNorthboundIndex,omitempty"`
 	JoinSouthboundIndex   *int64                  `json:"joinSouthboundIndex,omitempty"`
@@ -340,7 +338,6 @@ type ReplacementRetarget struct {
 	TargetNode        *string `json:"targetNode,omitempty"`
 	TargetNodeUID     *string `json:"targetNodeUid,omitempty"`
 	TargetAddress     *string `json:"targetAddress,omitempty"`
-	TargetStorageID   *string `json:"targetStorageId,omitempty"`
 	TargetStoragePath *string `json:"targetStoragePath,omitempty"`
 	TargetGeneration  *int64  `json:"targetGeneration,omitempty"`
 	NBPhase           *string `json:"nbPhase,omitempty"`

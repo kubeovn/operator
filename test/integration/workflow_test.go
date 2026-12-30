@@ -28,9 +28,10 @@ import (
 )
 
 const (
-	workflowNamespace = "kube-ovn"
-	workflowNodeName  = "node-a"
-	workflowNodeIP    = "192.0.2.10"
+	workflowNamespace   = "kube-ovn"
+	workflowNodeName    = "node-a"
+	workflowNodeIP      = "192.0.2.10"
+	workflowStoragePath = "/etc/origin/ovn"
 )
 
 type workflowDatabase struct {
@@ -50,7 +51,7 @@ func (d *workflowDatabase) Inspect(_ context.Context, _ string, binding model.Bi
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.inspectCalls[binding.Node]++
-	return model.Host{StorageID: "local-" + binding.Node, Clean: true, Idle: true}, nil
+	return model.Host{Clean: true, Idle: true}, nil
 }
 
 func (d *workflowDatabase) Remove(context.Context, *corev1.Pod, string, string, string) error {
@@ -391,7 +392,7 @@ func assertWorkflowRendered(ctx context.Context, t *testing.T, env *testEnvironm
 	requireNoPending(t, record)
 	binding := store.State.Bindings[0]
 	if binding.Node != workflowNodeName || binding.Address != workflowNodeIP ||
-		binding.StorageID != "local-"+workflowNodeName || binding.StoragePath == "" || binding.NodeUID == "" {
+		binding.StoragePath != workflowStoragePath || binding.NodeUID == "" {
 		t.Fatalf("reconciliation binding = %#v", binding)
 	}
 	if !binding.Standalone || binding.HasRaftIDs() {
@@ -474,7 +475,7 @@ func assertWorkflowRendered(ctx context.Context, t *testing.T, env *testEnvironm
 	if deploymentEnv["NODE_IPS"] != binding.Address {
 		t.Fatalf("Central NODE_IPS = %q, want %q", deploymentEnv["NODE_IPS"], binding.Address)
 	}
-	for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_START_MODE", "OVN_STORAGE_ID", "OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID"} {
+	for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_START_MODE", "OVN_NB_CID", "OVN_NB_SID", "OVN_SB_CID", "OVN_SB_SID"} {
 		if _, found := deploymentEnv[key]; found {
 			t.Fatalf("unexpected managed-image variable %s in native Central", key)
 		}

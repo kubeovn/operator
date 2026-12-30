@@ -243,7 +243,7 @@ func verifySourceReplacement(p *model.Pass, slot string, binding model.Binding, 
 		return &model.Result{Reason: "RecoveryRequired", Message: fmt.Sprintf("unknown source slot %s", slot)}, nil
 	}
 	observation, ok := p.Observations[index]
-	if !ok || observation.Standalone && observation.StorageID == "" ||
+	if !ok || observation.StoragePath == "" ||
 		!observation.Standalone && (observation.NB.CID == "" || observation.SB.CID == "" || observation.NB.SID == "" || observation.SB.SID == "") {
 		return &model.Result{
 			Reason:  "WaitingForSourceIdentity",
@@ -261,7 +261,7 @@ func verifySourceReplacement(p *model.Pass, slot string, binding model.Binding, 
 	if observationMatchesBinding(observation, binding) {
 		return nil, nil
 	}
-	return recoveryPointer(fmt.Errorf("replacement source Pod for %s changes the recorded database identity or storage", slot)), nil
+	return recoveryPointer(fmt.Errorf("replacement source Pod for %s changes the recorded database identity or storage path", slot)), nil
 }
 
 func verifySourcePod(ctx context.Context, p *model.Pass, slot int, binding model.Binding, pod *corev1.Pod) (*model.Result, error) {
@@ -276,13 +276,13 @@ func verifySourcePod(ctx context.Context, p *model.Pass, slot int, binding model
 		return nil, fmt.Errorf("source Pod %s identity: %w", pod.Name, err)
 	}
 	if observation, ok := p.Observations[slot]; ok && !observationMatchesBinding(observation, binding) {
-		return nil, fmt.Errorf("source Pod %s database identity or storage differs from %s binding", pod.Name, model.SlotName(slot))
+		return nil, fmt.Errorf("source Pod %s database identity or storage path differs from %s binding", pod.Name, model.SlotName(slot))
 	}
 	return nil, nil
 }
 
 func observationMatchesBinding(observation model.Observation, binding model.Binding) bool {
-	if observation.StorageID != "" && observation.Standalone != binding.Standalone {
+	if observation.StoragePath != "" && (!binding.MatchesStoragePath(observation.StoragePath) || observation.Standalone != binding.Standalone) {
 		return false
 	}
 	if observation.NB.CID != "" && binding.NBCID != "" && observation.NB.CID != binding.NBCID {
@@ -295,9 +295,6 @@ func observationMatchesBinding(observation model.Observation, binding model.Bind
 		return false
 	}
 	if observation.SB.SID != "" && binding.SBSID != "" && observation.SB.SID != binding.SBSID {
-		return false
-	}
-	if observation.StorageID != "" && binding.StorageID != "" && observation.StorageID != binding.StorageID {
 		return false
 	}
 	return true
@@ -421,9 +418,9 @@ func slotIndex(p *model.Pass, slot string) int {
 	return -1
 }
 
-func podMountsPath(pod *corev1.Pod, path string) bool {
+func podMountsPath(pod *corev1.Pod, binding model.Binding) bool {
 	for _, volume := range pod.Spec.Volumes {
-		if volume.HostPath != nil && volume.HostPath.Path == path {
+		if volume.HostPath != nil && binding.MatchesStoragePath(volume.HostPath.Path) {
 			return true
 		}
 	}

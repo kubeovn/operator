@@ -170,12 +170,12 @@ func TestAvailabilityRequiresBothLeadersAndNodeDataplane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.Bindings = []model.Binding{{Node: "a", Address: "192.0.2.1", StorageID: "disk-a", NBCID: "nb", SBCID: "sb", NBSID: "n1", SBSID: "s1"}}
+	w.Bindings = []model.Binding{{Node: "a", Address: "192.0.2.1", StoragePath: "/etc/origin/ovn", NBCID: "nb", SBCID: "sb", NBSID: "n1", SBSID: "s1"}}
 	w.State.Applied = &model.Snapshot{Bindings: w.Bindings}
 	w.Pods[0] = &corev1.Pod{Spec: corev1.PodSpec{NodeName: "a"}, Status: corev1.PodStatus{PodIP: w.Bindings[0].Address}}
 	w.Pods[0].UID = "pod-a"
 	db := model.Observation{
-		PodUID: w.Pods[0].UID, StorageID: w.Bindings[0].StorageID,
+		PodUID: w.Pods[0].UID, StoragePath: w.Bindings[0].StoragePath,
 		NB: model.Database{Connected: true, CID: "nb", SID: "n1", Role: "leader"},
 		SB: model.Database{Connected: true, CID: "sb", SID: "s1", Role: "leader"},
 	}

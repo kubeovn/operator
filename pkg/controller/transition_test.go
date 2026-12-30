@@ -43,8 +43,8 @@ func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
 			}
 			bindings := []model.Binding{{
 				Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.10",
-				StorageID: "disk-a", StoragePath: "/var/lib/ovn",
-				NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid", Mode: "restart",
+				StoragePath: "/var/lib/ovn",
+				NBCID:       "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid", Mode: "restart",
 			}}
 			w.State.Bindings = bindings
 			w.State.Applied = &model.Snapshot{Revision: 2, Bundle: w.Bundle, Config: cfg, ConfigHash: hash(cfg), Bindings: bindings}
@@ -257,7 +257,7 @@ func TestUnmanagedVerifiesTransferredBindingsBeforeAdoptionCommit(t *testing.T) 
 					t.Fatal("Unmanaged advanced the adoption checkpoint")
 				}
 			}
-			db.binding.StorageID = "other-disk"
+			db.binding.StoragePath = "/other/ovn"
 			checkPause("False")
 			db.binding = binding
 			checkPause("True")
@@ -506,18 +506,22 @@ func TestAdoptionTransferPrecedesNativeWrites(t *testing.T) {
 func TestTopologyIdentityAndQuorumDuringTransition(t *testing.T) {
 	r, install := writerFixture(t)
 	w := openPass(t, r, install)
-	b := model.Binding{Node: "a", NodeUID: "node-a", Address: "192.0.2.1", StorageID: "disk", NBCID: "NB", SBCID: "SB", NBSID: "nb1", SBSID: "sb1"}
+	b := model.Binding{Node: "a", NodeUID: "node-a", Address: "192.0.2.1", StoragePath: "/etc/origin/ovn", NBCID: "NB", SBCID: "SB", NBSID: "nb1", SBSID: "sb1"}
 	w.State.Applied = &model.Snapshot{Bindings: []model.Binding{b}}
 	w.Bindings = []model.Binding{b}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-a"}, Spec: corev1.PodSpec{NodeName: "a"}, Status: corev1.PodStatus{PodIP: b.Address}}
 	w.Pods[0] = pod
-	obs := model.Observation{PodUID: pod.UID, StorageID: "disk", NB: model.Database{Connected: true, CID: "nb", SID: "NB1", Role: "Leader"}, SB: model.Database{Connected: true, CID: "sb", SID: "SB1", Role: "leader"}}
+	obs := model.Observation{PodUID: pod.UID, StoragePath: b.StoragePath, NB: model.Database{Connected: true, CID: "nb", SID: "NB1", Role: "Leader"}, SB: model.Database{Connected: true, CID: "sb", SID: "SB1", Role: "leader"}}
 	w.Observations[0] = obs
 	if !databasesAvailable(w.Pass) || !topologyMatches(w.Pass) {
 		t.Fatal("case-only database identity difference rejected")
 	}
 	for _, mutate := range []func(*model.Observation){
-		func(o *model.Observation) { o.PodUID = "other" }, func(o *model.Observation) { o.PodUID = "" }, func(o *model.Observation) { o.StorageID = "other" }, func(o *model.Observation) { o.SB.CID = "other" }, func(o *model.Observation) { o.NB.SID = "other" },
+		func(o *model.Observation) { o.PodUID = "other" },
+		func(o *model.Observation) { o.PodUID = "" },
+		func(o *model.Observation) { o.StoragePath = "/other/ovn" },
+		func(o *model.Observation) { o.SB.CID = "other" },
+		func(o *model.Observation) { o.NB.SID = "other" },
 	} {
 		other := obs
 		mutate(&other)
@@ -526,7 +530,21 @@ func TestTopologyIdentityAndQuorumDuringTransition(t *testing.T) {
 			t.Fatalf("foreign observation matched: %+v", other)
 		}
 	}
+	obs.StoragePath = ""
 	w.Observations[0] = obs
+	if databasesAvailable(w.Pass) || topologyMatches(w.Pass) || topologyConflict(w.Pass) {
+		t.Fatal("missing hostPath evidence should leave placement unverified")
+	}
+	obs.StoragePath = b.StoragePath + "/"
+	w.Observations[0] = obs
+	if !databasesAvailable(w.Pass) || !topologyMatches(w.Pass) || topologyConflict(w.Pass) {
+		t.Fatal("a trailing slash changed hostPath verification")
+	}
+	w.Bindings[0].StoragePath = "/other/ovn"
+	if topologyMatches(w.Pass) || !topologyConflict(w.Pass) {
+		t.Fatal("working hostPath differs from the committed binding")
+	}
+	w.Bindings[0] = b
 	w.Bindings[0].NodeUID = "changed"
 	if topologyMatches(w.Pass) {
 		t.Fatal("Node UID change ignored")
@@ -569,7 +587,7 @@ func stagedAdoptionActivation(t *testing.T) (*Reconciler, *bootstrapDB, *appsv1.
 	w.Config["central"] = map[string]any{"replicas": int64(1)}
 	w.State.Bindings = []model.Binding{{
 		Node: "node", NodeUID: "node-uid", Address: "192.0.2.1", Mode: "restart",
-		StartupIPs: []string{"192.0.2.1"}, StorageID: "original-disk", StoragePath: "/etc/origin/ovn", NBCID: "nb", NBSID: "n1", SBCID: "sb", SBSID: "s1",
+		StartupIPs: []string{"192.0.2.1"}, StoragePath: "/etc/origin/ovn", NBCID: "nb", NBSID: "n1", SBCID: "sb", SBSID: "s1",
 	}}
 	w.Bindings = w.State.Bindings
 	w.State.Source[model.Key("Deployment", w.Namespace, "ovn-central")] = "source"

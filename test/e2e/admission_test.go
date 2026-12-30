@@ -82,10 +82,16 @@ var _ = ginkgo.Describe("Kube-OVN Operator admission", ginkgo.Label("admission")
 			admissionE2EExpectAdmissionRejected(err, tc.substrings...)
 		}
 
+		// The CRD protects this path only after it has been explicitly set.
+		ovs := current.Spec.Config.OVSOvn
+		if ovs != nil && ovs.HostPaths != nil && ovs.HostPaths.OVN != nil {
+			ginkgo.By("rejecting removal of the configured OVN storage path")
+			err := dryRunInstallationPatch(ctx, current, `{"spec":{"config":{"ovsOvn":{"hostPaths":{"ovn":null}}}}}`)
+			admissionE2EExpectAdmissionRejected(err, "config.ovsOvn.hostPaths.ovn is immutable once set")
+		}
+
 		live := installation(ctx)
-		gomega.Expect(live.Spec.Config).NotTo(gomega.BeNil())
-		gomega.Expect(live.Spec.Config.Namespace).NotTo(gomega.BeNil())
-		gomega.Expect(*live.Spec.Config.Namespace).To(gomega.Equal(originalNamespace), "rejected dry-run patches must not change the live Installation")
+		gomega.Expect(live.Spec.Config).To(gomega.Equal(current.Spec.Config), "rejected dry-run patches must not change the live configuration")
 	})
 
 	ginkgo.It("should allow administrator node placement changes while protecting Operator-managed Member fields", func(ctx ginkgo.SpecContext) {

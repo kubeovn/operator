@@ -19,14 +19,14 @@ func singleRestartPass(voters int) *model.Pass {
 	bindings := make([]model.Binding, voters)
 	for i := range bindings {
 		bindings[i] = model.Binding{
-			Node:      fmt.Sprintf("node-%d", i),
-			NodeUID:   types.UID(fmt.Sprintf("node-uid-%d", i)),
-			Address:   fmt.Sprintf("192.0.2.%d", i+1),
-			StorageID: fmt.Sprintf("disk-%d", i),
-			NBCID:     "nb-cid",
-			NBSID:     fmt.Sprintf("nb-sid-%d", i),
-			SBCID:     "sb-cid",
-			SBSID:     fmt.Sprintf("sb-sid-%d", i),
+			Node:        fmt.Sprintf("node-%d", i),
+			NodeUID:     types.UID(fmt.Sprintf("node-uid-%d", i)),
+			Address:     fmt.Sprintf("192.0.2.%d", i+1),
+			StoragePath: "/etc/origin/ovn",
+			NBCID:       "nb-cid",
+			NBSID:       fmt.Sprintf("nb-sid-%d", i),
+			SBCID:       "sb-cid",
+			SBSID:       fmt.Sprintf("sb-sid-%d", i),
 		}
 	}
 	install := model.Installation()
@@ -97,7 +97,7 @@ func TestStandaloneRestartReportsDatabaseAvailability(t *testing.T) {
 		Status:     corev1.PodStatus{PodIP: b.Address},
 	}}
 	o := model.Observation{
-		Standalone: true, PodUID: "current", StorageID: b.StorageID,
+		Standalone: true, PodUID: "current", StoragePath: b.StoragePath,
 		Ready: true, Endpoints: true, Clients: true, Synced: true,
 		NB: model.Database{Connected: true}, SB: model.Database{Connected: true},
 	}
@@ -212,7 +212,7 @@ func TestPlannedSingleVoterRestartDoesNotMaskConfirmedFaults(t *testing.T) {
 		},
 		{
 			name:              "recovery required",
-			result:            model.Result{Reason: "RecoveryRequired", Message: "recorded storage identity does not match"},
+			result:            model.Result{Reason: "RecoveryRequired", Message: "recorded hostPath does not match"},
 			wantPhase:         "ManualRecoveryRequired",
 			wantUpgradeReason: "RecoveryRequired",
 		},
@@ -275,14 +275,14 @@ func TestPlannedRestartCorrectionIsScopedToActiveSingleVoterUpgrade(t *testing.T
 			wantUpgradeReason: "UpgradeFailed",
 		},
 		{
-			name: "live storage identity conflicts with committed binding",
+			name: "live hostPath conflicts with committed binding",
 			p: func() *model.Pass {
 				p := singleRestartPass(1)
 				p.Pods = map[int]*corev1.Pod{0: {
 					ObjectMeta: metav1.ObjectMeta{UID: "pod-a"},
 					Spec:       corev1.PodSpec{NodeName: "node-0"},
 				}}
-				p.Observations[0] = model.Observation{PodUID: "pod-a", StorageID: "foreign-disk"}
+				p.Observations[0] = model.Observation{PodUID: "pod-a", StoragePath: "/other/ovn"}
 				return p
 			},
 			wantPhase:         "Failed",

@@ -54,7 +54,7 @@ func TestImport(t *testing.T) {
 			ips := []string{"192.0.2.33", "192.0.2.11", "192.0.2.22"}
 			for i, b := range s.Bindings {
 				if b.Node != f.nodes[i].Name || b.NodeUID != f.nodes[i].UID || b.Address != ips[i] || b.StoragePath != storagePath ||
-					b.Mode != "restart" || !slices.Equal(b.StartupIPs, ips) || b.NBCID != "" || b.NBSID != "" || b.SBCID != "" || b.SBSID != "" || b.StorageID != "" {
+					b.Mode != "restart" || !slices.Equal(b.StartupIPs, ips) || b.NBCID != "" || b.NBSID != "" || b.SBCID != "" || b.SBSID != "" {
 					t.Fatalf("incorrect binding %d: %#v", i, b)
 				}
 			}

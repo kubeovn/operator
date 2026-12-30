@@ -2,6 +2,7 @@ package model
 
 import (
 	"net/netip"
+	"path"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -38,9 +39,13 @@ func (b Binding) HasRaftIDs() bool {
 	return b.NBCID != "" || b.NBSID != "" || b.SBCID != "" || b.SBSID != ""
 }
 
+func (b Binding) MatchesStoragePath(observed string) bool {
+	return b.StoragePath != "" && observed != "" && path.Clean(b.StoragePath) == path.Clean(observed)
+}
+
 func (o Observation) StandaloneHealthy(b Binding) bool {
 	return b.Standalone && !b.HasRaftIDs() && o.Standalone && o.NB.Connected && o.SB.Connected &&
-		b.StorageID != "" && o.StorageID == b.StorageID
+		b.MatchesStoragePath(o.StoragePath)
 }
 
 func CentralStatusMode(bindings []Binding) string {

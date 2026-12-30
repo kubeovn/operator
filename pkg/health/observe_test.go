@@ -41,8 +41,8 @@ func centralFixture(n int) (*model.Pass, *dbProbe, []client.Object) {
 		name := model.CentralName(slot)
 		b := model.Binding{
 			Node: fmt.Sprintf("host-%d", slot), NodeUID: types.UID(fmt.Sprintf("node-%d", slot)), Address: fmt.Sprintf("fd00::%d", slot+1),
-			StorageID: fmt.Sprintf("disk-%d", slot), StoragePath: "/var/lib/ovn",
-			NBCID: "aaaaaaaa-0000-4000-8000-000000000000", SBCID: "bbbbbbbb-0000-4000-8000-000000000000",
+			StoragePath: "/var/lib/ovn",
+			NBCID:       "aaaaaaaa-0000-4000-8000-000000000000", SBCID: "bbbbbbbb-0000-4000-8000-000000000000",
 			NBSID: fmt.Sprintf("000%d0000-0000-4000-8000-000000000001", slot), SBSID: fmt.Sprintf("111%d0000-0000-4000-8000-000000000002", slot),
 		}
 		bindings = append(bindings, b)
@@ -69,7 +69,7 @@ func centralFixture(n int) (*model.Pass, *dbProbe, []client.Object) {
 		targets = append(targets, d)
 		nbMembers[b.NBSID], sbMembers[b.SBSID] = b.Address, b.Address
 		sample := model.Observation{
-			PodUID: pod.UID, StorageID: b.StorageID, Ready: true, Clients: true, Synced: true,
+			PodUID: pod.UID, StoragePath: b.StoragePath, Ready: true, Clients: true, Synced: true,
 			NB: model.Database{CID: b.NBCID, SID: b.NBSID, Connected: true, CaughtUp: true, Role: "Follower", Members: nbMembers},
 			SB: model.Database{CID: b.SBCID, SID: b.SBSID, Connected: true, CaughtUp: true, Role: "Follower", Members: sbMembers},
 		}
@@ -234,7 +234,6 @@ func TestCentralRequiresFreshIdentityAndClients(t *testing.T) {
 		{"local_db_not_ready", func(o *model.Observation) { o.Ready = false }},
 		{"client", func(o *model.Observation) { o.Clients = false }},
 		{"sync", func(o *model.Observation) { o.Synced = false }},
-		{"storage", func(o *model.Observation) { o.StorageID = "other" }},
 		{"catch_up", func(o *model.Observation) { o.NB.CaughtUp = false }},
 		{"sid", func(o *model.Observation) { o.SB.SID = o.NB.SID }},
 		{"cid", func(o *model.Observation) { o.NB.CID = o.SB.CID }},
@@ -251,6 +250,32 @@ func TestCentralRequiresFreshIdentityAndClients(t *testing.T) {
 				t.Fatal(res, memberStatus(p, 0))
 			}
 		})
+	}
+}
+
+func TestObserveCentralStoragePath(t *testing.T) {
+	p, db, targets := centralFixture(3)
+	observe(t, p)
+	uid := p.Pods[1].UID
+	for _, tc := range []struct {
+		path, status, reason string
+	}{
+		{"/var/lib/other", "False", "StoragePathMismatch"},
+		{"", "Unknown", "StorageNotObserved"},
+		{"/var/lib/ovn/", "True", "StorageVerified"},
+	} {
+		sample := db.samples[uid]
+		sample.StoragePath = tc.path
+		db.samples[uid] = sample
+		observe(t, p)
+		condition := memberCondition(t, p, 1, "StorageReady")
+		if condition["status"] != tc.status || condition["reason"] != tc.reason {
+			t.Fatalf("path %q: unexpected storage condition %v", tc.path, condition)
+		}
+		ready := tc.status == "True"
+		if result := evaluate(t, p, targets...); result.Done != ready || RaftGroupsConverged(p, p.Bindings) != ready {
+			t.Fatalf("path %q: unexpected database health %+v", tc.path, result)
+		}
 	}
 }
 
@@ -340,7 +365,6 @@ func prepareHealthyReplacement(t *testing.T, p *model.Pass, probe *dbProbe) mode
 	target.Node = "host-3"
 	target.NodeUID = "node-3"
 	target.Address = "fd00::9"
-	target.StorageID = "disk-3"
 	target.NBSID = "00090000-0000-4000-8000-000000000001"
 	target.SBSID = "11190000-0000-4000-8000-000000000002"
 
@@ -398,7 +422,7 @@ func prepareHealthyReplacement(t *testing.T, p *model.Pass, probe *dbProbe) mode
 		probe.samples[p.Pods[slot].UID] = sample
 	}
 	probe.samples[targetPod.UID] = model.Observation{
-		PodUID: targetPod.UID, StorageID: target.StorageID,
+		PodUID: targetPod.UID, StoragePath: target.StoragePath,
 		Ready: true, Clients: true, Synced: true,
 		NB: model.Database{CID: target.NBCID, SID: target.NBSID, Connected: true, CaughtUp: true, Role: "Follower", Members: northbound},
 		SB: model.Database{CID: target.SBCID, SID: target.SBSID, Connected: true, CaughtUp: true, Role: "Follower", Members: southbound},
@@ -418,7 +442,7 @@ func TestReplacementCommitWindows(t *testing.T) {
 	p, probe, targets := centralFixture(3)
 	target := prepareHealthyReplacement(t, p, probe)
 	p.State.Move = map[string]any{
-		"slot": model.SlotName(0), "targetStorageId": target.StorageID,
+		"slot": model.SlotName(0), "targetStoragePath": target.StoragePath,
 		"replacement": map[string]any{
 			"targetGeneration": int64(2), "sourceNode": "host-0", "targetNode": target.Node, "stage": "Verifying",
 			"northbound": map[string]any{"phase": "Ready"}, "southbound": map[string]any{"phase": "Ready"},

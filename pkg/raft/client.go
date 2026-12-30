@@ -86,21 +86,11 @@ func (d *databaseClient) Observe(ctx context.Context, pod *corev1.Pod, serviceIP
 		return model.Observation{}, err
 	}
 
-	mountPath, hostPath, err := centralStorageMount(pod, container)
+	hostPath, err := centralStorageMount(pod, container)
 	if err != nil {
 		return model.Observation{}, fmt.Errorf("observe Central storage on Pod %s: %w", pod.Name, err)
 	}
-	storage, err := d.inspectStorage(ctx, pod, container, "", mountPath, hostPath)
-	if err != nil {
-		return model.Observation{}, fmt.Errorf("observe Central storage on Pod %s: %w", pod.Name, err)
-	}
-	declaredStorage := strings.TrimSpace(containerEnv(pod, container, "OVN_STORAGE_ID"))
-	if declaredStorage != "" && declaredStorage != storage.ID {
-		return model.Observation{}, fmt.Errorf("observe Central storage on Pod %s: OVN_STORAGE_ID %q does not match mounted storage %q",
-			pod.Name, declaredStorage, storage.ID)
-	}
-
-	observation := model.Observation{StorageID: storage.ID, PodUID: pod.UID}
+	observation := model.Observation{StoragePath: hostPath, PodUID: pod.UID}
 	// One address is ambiguous. Ask both running servers before issuing
 	// any Raft-only command. Multi-member Central always requires Raft.
 	single := canonicalIP(containerEnv(pod, container, "NODE_IPS")) != ""
@@ -363,11 +353,15 @@ func (d *databaseClient) Inspect(ctx context.Context, namespace string, binding 
 		inspectPath = storagePath
 		base = "/proc/1/root"
 	}
-	info, err := d.inspectStorage(ctx, helper, container, base, inspectPath, storagePath)
+	stdout, err := d.run(ctx, helper, container, "/bin/sh", "-c", storageInspectionScript, "storage-inspection", inspectPath, base)
 	if err != nil {
 		return model.Host{}, fmt.Errorf("inspect Central host %s through Pod %s: %w", binding.Node, helper.Name, err)
 	}
-	return model.Host{StorageID: info.ID, Clean: info.Clean, Idle: info.Idle}, nil
+	host, err := parseStorageInspection(stdout)
+	if err != nil {
+		return model.Host{}, fmt.Errorf("parse storage inspection from Pod %s: %w", helper.Name, err)
+	}
+	return host, nil
 }
 
 type helperCandidate struct {
@@ -436,10 +430,10 @@ func helperRank(pod *corev1.Pod) (int, string) {
 	}
 }
 
-func centralStorageMount(pod *corev1.Pod, containerName string) (string, string, error) {
+func centralStorageMount(pod *corev1.Pod, containerName string) (string, error) {
 	container := containerByName(pod, containerName)
 	if container == nil {
-		return "", "", fmt.Errorf("missing container %q", containerName)
+		return "", fmt.Errorf("missing container %q", containerName)
 	}
 	var hostPath string
 	for i := range container.VolumeMounts {
@@ -449,20 +443,20 @@ func centralStorageMount(pod *corev1.Pod, containerName string) (string, string,
 		}
 		resolved, ok, err := mountedHostPath(pod, mount)
 		if err != nil {
-			return "", "", err
+			return "", err
 		}
 		if !ok {
-			return "", "", fmt.Errorf("container %q mount %s is not backed by a HostPath volume", containerName, centralStorageMountPath)
+			return "", fmt.Errorf("container %q mount %s is not backed by a HostPath volume", containerName, centralStorageMountPath)
 		}
 		if hostPath != "" && hostPath != resolved {
-			return "", "", fmt.Errorf("container %q has ambiguous HostPath mounts at %s", containerName, centralStorageMountPath)
+			return "", fmt.Errorf("container %q has ambiguous HostPath mounts at %s", containerName, centralStorageMountPath)
 		}
 		hostPath = resolved
 	}
 	if hostPath == "" {
-		return "", "", fmt.Errorf("container %q does not mount Central storage at %s", containerName, centralStorageMountPath)
+		return "", fmt.Errorf("container %q does not mount Central storage at %s", containerName, centralStorageMountPath)
 	}
-	return centralStorageMountPath, hostPath, nil
+	return hostPath, nil
 }
 
 func containerMountPath(pod *corev1.Pod, containerName, hostPath string) (string, bool) {
@@ -526,52 +520,31 @@ func containerByName(pod *corev1.Pod, name string) *corev1.Container {
 	return nil
 }
 
-type storageInspection struct {
-	ID    string
-	Clean bool
-	Idle  bool
-}
-
-func (d *databaseClient) inspectStorage(ctx context.Context, pod *corev1.Pod, container, base, storagePath, identityPath string) (storageInspection, error) {
-	stdout, err := d.run(ctx, pod, container, "/bin/sh", "-c", storageInspectionScript, "storage-inspection", storagePath, identityPath, base)
-	if err != nil {
-		return storageInspection{}, err
-	}
-	inspection, err := parseStorageInspection(stdout)
-	if err != nil {
-		return storageInspection{}, fmt.Errorf("parse storage inspection from Pod %s: %w", pod.Name, err)
-	}
-	return inspection, nil
-}
-
-func parseStorageInspection(output string) (storageInspection, error) {
-	var result storageInspection
-	var gotID, gotClean, gotIdle bool
+func parseStorageInspection(output string) (model.Host, error) {
+	var result model.Host
+	var gotClean, gotIdle bool
 	for line := range strings.SplitSeq(output, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if !ok {
 			continue
 		}
 		switch key {
-		case "storage_id":
-			result.ID = strings.TrimSpace(value)
-			gotID = result.ID != ""
 		case "clean":
 			parsed, err := strconv.ParseBool(strings.TrimSpace(value))
 			if err != nil {
-				return storageInspection{}, fmt.Errorf("parse clean value %q: %w", value, err)
+				return model.Host{}, fmt.Errorf("parse clean value %q: %w", value, err)
 			}
 			result.Clean, gotClean = parsed, true
 		case "idle":
 			parsed, err := strconv.ParseBool(strings.TrimSpace(value))
 			if err != nil {
-				return storageInspection{}, fmt.Errorf("parse idle value %q: %w", value, err)
+				return model.Host{}, fmt.Errorf("parse idle value %q: %w", value, err)
 			}
 			result.Idle, gotIdle = parsed, true
 		}
 	}
-	if !gotID || !gotClean || !gotIdle {
-		return storageInspection{}, fmt.Errorf("incomplete storage inspection: id=%t clean=%t idle=%t (%s)", gotID, gotClean, gotIdle, truncateExcerpt(output, 1000))
+	if !gotClean || !gotIdle {
+		return model.Host{}, fmt.Errorf("incomplete storage inspection: clean=%t idle=%t (%s)", gotClean, gotIdle, truncateExcerpt(output, 1000))
 	}
 	return result, nil
 }
@@ -629,26 +602,12 @@ func databaseCommandWith(database, action, argument string) []string {
 
 const storageInspectionScript = `set -eu
 storage_path=$1
-identity_path=$2
-base=$3
-target="${base}${storage_path}"
-probe=$target
-while [ ! -e "$probe" ] && [ "$probe" != "$base" ] && [ "$probe" != "/" ]; do
-    parent=${probe%/*}
-    [ -n "$parent" ] || parent=/
-    if [ "$parent" = "$probe" ]; then
-        break
-    fi
-    probe=$parent
-done
-if [ ! -e "$probe" ]; then
-    echo "storage probe $probe does not exist" >&2
+base=$2
+if [ -n "$base" ] && [ ! -d "$base" ]; then
+    echo "host root $base is inaccessible" >&2
     exit 1
 fi
-filesystem_id=$(findmnt -n --raw --output UUID --target "$probe" 2>/dev/null || true)
-if [ -z "$filesystem_id" ] || [ "$filesystem_id" = "-" ]; then
-    filesystem_id=$(stat -Lc 'dev-%d' "$probe")
-fi
+target="${base}${storage_path}"
 clean=true
 if [ -d "$target" ]; then
     # A failed read must not authorize a seed or join on unknown storage.
@@ -680,7 +639,6 @@ for proc in /proc/[0-9]*/cmdline; do
             ;;
     esac
 done
-printf 'storage_id=%s:%s\n' "$filesystem_id" "$identity_path"
 printf 'clean=%s\n' "$clean"
 printf 'idle=%s\n' "$idle"
 `

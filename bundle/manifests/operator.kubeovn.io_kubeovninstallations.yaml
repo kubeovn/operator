@@ -3474,10 +3474,6 @@ spec:
                               items:
                                 type: string
                               type: array
-                            storageID:
-                              description: Stable host storage identity verified for
-                                the member.
-                              type: string
                             storagePath:
                               description: Absolute host path of the member database
                                 files.
@@ -3581,10 +3577,6 @@ spec:
                           items:
                             type: string
                           type: array
-                        storageID:
-                          description: Stable host storage identity verified for the
-                            member.
-                          type: string
                         storagePath:
                           description: Absolute host path of the member database files.
                           type: string

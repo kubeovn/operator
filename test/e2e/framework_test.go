@@ -514,7 +514,6 @@ type frameworkBindingStatus struct {
 	Node        string   `json:"node"`
 	NodeUID     string   `json:"nodeUID"`
 	Address     string   `json:"address"`
-	StorageID   string   `json:"storageID"`
 	StoragePath string   `json:"storagePath"`
 	NBCID       string   `json:"nbCID"`
 	NBSID       string   `json:"nbSID"`
@@ -662,7 +661,7 @@ func frameworkReconciliationReadyIssue(in *operatorv1.KubeOVNInstallation, recon
 
 func frameworkBindingsEqual(a, b frameworkBindingStatus) bool {
 	return a.Node == b.Node && a.NodeUID == b.NodeUID && a.Address == b.Address &&
-		a.StorageID == b.StorageID && a.StoragePath == b.StoragePath && a.Standalone == b.Standalone &&
+		a.StoragePath == b.StoragePath && a.Standalone == b.Standalone &&
 		a.NBCID == b.NBCID && a.NBSID == b.NBSID && a.SBCID == b.SBCID && a.SBSID == b.SBSID
 }
 

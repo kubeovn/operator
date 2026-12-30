@@ -75,6 +75,11 @@ Override `KIND_NODE_IMAGE` (default `kindest/node:v1.34.3`), `KIND_NODES` (total
 
 Kind uses the Chart default of two Operator replicas when at least two Linux nodes are eligible. Single-node clusters and the `worker` and `central-failure` fixtures set `operator.replicas=1` because only one node can host the Operator. Each host-network replica needs the health port on a separate node.
 
+Fresh Kind installations use `/var/lib/kube-ovn-e2e/ovn` for `spec.config.ovsOvn.hostPaths.ovn`.
+Each node has a private Docker volume at `/var` that survives a worker restart.
+The volumes can share a filesystem and device number while keeping the database
+directories separate. Adoption imports the original Helm release's storage path.
+
 ```sh
 make e2e-network E2E_IP_FAMILY=dual
 make e2e-adopt E2E_HELM_CHART=/path/to/kube-ovn-chart E2E_HELM_VALUES=/path/to/legacy-values.yaml

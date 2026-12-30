@@ -57,8 +57,8 @@ func committedFixture(t *testing.T) (*Reconciler, *corev1.ConfigMap, *corev1.Con
 	w := openPass(t, r, install)
 	bindings := []model.Binding{{
 		Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.10",
-		StorageID: "disk-a", StoragePath: "/var/lib/ovn",
-		NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid", Mode: "restart",
+		StoragePath: "/var/lib/ovn",
+		NBCID:       "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid", Mode: "restart",
 	}}
 	w.State.Bindings = bindings
 	w.Bindings = bindings
@@ -179,8 +179,8 @@ func TestDeletingInstallationWithUnsettledAdoptionScaleRefusesCleanup(t *testing
 	w := openPass(t, r, install)
 	w.State.Bindings = []model.Binding{{
 		Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.10",
-		StorageID: "disk-a", StoragePath: "/var/lib/ovn",
-		NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid", Mode: "restart",
+		StoragePath: "/var/lib/ovn",
+		NBCID:       "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid", Mode: "restart",
 	}}
 	w.Bindings = w.State.Bindings
 	w.State.Inventory = map[string]model.Entry{

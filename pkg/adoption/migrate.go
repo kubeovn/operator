@@ -173,7 +173,8 @@ func recordObservedBindings(ctx context.Context, p *model.Pass) (model.Result, e
 			continue
 		}
 		observation, ok := p.Observations[i]
-		if !ok {
+		// A failed database probe leaves only endpoint and Pod metadata.
+		if !ok || observation.StoragePath == "" {
 			continue
 		}
 		slotChanged, err := recordBindingIdentity(&bindings[i], observation, slot, addresses)
@@ -195,42 +196,31 @@ func recordObservedBindings(ctx context.Context, p *model.Pass) (model.Result, e
 }
 
 func recordBindingIdentity(binding *model.Binding, observation model.Observation, slot string, addresses []string) (bool, error) {
-	if observation.StorageID != "" && observation.Standalone != binding.Standalone {
-		return false, fmt.Errorf("%s database storage model changed during adoption", slot)
+	if !binding.MatchesStoragePath(observation.StoragePath) {
+		return false, fmt.Errorf("%s storage path %q does not match the recorded path %q", slot, observation.StoragePath, binding.StoragePath)
+	}
+	if observation.Standalone != binding.Standalone {
+		return false, fmt.Errorf("%s database model changed during adoption", slot)
 	}
 	changed := false
-	fill := func(target *string, observed, field string, foldsCase bool) error {
-		if observed == "" {
-			return nil
-		}
-		if *target == "" {
-			*target = observed
-			changed = true
-			return nil
-		}
-		matches := *target == observed
-		if foldsCase {
-			matches = strings.EqualFold(*target, observed)
-		}
-		if !matches {
-			return fmt.Errorf("%s %s changed from %q to %q", slot, field, *target, observed)
-		}
-		return nil
-	}
 	for _, item := range []struct {
-		target    *string
-		observed  string
-		field     string
-		foldsCase bool
+		target   *string
+		observed string
+		field    string
 	}{
-		{&binding.NBCID, observation.NB.CID, "Northbound cluster ID", true},
-		{&binding.NBSID, observation.NB.SID, "Northbound server ID", true},
-		{&binding.SBCID, observation.SB.CID, "Southbound cluster ID", true},
-		{&binding.SBSID, observation.SB.SID, "Southbound server ID", true},
-		{&binding.StorageID, observation.StorageID, "storage ID", false},
+		{&binding.NBCID, observation.NB.CID, "Northbound cluster ID"},
+		{&binding.NBSID, observation.NB.SID, "Northbound server ID"},
+		{&binding.SBCID, observation.SB.CID, "Southbound cluster ID"},
+		{&binding.SBSID, observation.SB.SID, "Southbound server ID"},
 	} {
-		if err := fill(item.target, item.observed, item.field, item.foldsCase); err != nil {
-			return false, err
+		if item.observed == "" {
+			continue
+		}
+		if *item.target == "" {
+			*item.target = item.observed
+			changed = true
+		} else if !strings.EqualFold(*item.target, item.observed) {
+			return false, fmt.Errorf("%s %s changed from %q to %q", slot, item.field, *item.target, item.observed)
 		}
 	}
 	if len(binding.StartupIPs) == 0 {
@@ -513,7 +503,7 @@ func observeDeparture(ctx context.Context, p *model.Pass, shared *appsv1.Deploym
 		phase:      phaseMigratingCentral,
 		checkpoint: checkpointDeparturePending,
 		reason:     "MemberVacated",
-		message:    fmt.Sprintf("%s is the verified vacant slot; waiting for the old process and disk", slot),
+		message:    fmt.Sprintf("Waiting for the previous Central processes to exit on the vacated slot %s", slot),
 	})
 	if err := p.Writer.Save(ctx); err != nil {
 		return model.Result{}, err
@@ -625,7 +615,7 @@ func departurePending(ctx context.Context, p *model.Pass) (model.Result, error) 
 		phase:      phaseMigratingCentral,
 		checkpoint: checkpointStartPending,
 		reason:     "StartingDedicatedCentral",
-		message:    fmt.Sprintf("Starting %s on the vacated host with original storage", slot),
+		message:    fmt.Sprintf("Starting %s on the vacated host with the recorded storage path", slot),
 	})
 	if err := p.Writer.Save(ctx); err != nil {
 		return model.Result{}, err

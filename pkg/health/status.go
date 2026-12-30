@@ -87,22 +87,17 @@ func summarizeDatabases(bindings []model.Binding, pods map[int]*corev1.Pod, obse
 
 // databaseHealthy verifies one database against the committed binding.
 func databaseHealthy(db model.Database, observation model.Observation, binding model.Binding, cid, sid string) bool {
-	if !db.Connected || observation.StorageID == "" || binding.Standalone != observation.Standalone {
+	if !db.Connected || binding.Standalone != observation.Standalone || !binding.MatchesStoragePath(observation.StoragePath) {
 		return false
 	}
 	if binding.Standalone {
-		return !binding.HasRaftIDs() && observation.StorageID == binding.StorageID
+		return !binding.HasRaftIDs()
 	}
 	if !db.CaughtUp {
 		return false
 	}
 	role := normalizeRole(db.Role)
 	if role != "Leader" && role != "Follower" {
-		return false
-	}
-	// A binding without a recorded storage identity has no value to conflict
-	// with, but a missing observation still prevents a healthy verdict.
-	if binding.StorageID != "" && observation.StorageID != binding.StorageID {
 		return false
 	}
 	return cid != "" && sid != "" && binding.Address != "" && databaseIdentityMatches(db, cid, sid, binding.Address)
@@ -311,7 +306,7 @@ func desiredMemberStatus(
 	}
 	status["phase"] = memberPhase(p, binding, pod, observation, dbObserved, replacement, recoveryReason)
 	status["conditions"] = memberConditions(
-		p, slot, member, binding, pod, observation, dbObserved,
+		p, member, binding, pod, observation, dbObserved,
 		snapshot.endpointOK[slot], snapshot.databases[slot], replacement,
 		recoveryReason, recoveryMessage, existing,
 	)
@@ -433,8 +428,13 @@ func memberRecovery(
 	if !dbObserved || pod == nil {
 		return "", ""
 	}
-	if observation.StorageID != "" && binding.Standalone != observation.Standalone {
-		return "CentralIdentityMismatch", "NB/SB storage model differs from the recorded binding"
+	if observation.StoragePath != "" {
+		if binding.Standalone != observation.Standalone {
+			return "CentralIdentityMismatch", "NB/SB storage model differs from the recorded binding"
+		}
+		if ok, reason, message := storageCondition(binding, observation.StoragePath); !ok {
+			return reason, message
+		}
 	}
 	if replacement != nil {
 		if binding.NBCID != "" && observation.NB.CID != "" && !sameID(observation.NB.CID, binding.NBCID) {
@@ -443,9 +443,6 @@ func memberRecovery(
 		if binding.SBCID != "" && observation.SB.CID != "" && !sameID(observation.SB.CID, binding.SBCID) {
 			return "CentralIdentityMismatch", "Southbound CID differs from the committed binding during replacement"
 		}
-		if observation.StorageID != "" && !storageIdentityAllowed(p, slot, binding, observation.StorageID) {
-			return "StorageIdentityMismatch", "observed host storage identity differs from the committed or target binding"
-		}
 		return "", ""
 	}
 	if observation.NB.CID != "" && observation.NB.SID != "" && !databaseIdentityMatches(observation.NB, binding.NBCID, binding.NBSID, binding.Address) {
@@ -453,9 +450,6 @@ func memberRecovery(
 	}
 	if observation.SB.CID != "" && observation.SB.SID != "" && !databaseIdentityMatches(observation.SB, binding.SBCID, binding.SBSID, binding.Address) {
 		return "CentralIdentityMismatch", "Southbound CID, SID or address differs from the committed binding"
-	}
-	if observation.StorageID != "" && !storageIdentityAllowed(p, slot, binding, observation.StorageID) {
-		return "StorageIdentityMismatch", "observed host storage identity differs from the committed binding"
 	}
 	return "", ""
 }
@@ -494,28 +488,6 @@ func databaseIdentityMatches(db model.Database, cid, sid, address string) bool {
 		return false
 	}
 	return true
-}
-
-func storageIdentityAllowed(p *model.Pass, slot int, binding model.Binding, observed string) bool {
-	// Only compare identities when both sides exist. Missing evidence is
-	// reported as StorageNotObserved by the caller rather than as a conflict.
-	if observed == "" || binding.StorageID == "" {
-		return true
-	}
-	if observed == binding.StorageID {
-		return true
-	}
-	if p == nil || p.State == nil || asString(p.State.Move["slot"]) != model.SlotName(slot) {
-		return false
-	}
-	if p.State.Applied != nil && slot < len(p.State.Applied.Bindings) {
-		committed := p.State.Applied.Bindings[slot].StorageID
-		if committed != "" && observed == committed {
-			return true
-		}
-	}
-	target := asString(p.State.Move["targetStorageId"])
-	return target != "" && observed == target
 }
 
 func memberPhase(
@@ -567,7 +539,6 @@ func memberReady(binding model.Binding, pod *corev1.Pod, observation model.Obser
 
 func memberConditions(
 	p *model.Pass,
-	slot int,
 	member *unstructured.Unstructured,
 	binding model.Binding,
 	pod *corev1.Pod,
@@ -584,7 +555,7 @@ func memberConditions(
 		now = time.Now().UTC()
 	}
 	generation := member.GetGeneration()
-	storageOK, storageReason, storageMessage := storageCondition(p, slot, binding, observation, dbObserved, replacement)
+	storageOK, storageReason, storageMessage := storageCondition(binding, observation.StoragePath)
 	nbOK, nbReason, nbMessage := databaseCondition("Northbound", observation.NB, binding.NBCID, binding.NBSID, binding, dbObserved, observation.Standalone, replacement)
 	sbOK, sbReason, sbMessage := databaseCondition("Southbound", observation.SB, binding.SBCID, binding.SBSID, binding, dbObserved, observation.Standalone, replacement)
 	if dbErr != nil {
@@ -628,24 +599,14 @@ func memberConditions(
 	return conditions
 }
 
-func storageCondition(
-	p *model.Pass,
-	slot int,
-	binding model.Binding,
-	observation model.Observation,
-	dbObserved bool,
-	replacement map[string]any,
-) (bool, string, string) {
-	if !dbObserved || observation.StorageID == "" {
-		return false, "StorageNotObserved", "Central storage identity is not observed"
+func storageCondition(binding model.Binding, observed string) (bool, string, string) {
+	if observed == "" {
+		return false, "StorageNotObserved", "Central Pod hostPath is not observed"
 	}
-	if !storageIdentityAllowed(p, slot, binding, observation.StorageID) {
-		if replacement != nil {
-			return false, "StorageIdentityMismatch", "observed storage identity differs from the committed or target binding"
-		}
-		return false, "StorageIdentityMismatch", "observed storage identity differs from the committed binding"
+	if !binding.MatchesStoragePath(observed) {
+		return false, "StoragePathMismatch", fmt.Sprintf("Central Pod hostPath %q differs from the recorded path %q", observed, binding.StoragePath)
 	}
-	return true, "StorageVerified", "Central storage identity is verified"
+	return true, "StorageVerified", "Central Pod hostPath matches the recorded binding"
 }
 
 func databaseCondition(

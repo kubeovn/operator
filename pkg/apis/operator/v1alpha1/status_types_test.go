@@ -54,7 +54,6 @@ func testReconciliationStatus() *ReconciliationStatus {
 				Node:        "node-a",
 				NodeUID:     types.UID("node-a-uid"),
 				Address:     "10.0.0.11",
-				StorageID:   "disk-a",
 				StoragePath: "/var/lib/ovn",
 				NBCID:       "11111111-1111-4111-8111-111111111111",
 				NBSID:       "22222222-2222-4222-8222-222222222222",
@@ -70,7 +69,6 @@ func testReconciliationStatus() *ReconciliationStatus {
 			Node:        "node-a",
 			NodeUID:     types.UID("node-a-uid"),
 			Address:     "10.0.0.11",
-			StorageID:   "disk-a",
 			StoragePath: "/var/lib/ovn",
 			NBCID:       "11111111-1111-4111-8111-111111111111",
 			NBSID:       "22222222-2222-4222-8222-222222222222",
@@ -216,7 +214,6 @@ func testMemberWithCheckpoint() *OVNCentralMember {
 					},
 				},
 				TargetAddress:       ptr("10.0.0.12"),
-				TargetStorageID:     ptr("disk-b"),
 				TargetStoragePath:   ptr("/var/lib/ovn"),
 				JoinNorthboundIndex: ptr(int64(9007199254740993)),
 				JoinSouthboundIndex: ptr(int64(1)),
@@ -224,7 +221,6 @@ func testMemberWithCheckpoint() *OVNCentralMember {
 					TargetNode:        ptr("node-c"),
 					TargetNodeUID:     ptr("node-c-uid"),
 					TargetAddress:     ptr("10.0.0.13"),
-					TargetStorageID:   ptr("disk-c"),
 					TargetStoragePath: ptr("/var/lib/ovn"),
 					TargetGeneration:  ptr(int64(5)),
 					NBPhase:           ptr("Removing"),
@@ -329,7 +325,7 @@ func TestReconciliationStatusJSONRoundTrip(t *testing.T) {
 		t.Fatalf("applied.config dynamic value lost: %#v", central)
 	}
 	binding := applied["bindings"].([]any)[0].(map[string]any)
-	for _, key := range []string{"node", "nodeUID", "address", "storageID", "storagePath", "nbCID", "nbSID", "sbCID", "sbSID", "startupIPs", "mode"} {
+	for _, key := range []string{"node", "nodeUID", "address", "storagePath", "nbCID", "nbSID", "sbCID", "sbSID", "startupIPs", "mode"} {
 		if _, exists := binding[key]; !exists {
 			t.Fatalf("binding is missing lower-camel key %q: %#v", key, binding)
 		}
@@ -951,7 +947,7 @@ func TestCRDStatusSchemasMatchTypes(t *testing.T) {
 		}
 	}
 	for _, key := range []string{
-		"node", "nodeUID", "address", "storageID", "storagePath",
+		"node", "nodeUID", "address", "storagePath",
 		"nbCID", "nbSID", "sbCID", "sbSID", "startupIPs", "mode",
 	} {
 		if _, ok := applied.Properties["bindings"].Items.Schema.Properties[key]; !ok {
@@ -1095,11 +1091,10 @@ func TestCRDStatusSchemasMatchTypes(t *testing.T) {
 	if !reflect.DeepEqual(move, checkpoint.Properties["previous"].Properties["move"]) {
 		t.Fatal("replacementCheckpoint current and previous move schemas differ")
 	}
-	for key, kind := range map[string]string{
+	moveFields := map[string]string{
 		"slot":                  "string",
 		"replacement":           "object",
 		"targetAddress":         "string",
-		"targetStorageId":       "string",
 		"targetStoragePath":     "string",
 		"joinNorthboundIndex":   "integer",
 		"joinSouthboundIndex":   "integer",
@@ -1108,14 +1103,15 @@ func TestCRDStatusSchemasMatchTypes(t *testing.T) {
 		"retiredSouthboundSids": "array",
 		"recoveryRequired":      "boolean",
 		"recoveryMessage":       "string",
-	} {
+	}
+	for key, kind := range moveFields {
 		property, ok := move.Properties[key]
 		if !ok || property.Type != kind || property.Description == "" {
 			t.Errorf("move.%s = %#v, want described %s", key, property, kind)
 		}
 	}
-	if got := len(move.Properties); got != 12 {
-		t.Errorf("move properties = %d, want 12", got)
+	if got := len(move.Properties); got != len(moveFields) {
+		t.Errorf("move properties = %d, want %d", got, len(moveFields))
 	}
 	replacement := move.Properties["replacement"]
 	if got := len(replacement.Properties); got != 8 {
@@ -1137,13 +1133,14 @@ func TestCRDStatusSchemasMatchTypes(t *testing.T) {
 		}
 	}
 	retarget := move.Properties["retarget"]
-	if got := len(retarget.Properties); got != 10 {
-		t.Errorf("move.retarget properties = %d, want 10", got)
-	}
-	for _, key := range []string{
-		"targetNode", "targetNodeUid", "targetAddress", "targetStorageId", "targetStoragePath",
+	retargetFields := []string{
+		"targetNode", "targetNodeUid", "targetAddress", "targetStoragePath",
 		"targetGeneration", "nbPhase", "sbPhase", "nbSid", "sbSid",
-	} {
+	}
+	if got := len(retarget.Properties); got != len(retargetFields) {
+		t.Errorf("move.retarget properties = %d, want %d", got, len(retargetFields))
+	}
+	for _, key := range retargetFields {
 		if _, ok := retarget.Properties[key]; !ok {
 			t.Errorf("move.retarget lacks production key %q", key)
 		}
@@ -1440,13 +1437,12 @@ func testEmptyReplacementMove() map[string]any {
 			},
 		},
 		"targetAddress":       "",
-		"targetStorageId":     "",
 		"targetStoragePath":   "",
 		"joinNorthboundIndex": int64(0),
 		"joinSouthboundIndex": int64(0),
 		"retarget": map[string]any{
 			"targetNode": "", "targetNodeUid": "", "targetAddress": "",
-			"targetStorageId": "", "targetStoragePath": "", "targetGeneration": int64(0),
+			"targetStoragePath": "", "targetGeneration": int64(0),
 			"nbPhase": "", "sbPhase": "", "nbSid": "", "sbSid": "",
 		},
 		"retiredNorthboundSids": []any{},

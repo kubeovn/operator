@@ -57,9 +57,9 @@ func helperPodWithVolume(name, node string, labels map[string]string, hostPID bo
 
 func TestStorageInspectionReadFailure(t *testing.T) {
 	// A root test runner could still read a chmod 000 directory.
-	script := "findmnt() { echo test-disk; }\nfind() { echo 'permission denied' >&2; return 1; }\n" + storageInspectionScript
+	script := "find() { echo 'permission denied' >&2; return 1; }\n" + storageInspectionScript
 	dir := t.TempDir()
-	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script, "storage-inspection", dir, dir, "")
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script, "storage-inspection", dir, "")
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "permission denied") || strings.Contains(string(out), "clean=true") {
 		t.Fatalf("failed directory listing must stop inspection: %s (%v)", out, err)
@@ -68,10 +68,10 @@ func TestStorageInspectionReadFailure(t *testing.T) {
 
 func TestStorageInspectionCommandError(t *testing.T) {
 	pod := helperPod("ovs-ovn-1", "node-b", nil, true, "openvswitch", "/run/kube-ovn/central-inspection")
-	cmd := []string{"/bin/sh", "-c", storageInspectionScript, "storage-inspection", "/run/kube-ovn/central-inspection", "/etc/origin/ovn", ""}
+	cmd := []string{"/bin/sh", "-c", storageInspectionScript, "storage-inspection", "/run/kube-ovn/central-inspection", ""}
 	cause := errors.New("exit code 1")
 	err := commandError(pod, "openvswitch", cmd, cause, "permission denied\n")
-	if !errors.Is(err, cause) || strings.Contains(err.Error(), "filesystem_id") ||
+	if !errors.Is(err, cause) || strings.Contains(err.Error(), "storage_path=$1") ||
 		!strings.Contains(err.Error(), "storage-inspection") || !strings.Contains(err.Error(), "permission denied") {
 		t.Errorf("unexpected inspection error: %v", err)
 	}
@@ -85,10 +85,10 @@ func TestInspectReadsMountedStorageFromHostPIDHelper(t *testing.T) {
 		if call.pod.Name != pod.Name || call.container != "openvswitch" {
 			t.Fatalf("exec target = %s/%s, want %s/openvswitch", call.pod.Name, call.container, pod.Name)
 		}
-		if call.command[0] != "/bin/sh" || call.command[4] != "/var/lib/ovn" || call.command[5] != "/var/lib/ovn" || call.command[6] != "" {
+		if call.command[0] != "/bin/sh" || call.command[4] != "/var/lib/ovn" || call.command[5] != "" {
 			t.Fatalf("inspection command = %v", call.command)
 		}
-		return "storage_id=fs-uuid:/var/lib/ovn\nclean=false\nidle=false\n", "", nil
+		return "clean=false\nidle=false\n", "", nil
 	}}
 	client := newDatabaseClient(inspectClient(t, pod), exec)
 
@@ -96,22 +96,22 @@ func TestInspectReadsMountedStorageFromHostPIDHelper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect() error = %v", err)
 	}
-	if host.StorageID != "fs-uuid:/var/lib/ovn" || host.Clean || host.Idle {
-		t.Fatalf("host inspection = %#v, want storage id with clean=false idle=false", host)
+	if host.Clean || host.Idle {
+		t.Fatalf("host inspection = %#v, want clean=false idle=false", host)
 	}
 }
 
 func TestInspectBoundStorageDoesNotReadDatabaseFiles(t *testing.T) {
 	pod := helperPod("ovs-node-b", "node-b", map[string]string{"app": "ovs"}, true, "openvswitch", "")
-	b := model.Binding{Node: "node-b", StorageID: "fs:/etc/origin/ovn", NBCID: "nc", NBSID: "ns", SBCID: "sc", SBSID: "ss"}
+	b := model.Binding{Node: "node-b", StoragePath: "/etc/origin/ovn", NBCID: "nc", NBSID: "ns", SBCID: "sc", SBSID: "ss"}
 	exec := &scriptedExecutor{handle: func(call execCall) (string, string, error) {
 		if strings.Contains(strings.Join(call.command, " "), "ovsdb-tool") {
 			t.Fatal("bound storage inspection must not run offline database checks")
 		}
-		return "storage_id=" + b.StorageID + "\nclean=true\nidle=true\n", "", nil
+		return "clean=true\nidle=true\n", "", nil
 	}}
 	host, err := newDatabaseClient(inspectClient(t, pod), exec).Inspect(t.Context(), testNamespace, b)
-	if err != nil || host.StorageID != b.StorageID || !host.Clean || !host.Idle {
+	if err != nil || !host.Clean || !host.Idle {
 		t.Fatalf("bound storage inspection: %+v, %v", host, err)
 	}
 }
@@ -120,10 +120,10 @@ func TestInspectUsesHostRootWhenHelperDoesNotMountStorage(t *testing.T) {
 	pod := helperPod("ovs-node-b", "node-b", map[string]string{"app": "ovs"},
 		true, "openvswitch", "")
 	exec := &scriptedExecutor{handle: func(call execCall) (string, string, error) {
-		if call.command[0] != "/bin/sh" || call.command[4] != "/etc/origin/ovn" || call.command[5] != "/etc/origin/ovn" || call.command[6] != "/proc/1/root" {
+		if call.command[0] != "/bin/sh" || call.command[4] != "/etc/origin/ovn" || call.command[5] != "/proc/1/root" {
 			t.Fatalf("inspection command = %v, want default storage with host root base", call.command)
 		}
-		return "storage_id=rootfs:/etc/origin/ovn\nclean=true\nidle=true\n", "", nil
+		return "clean=true\nidle=true\n", "", nil
 	}}
 	client := newDatabaseClient(inspectClient(t, pod), exec)
 
@@ -131,7 +131,7 @@ func TestInspectUsesHostRootWhenHelperDoesNotMountStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect() error = %v", err)
 	}
-	if host.StorageID != "rootfs:/etc/origin/ovn" || !host.Clean || !host.Idle {
+	if !host.Clean || !host.Idle {
 		t.Fatalf("host inspection = %#v", host)
 	}
 }
@@ -144,7 +144,7 @@ func TestInspectPrefersHelperThatMountsStorage(t *testing.T) {
 	var chosen string
 	exec := &scriptedExecutor{handle: func(call execCall) (string, string, error) {
 		chosen = call.pod.Name
-		return "storage_id=fs:/etc/ovn\nclean=true\nidle=true\n", "", nil
+		return "clean=true\nidle=true\n", "", nil
 	}}
 	client := newDatabaseClient(inspectClient(t, classic, mounted), exec)
 
@@ -243,9 +243,9 @@ func TestInspectPropagatesListExecAndParseFailures(t *testing.T) {
 		name   string
 		output string
 	}{
-		{name: "missing idle", output: "storage_id=fs:/etc/ovn\nclean=true\n"},
-		{name: "invalid clean", output: "storage_id=fs:/etc/ovn\nclean=maybe\nidle=true\n"},
-		{name: "empty storage id", output: "storage_id=\nclean=true\nidle=true\n"},
+		{name: "missing idle", output: "clean=true\n"},
+		{name: "invalid clean", output: "clean=maybe\nidle=true\n"},
+		{name: "missing clean", output: "idle=true\n"},
 	}
 	for _, tc := range outputs {
 		t.Run(tc.name, func(t *testing.T) {

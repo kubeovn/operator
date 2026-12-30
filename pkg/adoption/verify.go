@@ -285,7 +285,7 @@ func verifyPodIdentity(ctx context.Context, p *model.Pass, index int, pod *corev
 	if binding.NodeUID != "" && node.UID != binding.NodeUID {
 		return fmt.Errorf("node %s UID changed", binding.Node)
 	}
-	if binding.StoragePath != "" && !podMountsPath(pod, binding.StoragePath) {
+	if !podMountsPath(pod, binding) {
 		return fmt.Errorf("pod %s does not mount recorded Central path %s", pod.Name, binding.StoragePath)
 	}
 	if binding.Address != "" {
@@ -369,7 +369,7 @@ func daemonSetReady(daemonSet *appsv1.DaemonSet) bool {
 func verifyVoterGroups(p *model.Pass) (model.Result, error) {
 	if model.Standalone(p.State.Bindings) {
 		if !p.Observations[0].StandaloneHealthy(p.State.Bindings[0]) {
-			return waitResult("WaitingForCentralReady", "waiting for healthy standalone NB and SB on the original storage"), nil
+			return waitResult("WaitingForCentralReady", "waiting for healthy standalone NB and SB on the recorded storage path"), nil
 		}
 		return model.Result{Done: true}, nil
 	}
@@ -408,7 +408,7 @@ func verifyVoterGroups(p *model.Pass) (model.Result, error) {
 func verifyMemberDatabase(observation model.Observation, binding model.Binding) error {
 	if binding.Standalone || observation.Standalone {
 		if !observation.StandaloneHealthy(binding) {
-			return fmt.Errorf("standalone databases on %s are unavailable or do not match the recorded storage", binding.Node)
+			return fmt.Errorf("standalone databases on %s are unavailable or do not match the recorded storage path", binding.Node)
 		}
 		return nil
 	}
@@ -424,8 +424,8 @@ func verifyMemberDatabase(observation model.Observation, binding model.Binding) 
 	if !sameDatabaseIdentifier(observation.SB.CID, binding.SBCID) || !sameDatabaseIdentifier(observation.SB.SID, binding.SBSID) {
 		return fmt.Errorf("SB identity differs from %s binding", binding.Node)
 	}
-	if observation.StorageID != "" && binding.StorageID != "" && observation.StorageID != binding.StorageID {
-		return fmt.Errorf("storage identity differs from %s binding", binding.Node)
+	if !binding.MatchesStoragePath(observation.StoragePath) {
+		return fmt.Errorf("storage path %q differs from %s binding %q", observation.StoragePath, binding.Node, binding.StoragePath)
 	}
 	if binding.Address != "" {
 		if err := verifyDatabaseMemberAddress("NB", observation.NB, binding.Address); err != nil {

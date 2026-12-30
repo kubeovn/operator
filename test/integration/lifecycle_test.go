@@ -62,15 +62,25 @@ func (d *lifecycleDatabase) Observe(_ context.Context, pod *corev1.Pod, serviceI
 	if env := lifecyclePodEnv(pod); env["NODE_IPS"] != address {
 		return model.Observation{}, fmt.Errorf("expected a single local address %s, got %q", address, env["NODE_IPS"])
 	}
+	var storagePath string
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name == "host-config-ovn" && volume.HostPath != nil {
+			storagePath = volume.HostPath.Path
+			break
+		}
+	}
+	if storagePath == "" {
+		return model.Observation{}, fmt.Errorf("observe Central database: Pod %s/%s has no OVN HostPath", pod.Namespace, pod.Name)
+	}
 	return model.Observation{
-		Standalone: true,
-		NB:         model.Database{Connected: true},
-		SB:         model.Database{Connected: true},
-		StorageID:  "local-" + pod.Spec.NodeName,
-		PodUID:     pod.UID,
-		Ready:      true,
-		Clients:    true,
-		Synced:     true,
+		Standalone:  true,
+		NB:          model.Database{Connected: true},
+		SB:          model.Database{Connected: true},
+		StoragePath: storagePath,
+		PodUID:      pod.UID,
+		Ready:       true,
+		Clients:     true,
+		Synced:      true,
 	}, nil
 }
 
@@ -78,7 +88,7 @@ func (d *lifecycleDatabase) Inspect(_ context.Context, _ string, binding model.B
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.inspectCalls[binding.Node]++
-	return model.Host{StorageID: "local-" + binding.Node, Clean: true, Idle: true}, nil
+	return model.Host{Clean: true, Idle: true}, nil
 }
 
 func (d *lifecycleDatabase) Remove(context.Context, *corev1.Pod, string, string, string) error {
@@ -818,7 +828,8 @@ func TestLiveLifecycle(t *testing.T) {
 	}
 
 	originalBinding := workflowSavedBinding(ctx, t, env.operator, installation)
-	if !originalBinding.Standalone || originalBinding.HasRaftIDs() || originalBinding.StorageID != "local-"+workflowNodeName {
+	if !originalBinding.Standalone || originalBinding.HasRaftIDs() ||
+		originalBinding.Node != workflowNodeName || originalBinding.StoragePath != workflowStoragePath {
 		t.Fatalf("unexpected original standalone binding: %+v", originalBinding)
 	}
 	if err := simulator.deletePodNow(ctx, centralPod); err != nil {

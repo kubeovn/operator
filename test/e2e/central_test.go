@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"path"
 	"strings"
 	"time"
 
@@ -448,6 +449,8 @@ func centralE2EValidateState(
 		gomega.Expect(slot.Member.Status.Storage).NotTo(gomega.BeNil())
 		gomega.Expect(slot.Member.Status.Storage.Type).To(gomega.Equal(operatorv1.MemberStorageTypeHostPath))
 		gomega.Expect(slot.Member.Status.Storage.Path).NotTo(gomega.BeEmpty())
+		gomega.Expect(observations[i].PodUID).To(gomega.Equal(slot.Pod.UID))
+		gomega.Expect(observations[i].StoragePath).To(gomega.Equal(path.Clean(slot.Member.Status.Storage.Path)), "Central slot %s database hostPath", slotName)
 		gomega.Expect(slot.Member.Status.TopologyRevision).NotTo(gomega.BeNil())
 		gomega.Expect(*slot.Member.Status.TopologyRevision).To(gomega.Equal(topologyRevision))
 		gomega.Expect(slot.Member.Status.Replacement).To(gomega.BeNil())
@@ -481,7 +484,6 @@ func centralE2EValidateState(
 		if standalone {
 			gomega.Expect(slot.Member.Status.Northbound).To(gomega.BeNil())
 			gomega.Expect(slot.Member.Status.Southbound).To(gomega.BeNil())
-			gomega.Expect(observations[i].StorageID).NotTo(gomega.BeEmpty())
 			continue
 		}
 		gomega.Expect(slot.Member.Status.Northbound).NotTo(gomega.BeNil())

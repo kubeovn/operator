@@ -175,9 +175,8 @@ func installImportedSource(ctx context.Context, p *model.Pass, source *helmimpor
 	return nil
 }
 
-// observeImportedBindings binds Helm-derived placement to the live Central
-// processes. Helm storage alone cannot prove which NB/SB voters or host disk
-// are actually running in each original slot.
+// observeImportedBindings verifies each imported slot against the running
+// Central Pod, its mounted host path and both live databases.
 func observeImportedBindings(
 	ctx context.Context,
 	p *model.Pass,
@@ -248,7 +247,7 @@ func observeImportedBindings(
 		if !present || !matches {
 			return fmt.Errorf("source Pod %s for %s does not have bound address %s", pod.Name, slot, binding.Address)
 		}
-		if binding.StoragePath != "" && !podMountsPath(pod, binding.StoragePath) {
+		if !podMountsPath(pod, *binding) {
 			return fmt.Errorf("source Pod %s for %s does not mount recorded path %s", pod.Name, slot, binding.StoragePath)
 		}
 		observation, err := p.DB.Observe(ctx, pod, "")
@@ -266,9 +265,6 @@ func observeImportedBindings(
 			binding.Standalone = true
 		} else if observation.NB.CID == "" || observation.NB.SID == "" || observation.SB.CID == "" || observation.SB.SID == "" {
 			return fmt.Errorf("database observation for %s is missing NB or SB cluster/server identity", slot)
-		}
-		if observation.StorageID == "" {
-			return fmt.Errorf("database observation for %s has no host storage identity", slot)
 		}
 		if _, err := recordBindingIdentity(binding, observation, slot, addresses); err != nil {
 			return err

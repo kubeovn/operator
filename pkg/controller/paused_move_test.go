@@ -122,7 +122,7 @@ func joiningCentralMember(t *testing.T) (*Reconciler, *writer) {
 	}
 	source := bindings[slot]
 	target := model.Binding{
-		Node: "node-d", NodeUID: "node-d-uid", Address: "192.0.2.4", StorageID: "disk-d", StoragePath: "/etc/origin/ovn",
+		Node: "node-d", NodeUID: "node-d-uid", Address: "192.0.2.4", StoragePath: "/etc/origin/ovn",
 		NBCID: source.NBCID, SBCID: source.SBCID, Mode: "join", StartupIPs: []string{bindings[0].Address, bindings[1].Address, "192.0.2.4"},
 	}
 	w.State.Bindings = []model.Binding{bindings[0], bindings[1], target}
@@ -143,7 +143,7 @@ func joiningCentralMember(t *testing.T) (*Reconciler, *writer) {
 	}
 	w.State.ActiveSlot = model.SlotName(slot)
 	w.State.Move = map[string]any{
-		"slot": w.State.ActiveSlot, "targetAddress": target.Address, "targetStorageId": target.StorageID, "targetStoragePath": target.StoragePath,
+		"slot": w.State.ActiveSlot, "targetAddress": target.Address, "targetStoragePath": target.StoragePath,
 		"replacement": map[string]any{
 			"stage": "JoiningNewMember", "memberUid": string(w.Members[w.State.ActiveSlot].GetUID()), "targetGeneration": int64(1),
 			"sourceNode": source.Node, "targetNode": target.Node, "targetNodeUid": string(target.NodeUID),
@@ -195,7 +195,7 @@ func TestPausedMovePublishesOnlyVerifiedPlacement(t *testing.T) {
 		w.Observations[slot] = model.Observation{
 			NB:     model.Database{Role: role, CID: b.NBCID, SID: b.NBSID, Members: nb, Connected: true, CaughtUp: true, Index: 17},
 			SB:     model.Database{Role: role, CID: b.SBCID, SID: b.SBSID, Members: sb, Connected: true, CaughtUp: true, Index: 17},
-			PodUID: uid, StorageID: b.StorageID, Ready: true, Endpoints: true, Clients: true, Synced: true,
+			PodUID: uid, StoragePath: b.StoragePath, Ready: true, Endpoints: true, Clients: true, Synced: true,
 		}
 	}
 	if err := w.Save(ctx); err != nil {

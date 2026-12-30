@@ -450,8 +450,7 @@ func installE2EAssertReconciliation(in *operatorv1.KubeOVNInstallation, reconcil
 		gomega.ExpectWithOffset(1, binding.Node).NotTo(gomega.BeEmpty(), "binding %d node", slot)
 		gomega.ExpectWithOffset(1, binding.NodeUID).NotTo(gomega.BeEmpty(), "binding %d nodeUID", slot)
 		gomega.ExpectWithOffset(1, binding.Address).NotTo(gomega.BeEmpty(), "binding %d address", slot)
-		gomega.ExpectWithOffset(1, binding.StorageID).NotTo(gomega.BeEmpty(), "binding %d storageID", slot)
-		gomega.ExpectWithOffset(1, binding.StoragePath).NotTo(gomega.BeEmpty(), "binding %d storagePath", slot)
+		gomega.ExpectWithOffset(1, binding.StoragePath).To(gomega.Equal(installE2EStoragePath(in)), "binding %d storagePath", slot)
 		gomega.ExpectWithOffset(1, binding.Standalone).To(gomega.Equal(replicas == 1))
 		if binding.Standalone {
 			gomega.ExpectWithOffset(1, []string{binding.NBCID, binding.NBSID, binding.SBCID, binding.SBSID}).To(gomega.HaveEach(gomega.BeEmpty()))
@@ -796,7 +795,7 @@ func expectNativeCentral(g gomega.Gomega, spec *corev1.PodSpec, services []strin
 		c := installE2EContainer(spec, name)
 		g.Expect(c).NotTo(gomega.BeNil())
 		env := installE2EEnv(c.Env)
-		for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_MEMBER", "OVN_DB_IPS", "OVN_START_MODE", "OVN_NB_CID", "OVN_SB_CID", "OVN_NB_SID", "OVN_SB_SID", "OVN_STORAGE_ID", "LOCAL_SERVICE_IP"} {
+		for _, key := range []string{"KUBE_OVN_OPERATOR", "OVN_MEMBER", "OVN_DB_IPS", "OVN_START_MODE", "OVN_NB_CID", "OVN_SB_CID", "OVN_NB_SID", "OVN_SB_SID", "LOCAL_SERVICE_IP"} {
 			g.Expect(env).NotTo(gomega.HaveKey(key))
 		}
 		ips := strings.Split(env["NODE_IPS"], ",")

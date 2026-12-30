@@ -330,8 +330,8 @@ func TestStatusCheckpointPreservesPublicStatusAndRestarts(t *testing.T) {
 	}
 	binding := model.Binding{
 		Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.10",
-		StorageID: "disk-a", StoragePath: "/var/lib/ovn",
-		NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid",
+		StoragePath: "/var/lib/ovn",
+		NBCID:       "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid",
 		StartupIPs: []string{"192.0.2.10"}, Mode: "seed",
 	}
 	w.State.Bindings = []model.Binding{binding}
@@ -405,8 +405,8 @@ func TestStatusCheckpointPreservesPublicStatusAndRestarts(t *testing.T) {
 	}
 	wantBinding := map[string]any{
 		"node": "node-a", "nodeUID": "node-a-uid", "address": "192.0.2.10",
-		"storageID": "disk-a", "storagePath": "/var/lib/ovn",
-		"nbCID": "nb-cid", "nbSID": "nb-sid", "sbCID": "sb-cid", "sbSID": "sb-sid",
+		"storagePath": "/var/lib/ovn",
+		"nbCID":       "nb-cid", "nbSID": "nb-sid", "sbCID": "sb-cid", "sbSID": "sb-sid",
 		"startupIPs": []any{"192.0.2.10"}, "mode": "seed",
 	}
 	if !reflect.DeepEqual(bindings[0], wantBinding) {

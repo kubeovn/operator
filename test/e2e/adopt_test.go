@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -47,7 +48,7 @@ type adoptionWorkload struct {
 
 type adoptionVoter struct {
 	nbCID, nbSID, sbCID, sbSID string
-	storage                    string
+	storagePath                string
 }
 
 type adoptionPlan struct {
@@ -57,11 +58,11 @@ type adoptionPlan struct {
 	SourceHash, ConfigHash        string
 	HelmRevision                  int64
 	Bindings                      []struct {
-		Member, Node string
-		NBCID        string `json:"northboundCID"`
-		NBSID        string `json:"northboundSID"`
-		SBCID        string `json:"southboundCID"`
-		SBSID        string `json:"southboundSID"`
+		Member, Node, StoragePath string
+		NBCID                     string `json:"northboundCID"`
+		NBSID                     string `json:"northboundSID"`
+		SBCID                     string `json:"southboundCID"`
+		SBSID                     string `json:"southboundSID"`
 	}
 }
 
@@ -190,7 +191,7 @@ func registerAdoption(edit bool) {
 			node := slot.Pod.Spec.NodeName
 			gomega.Expect(node).To(gomega.Equal(target.Bindings[i].Node))
 			o := observations[i]
-			gomega.Expect(adoptionVoter{o.NB.CID, o.NB.SID, o.SB.CID, o.SB.SID, o.StorageID}).To(gomega.Equal(source.voters[node]), "unexpected database identity on %s", node)
+			gomega.Expect(adoptionVoter{o.NB.CID, o.NB.SID, o.SB.CID, o.SB.SID, o.StoragePath}).To(gomega.Equal(source.voters[node]), "unexpected database identity on %s", node)
 		}
 		verifyCNP(ctx)
 	})
@@ -265,7 +266,8 @@ func readAdoptionSource(ctx context.Context, request *operatorv1.KubeOVNInstalla
 				obs, err := db.Observe(ctx, pod, "")
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Expect(obs.Ready).To(gomega.BeTrue())
-				s.voters[pod.Spec.NodeName] = adoptionVoter{obs.NB.CID, obs.NB.SID, obs.SB.CID, obs.SB.SID, obs.StorageID}
+				gomega.Expect(obs.StoragePath).NotTo(gomega.BeEmpty())
+				s.voters[pod.Spec.NodeName] = adoptionVoter{obs.NB.CID, obs.NB.SID, obs.SB.CID, obs.SB.SID, obs.StoragePath}
 			}
 			gomega.Expect(s.voters).To(gomega.HaveLen(int(s.replicas)))
 		}
@@ -409,7 +411,7 @@ func readAdoptionPlan(ctx context.Context, current *operatorv1.KubeOVNInstallati
 		gomega.Expect(b.Member).To(gomega.Equal(centralE2ESlotName(i)))
 		voter, ok := source.voters[b.Node]
 		gomega.Expect(ok).To(gomega.BeTrue(), "unknown source Node %s", b.Node)
-		gomega.Expect(adoptionVoter{b.NBCID, b.NBSID, b.SBCID, b.SBSID, voter.storage}).To(gomega.Equal(voter))
+		gomega.Expect(adoptionVoter{b.NBCID, b.NBSID, b.SBCID, b.SBSID, path.Clean(b.StoragePath)}).To(gomega.Equal(voter))
 	}
 	return plan
 }

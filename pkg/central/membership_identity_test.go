@@ -70,7 +70,7 @@ func newRealGroupPass(t *testing.T, fixture realGroupFixture, observed ...int) *
 			Connected: true, CaughtUp: true, Members: members, Index: 5,
 		}
 		observation := model.Observation{
-			StorageID: bindings[slot].StorageID, PodUID: pod.UID,
+			StoragePath: bindings[slot].StoragePath, PodUID: pod.UID,
 			Ready: true, Endpoints: true, Clients: true, Synced: true,
 		}
 		if fixture.database == "sb" {

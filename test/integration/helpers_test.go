@@ -761,7 +761,7 @@ func requireSettledReconciliation(t *testing.T, installation *unstructured.Unstr
 	if !ok {
 		t.Fatalf("status.reconciliation.bindings[0] = %#v", bindings[0])
 	}
-	for _, key := range []string{"node", "nodeUID", "address", "storageID", "storagePath"} {
+	for _, key := range []string{"node", "nodeUID", "address", "storagePath"} {
 		if value, _ := first[key].(string); strings.TrimSpace(value) == "" {
 			t.Fatalf("status.reconciliation.bindings[0].%s is missing from %#v", key, first)
 		}

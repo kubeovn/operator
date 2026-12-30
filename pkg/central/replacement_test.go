@@ -79,7 +79,7 @@ func TestReplacementCommitsTargetWhileControllerOwnsAppliedPublication(t *testin
 	}
 	state := f.savedState()
 	target := state.Bindings[0]
-	assertTargetBinding(t, target, oldSource, "node-d", "192.0.2.99", "storage-node-d")
+	assertTargetBinding(t, target, oldSource, "node-d", "192.0.2.99")
 	for _, removed := range []removeCall{
 		{Database: "nb", CID: oldSource.NBCID, SID: oldSource.NBSID},
 		{Database: "sb", CID: oldSource.SBCID, SID: oldSource.SBSID},
@@ -306,7 +306,7 @@ func TestReplacementRetargetsProvisionalVoterAndRetiresItsIDs(t *testing.T) {
 	}
 	final := f.savedState()
 	target := final.Bindings[0]
-	if target.Node != "node-e" || target.NodeUID != "uid-node-e" || target.Address != "192.0.2.100" || target.StorageID != "storage-node-e" {
+	if target.Node != "node-e" || target.NodeUID != "uid-node-e" || target.Address != "192.0.2.100" || target.StoragePath != oldProvisional.StoragePath {
 		t.Fatalf("new target binding = %#v", target)
 	}
 	if target.NBSID == oldProvisional.NBSID || target.SBSID == oldProvisional.SBSID {
@@ -571,9 +571,9 @@ func savedMove(t *testing.T, state *model.State) moveState {
 	return move
 }
 
-func assertTargetBinding(t *testing.T, target, source model.Binding, node, address, storageID string) {
+func assertTargetBinding(t *testing.T, target, source model.Binding, node, address string) {
 	t.Helper()
-	if target.Node != node || target.NodeUID != types.UID("uid-"+node) || target.Address != address || target.StorageID != storageID {
+	if target.Node != node || target.NodeUID != types.UID("uid-"+node) || target.Address != address || target.StoragePath != source.StoragePath {
 		t.Fatalf("target placement = %#v", target)
 	}
 	if target.NBCID != source.NBCID || target.SBCID != source.SBCID {
@@ -596,7 +596,7 @@ func assertDeploymentBinding(t *testing.T, live *appsv1.Deployment, binding mode
 		t.Fatalf("Deployment node = %q, want %q", live.Spec.Template.Spec.NodeName, binding.Node)
 	}
 	env := deploymentEnvironment(t, live)
-	if env["OVN_STORAGE_ID"] != "" || env["OVN_NB_SID"] != "" || env["OVN_SB_SID"] != "" {
+	if env["OVN_NB_SID"] != "" || env["OVN_SB_SID"] != "" {
 		t.Fatalf("unexpected managed environment: %#v", env)
 	}
 	for _, v := range live.Spec.Template.Spec.Volumes {

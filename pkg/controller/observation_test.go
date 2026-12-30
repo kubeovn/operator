@@ -28,7 +28,7 @@ type installedObservationDB struct {
 
 func (db *installedObservationDB) Observe(_ context.Context, pod *corev1.Pod, _ string) (model.Observation, error) {
 	return model.Observation{
-		PodUID: pod.UID, StorageID: db.binding.StorageID,
+		PodUID: pod.UID, StoragePath: db.binding.StoragePath,
 		Ready: true, Endpoints: true, Clients: true, Synced: true,
 		NB: model.Database{
 			Connected: true, CaughtUp: true, Role: "Leader",
@@ -62,11 +62,11 @@ func TestReleaseValidationFailureReportsLiveInstalledNetwork(t *testing.T) {
 	}
 	binding := model.Binding{
 		Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.1",
-		StorageID: "disk-a", StoragePath: "/var/lib/ovn",
-		NBCID: "aaaaaaaa-0000-4000-8000-000000000000",
-		NBSID: "00000000-0000-4000-8000-000000000001",
-		SBCID: "bbbbbbbb-0000-4000-8000-000000000000",
-		SBSID: "11111111-0000-4000-8000-000000000002",
+		StoragePath: "/var/lib/ovn",
+		NBCID:       "aaaaaaaa-0000-4000-8000-000000000000",
+		NBSID:       "00000000-0000-4000-8000-000000000001",
+		SBCID:       "bbbbbbbb-0000-4000-8000-000000000000",
+		SBSID:       "11111111-0000-4000-8000-000000000002",
 	}
 	w.Config = cfg
 	w.State.Bindings = []model.Binding{binding}
@@ -151,7 +151,7 @@ func TestReportUsesUnknownWithoutIdentityEvidence(t *testing.T) {
 		Spec:       corev1.PodSpec{NodeName: "node-a"},
 	}
 	p.Observations[0] = model.Observation{
-		PodUID: "pod-a", StorageID: "other-disk",
+		PodUID: "pod-a", StoragePath: "/other/ovn",
 		NB: model.Database{Connected: true, CID: p.Bindings[0].NBCID, SID: p.Bindings[0].NBSID, Role: "Leader"},
 		SB: model.Database{Connected: true, CID: p.Bindings[0].SBCID, SID: p.Bindings[0].SBSID, Role: "Leader"},
 	}
@@ -159,7 +159,7 @@ func TestReportUsesUnknownWithoutIdentityEvidence(t *testing.T) {
 	checkCondition(t, p.Status, "CentralTopologyConsistent", "False", "CentralIdentityMismatch")
 	checkCondition(t, p.Status, "Degraded", "True", "UnsupportedReleaseProfile")
 	message := conditionMessage(p.Status, "Degraded")
-	if !strings.Contains(message, "Live Central placement, storage or database identity differs") {
+	if !strings.Contains(message, "Live Central placement, hostPath or database identity differs") {
 		t.Fatalf("conflicting identity was not included in Degraded message: %q", message)
 	}
 
@@ -179,7 +179,6 @@ func TestReportQuorumLossAndNativeRecovery(t *testing.T) {
 		b := template
 		b.Node, b.Address = name, fmt.Sprintf("192.0.2.%d", i+1)
 		b.NodeUID = types.UID("node-" + name)
-		b.StorageID = "disk-" + name
 		b.NBSID = "10000000-0000-4000-8000-00000000000" + name
 		b.SBSID = "20000000-0000-4000-8000-00000000000" + name
 		pod := &corev1.Pod{
@@ -367,7 +366,7 @@ func managedNetworkWrite(obj client.Object) bool {
 
 func statusOnlyPass() *model.Pass {
 	binding := model.Binding{
-		Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.1", StorageID: "disk-a",
+		Node: "node-a", NodeUID: "node-a-uid", Address: "192.0.2.1", StoragePath: "/etc/origin/ovn",
 		NBCID: "aaaaaaaa-0000-4000-8000-000000000000",
 		NBSID: "00000000-0000-4000-8000-000000000001",
 		SBCID: "bbbbbbbb-0000-4000-8000-000000000000",

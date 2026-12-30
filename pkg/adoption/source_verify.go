@@ -216,7 +216,7 @@ func verifyImportedBindings(recorded, imported []model.Binding) error {
 		old, next := recorded[i], imported[i]
 		slot := model.SlotName(i)
 		if old.Node != next.Node || old.NodeUID != next.NodeUID || old.Address != next.Address ||
-			old.StoragePath != next.StoragePath || !slices.Equal(old.StartupIPs, next.StartupIPs) || old.Mode != next.Mode {
+			!old.MatchesStoragePath(next.StoragePath) || !slices.Equal(old.StartupIPs, next.StartupIPs) || old.Mode != next.Mode {
 			return fmt.Errorf("central placement for %s changed since verified import", slot)
 		}
 		if next.NBCID != "" && !strings.EqualFold(old.NBCID, next.NBCID) {
@@ -230,9 +230,6 @@ func verifyImportedBindings(recorded, imported []model.Binding) error {
 		}
 		if next.SBSID != "" && !strings.EqualFold(old.SBSID, next.SBSID) {
 			return fmt.Errorf("southbound server ID for %s changed since verified import", slot)
-		}
-		if next.StorageID != "" && old.StorageID != next.StorageID {
-			return fmt.Errorf("storage identity for %s changed since verified import", slot)
 		}
 	}
 	return nil

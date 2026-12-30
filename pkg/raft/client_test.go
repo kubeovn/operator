@@ -41,8 +41,6 @@ func successfulObserveExecutor(t *testing.T) *scriptedExecutor {
 		switch call.command[0] {
 		case "ovn-appctl":
 			return observeAppctlOutput(call)
-		case "/bin/sh":
-			return "storage_id=fs-uuid:/etc/origin/ovn\nclean=true\nidle=true\n", "", nil
 		case "ovn-nbctl", "ovn-sbctl":
 			return "_uuid : 00000000-0000-0000-0000-000000000000\n", "", nil
 		default:
@@ -69,7 +67,9 @@ func observeAppctlOutput(call execCall) (string, string, error) {
 }
 
 func TestObserveReportsDatabaseStorageAndServiceClients(t *testing.T) {
-	pod := centralPod("ovn-central1", corev1.EnvVar{Name: "OVN_STORAGE_ID", Value: "fs-uuid:/etc/origin/ovn"})
+	pod := centralPod("ovn-central1")
+	pod.Spec.Volumes[0].HostPath.Path = "/srv/databases"
+	pod.Spec.Containers[0].VolumeMounts[0].SubPath = "ovn"
 	exec := successfulObserveExecutor(t)
 	client := newDatabaseClient(nil, exec)
 
@@ -86,8 +86,8 @@ func TestObserveReportsDatabaseStorageAndServiceClients(t *testing.T) {
 	if !observation.NB.Connected || !observation.NB.CaughtUp || !observation.SB.Connected || !observation.SB.CaughtUp {
 		t.Fatalf("database health flags = NB:%#v SB:%#v", observation.NB, observation.SB)
 	}
-	if observation.StorageID != "fs-uuid:/etc/origin/ovn" || observation.PodUID != pod.UID {
-		t.Fatalf("storage/pod identity = %q/%q", observation.StorageID, observation.PodUID)
+	if observation.StoragePath != "/srv/databases/ovn" || observation.PodUID != pod.UID {
+		t.Fatalf("storage path/Pod UID = %q/%q", observation.StoragePath, observation.PodUID)
 	}
 	if !observation.Clients || !observation.Synced || !observation.Ready {
 		t.Fatalf("client/sync/ready = %t/%t/%t", observation.Clients, observation.Synced, observation.Ready)
@@ -101,11 +101,6 @@ func TestObserveReportsDatabaseStorageAndServiceClients(t *testing.T) {
 	for _, call := range exec.calls {
 		if call.command[0] == "ovn-appctl" {
 			appctl[commandAction(call.command)+":"+call.command[4]] = call.command
-		}
-		if call.command[0] == "/bin/sh" {
-			if !slices.Equal(call.command[4:], []string{centralStorageMountPath, "/etc/origin/ovn", ""}) {
-				t.Fatalf("storage inspection arguments = %v", call.command)
-			}
 		}
 		if call.command[0] == "ovn-nbctl" {
 			nbctl = call.command
@@ -295,7 +290,7 @@ func TestObserveUsesSSLAndIPv6MemberServiceEndpoint(t *testing.T) {
 	}
 }
 
-func TestObserveRejectsInvalidPodAndStorageIdentity(t *testing.T) {
+func TestObserveRejectsInvalidPodAndStorageMount(t *testing.T) {
 	client := newDatabaseClient(nil, successfulObserveExecutor(t))
 	if _, err := client.Observe(context.Background(), nil, "10.96.0.11"); err == nil || !strings.Contains(err.Error(), "missing Central Pod") {
 		t.Fatalf("nil Pod error = %v", err)
@@ -311,9 +306,10 @@ func TestObserveRejectsInvalidPodAndStorageIdentity(t *testing.T) {
 		t.Fatalf("empty Pod error = %v", err)
 	}
 
-	mismatch := centralPod("ovn-central1", corev1.EnvVar{Name: "OVN_STORAGE_ID", Value: "another-disk:/etc/origin/ovn"})
-	if _, err := client.Observe(context.Background(), mismatch, "10.96.0.11"); err == nil || !strings.Contains(err.Error(), "does not match mounted storage") {
-		t.Fatalf("storage mismatch error = %v", err)
+	invalidSubPath := centralPod("ovn-central1")
+	invalidSubPath.Spec.Containers[0].VolumeMounts[0].SubPath = "../other"
+	if _, err := client.Observe(t.Context(), invalidSubPath, "10.96.0.11"); err == nil || !strings.Contains(err.Error(), "invalid volume subPath") {
+		t.Fatalf("invalid subPath error = %v", err)
 	}
 	withoutMount := centralPod("ovn-central1")
 	withoutMount.Spec.Containers[0].VolumeMounts = nil
@@ -327,63 +323,21 @@ func TestObserveRejectsInvalidPodAndStorageIdentity(t *testing.T) {
 	}
 }
 
-func TestObservePropagatesCommandAndParseFailures(t *testing.T) {
+func TestObservePropagatesCommandFailures(t *testing.T) {
 	sentinel := errors.New("exec failed")
-	cases := []struct {
-		name    string
-		handle  func(call execCall) (string, string, error)
-		wantErr bool
-	}{
-		{
-			name: "nb cluster status command",
-			handle: func(call execCall) (string, string, error) {
-				if commandAction(call.command) == "cluster/status" && call.command[4] == nbDatabaseName {
-					return "", "status unavailable", sentinel
-				}
-				return successfulObserveExecutor(t).handle(call)
-			},
-			wantErr: true,
-		},
-		{
-			name: "nb storage status command",
-			handle: func(call execCall) (string, string, error) {
-				if commandAction(call.command) == "ovsdb-server/get-db-storage-status" && call.command[4] == nbDatabaseName {
+	for _, action := range []string{"cluster/status", "ovsdb-server/get-db-storage-status"} {
+		t.Run(action, func(t *testing.T) {
+			exec := successfulObserveExecutor(t)
+			base := exec.handle
+			exec.handle = func(call execCall) (string, string, error) {
+				if commandAction(call.command) == action && call.command[4] == nbDatabaseName {
 					return "", "", sentinel
 				}
-				return successfulObserveExecutor(t).handle(call)
-			},
-			wantErr: true,
-		},
-		{
-			name: "incomplete storage inspection",
-			handle: func(call execCall) (string, string, error) {
-				if call.command[0] == "/bin/sh" {
-					return "storage_id=fs-uuid:/etc/ovn\nclean=true\n", "", nil
-				}
-				return successfulObserveExecutor(t).handle(call)
-			},
-			wantErr: true,
-		},
-		{
-			name: "storage inspection command",
-			handle: func(call execCall) (string, string, error) {
-				if call.command[0] == "/bin/sh" {
-					return "", "inspection failed", sentinel
-				}
-				return successfulObserveExecutor(t).handle(call)
-			},
-			wantErr: true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			client := newDatabaseClient(nil, &scriptedExecutor{handle: tc.handle})
-			_, err := client.Observe(context.Background(), centralPod("ovn-central1"), "10.96.0.11")
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Observe() error = %v, wantErr=%t", err, tc.wantErr)
+				return base(call)
 			}
-			if tc.wantErr && !errors.Is(err, sentinel) && !strings.Contains(err.Error(), "parse") && !strings.Contains(err.Error(), "incomplete") {
-				t.Fatalf("error %v does not preserve the cause", err)
+			_, err := newDatabaseClient(nil, exec).Observe(t.Context(), centralPod("ovn-central1"), "10.96.0.11")
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("Observe() error = %v, want wrapped exec failure", err)
 			}
 		})
 	}

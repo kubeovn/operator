@@ -64,7 +64,7 @@ func helmAdoptionFixture(t *testing.T) *Reconciler {
 	}).Build()
 	r := New(c, contractBundle(), nil)
 	r.db = &installedObservationDB{binding: model.Binding{
-		Node: "node-a", Address: "192.0.2.10", StorageID: "source-disk", StoragePath: "/etc/origin/ovn",
+		Node: "node-a", Address: "192.0.2.10", StoragePath: "/etc/origin/ovn",
 		NBCID: "aaaaaaaa-0000-4000-8000-000000000000", NBSID: "00000000-0000-4000-8000-000000000001",
 		SBCID: "bbbbbbbb-0000-4000-8000-000000000000", SBSID: "11111111-0000-4000-8000-000000000002",
 	}}

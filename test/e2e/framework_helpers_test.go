@@ -100,8 +100,8 @@ func TestReconciliationReadyRequiresAuthoritativeState(t *testing.T) {
 	in.Status.Central = &operatorv1.CentralStatus{TopologyRevision: ptr.To[int64](2)}
 	binding := frameworkBindingStatus{
 		Node: "node-1", NodeUID: "node-uid", Address: "192.0.2.1",
-		StorageID: "storage-id", StoragePath: "/etc/origin/ovn",
-		NBCID: "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid",
+		StoragePath: "/etc/origin/ovn",
+		NBCID:       "nb-cid", NBSID: "nb-sid", SBCID: "sb-cid", SBSID: "sb-sid",
 	}
 	recon := &frameworkReconciliation{
 		InstallationUID: string(in.UID),
@@ -149,6 +149,9 @@ func TestReconciliationReadyRequiresAuthoritativeState(t *testing.T) {
 		},
 		"topology mismatch": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
 			r.Bindings[0].Node = "node-2"
+		},
+		"storage path mismatch": func(_ *operatorv1.KubeOVNInstallation, r *frameworkReconciliation) {
+			r.Bindings[0].StoragePath = "/var/lib/ovn"
 		},
 		"revision mismatch": func(i *operatorv1.KubeOVNInstallation, _ *frameworkReconciliation) {
 			i.Status.AppliedRevision = ptr.To[int64](2)

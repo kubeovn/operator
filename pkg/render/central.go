@@ -95,10 +95,6 @@ func validateCentralStartup(in model.RenderInput, slot int) error {
 			return errors.New("missing persisted NB or SB identity")
 		}
 	}
-	// Health evaluation renders join targets before the bootstrap inspection.
-	if b.StorageID == "" && b.Mode != "join" {
-		return errors.New("missing Central storage identity")
-	}
 	if _, err := centralAddresses("OVN_DB_IPS", in.ServiceIPs, count, slot); err != nil {
 		return err
 	}

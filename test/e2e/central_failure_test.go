@@ -84,9 +84,10 @@ var _ = ginkgo.DescribeTable("Central worker outages", ginkgo.Serial, ginkgo.Lab
 		}
 		ready := waitReady(ctx)
 		gomega.Expect(ready.Generation).To(gomega.Equal(before.Generation))
+		gomega.Expect(ready.Status.Reconciliation.Applied.Bindings).To(gomega.Equal(before.Status.Reconciliation.Applied.Bindings))
 		networkCheckFresh(ctx, ready, slots[leader].Pod.Spec.NodeName)
 	},
-	ginkgo.Entry("re-elects a leader and retains storage and voter identities after a worker restart", 1),
+	ginkgo.Entry("re-elects a leader and preserves the database path and voter identities after a worker restart", 1),
 	ginkgo.Entry("reports quorum loss without replacing voters and observes recovery on the same workers", 2),
 )
 

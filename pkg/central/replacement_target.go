@@ -17,7 +17,6 @@ type replacementTarget struct {
 	Node        string
 	NodeUID     string
 	Address     string
-	StorageID   string
 	StoragePath string
 }
 
@@ -77,14 +76,14 @@ func validateReplacementTarget(ctx context.Context, p *model.Pass, slot int, nod
 	if err != nil {
 		return replacementTarget{}, nil, err
 	}
-	if host.StorageID == "" || !host.Clean || !host.Idle {
+	if !host.Clean || !host.Idle {
 		result := pendingResult(reasonReplacementBlocked,
-			fmt.Sprintf("storage on target Node %s must be clean, idle and have a stable identity", nodeName))
+			fmt.Sprintf("storage on target Node %s must be clean and idle", nodeName))
 		return replacementTarget{}, &result, nil
 	}
 	return replacementTarget{
 		Node: node.Name, NodeUID: string(node.UID), Address: address,
-		StorageID: host.StorageID, StoragePath: path,
+		StoragePath: path,
 	}, nil, nil
 }
 
@@ -131,14 +130,13 @@ func reconcileRemovalTarget(ctx context.Context, p *model.Pass, move moveState, 
 		result, err := restoreSourceAndCancel(ctx, p, move, "member target returned to the committed Node")
 		return move, &result, err
 	}
-	if move.TargetNode == view.Node && move.TargetAddress != "" && move.TargetStorageID != "" {
+	if move.TargetNode == view.Node && move.TargetAddress != "" && move.TargetStoragePath != "" {
 		return move, nil, nil
 	}
 	move.TargetNode = view.Node
 	move.TargetGeneration = view.Generation
 	move.TargetNodeUID = ""
 	move.TargetAddress = ""
-	move.TargetStorageID = ""
 	move.TargetStoragePath = ""
 	target, blocked, err := validateReplacementTarget(ctx, p, move.Slot, view.Node)
 	if err != nil {
@@ -332,8 +330,8 @@ func joinBinding(p *model.Pass, slot int, target replacementTarget, source model
 	}
 	return model.Binding{
 		Node: target.Node, NodeUID: types.UID(target.NodeUID), Address: target.Address,
-		StorageID: target.StorageID, StoragePath: target.StoragePath,
-		NBCID: source.NBCID, SBCID: source.SBCID,
+		StoragePath: target.StoragePath,
+		NBCID:       source.NBCID, SBCID: source.SBCID,
 		StartupIPs: addresses, Mode: "join",
 	}
 }
@@ -344,7 +342,7 @@ func replacementBindingProblem(p *model.Pass, move moveState, binding model.Bind
 		return err.Error()
 	}
 	if binding.Node != move.TargetNode || binding.NodeUID != types.UID(move.TargetNodeUID) ||
-		!sameAddress(binding.Address, move.TargetAddress) || !sameStorageID(binding.StorageID, move.TargetStorageID) {
+		!sameAddress(binding.Address, move.TargetAddress) || !binding.MatchesStoragePath(move.TargetStoragePath) {
 		return "working replacement binding does not match the recorded target"
 	}
 	if !sameUUID(binding.NBCID, source.NBCID) || !sameUUID(binding.SBCID, source.SBCID) {
@@ -476,7 +474,7 @@ func targetEndpointsReady(p *model.Pass, slot int, binding model.Binding) bool {
 // supersede it only if the old destination is still empty and each retained
 // voter confirms there is no provisional voter in either database.
 func resumeUnstartedJoin(ctx context.Context, p *model.Pass, move moveState, b model.Binding, view memberView) (model.Result, error) {
-	if _, err := checkFreshStorage(ctx, p, b); err != nil {
+	if err := checkFreshStorage(ctx, p, b); err != nil {
 		return recoveryResult(err.Error()), nil
 	}
 	allowed := withoutSlot(len(p.State.Bindings), move.Slot)
@@ -528,7 +526,7 @@ func beginRetarget(ctx context.Context, p *model.Pass, move *moveState, view mem
 	}
 	move.Retarget = map[string]any{
 		"targetNode": target.Node, "targetNodeUid": target.NodeUID,
-		"targetAddress": target.Address, "targetStorageId": target.StorageID,
+		"targetAddress":     target.Address,
 		"targetStoragePath": target.StoragePath, "targetGeneration": view.Generation,
 		"nbPhase": raftPhasePending, "sbPhase": raftPhasePending,
 		"nbSid": current.NBSID, "sbSid": current.SBSID,
@@ -562,7 +560,6 @@ func continueRetarget(ctx context.Context, p *model.Pass, move *moveState, view 
 		retarget["targetNode"] = target.Node
 		retarget["targetNodeUid"] = target.NodeUID
 		retarget["targetAddress"] = target.Address
-		retarget["targetStorageId"] = target.StorageID
 		retarget["targetStoragePath"] = target.StoragePath
 		retarget["targetGeneration"] = view.Generation
 		move.Retarget = retarget
@@ -587,10 +584,6 @@ func continueRetarget(ctx context.Context, p *model.Pass, move *moveState, view 
 	host, err := inspectBindingHost(ctx, p, current)
 	if err != nil {
 		return true, nil, err
-	}
-	if !sameStorageID(host.StorageID, current.StorageID) {
-		result := recoveryResult("superseded target storage identity changed")
-		return true, &result, nil
 	}
 	if !host.Idle {
 		result := pendingResult(reasonReplacementPending,

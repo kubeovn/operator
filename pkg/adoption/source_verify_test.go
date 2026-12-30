@@ -60,6 +60,13 @@ func TestPrepareRejectsHelmSourceDriftBeforeTakeover(t *testing.T) {
 			},
 		},
 		{
+			name: "source host path",
+			want: "central placement",
+			mutate: func(_ *testing.T, source *helmimport.Source) {
+				source.Bindings[1].StoragePath = "/var/lib/other-ovn"
+			},
+		},
+		{
 			name: "Helm ownership",
 			want: "no longer owned exclusively",
 			mutateLive: func(t *testing.T, f *adoptionFixture) {
@@ -322,10 +329,17 @@ func TestPrepareRejectsLiveSourceDatabaseIdentityDrift(t *testing.T) {
 			},
 		},
 		{
-			name: "storage identity",
-			want: "storage ID",
+			name: "changed storage path",
+			want: "storage path",
 			mutate: func(observation *model.Observation) {
-				observation.StorageID = "changed-host-storage"
+				observation.StoragePath = "/var/lib/other-ovn"
+			},
+		},
+		{
+			name: "missing storage path",
+			want: "storage path",
+			mutate: func(observation *model.Observation) {
+				observation.StoragePath = ""
 			},
 		},
 	} {
@@ -388,7 +402,6 @@ func clearSourceBindingIdentities(source *helmimport.Source) {
 		binding.NBSID = ""
 		binding.SBCID = ""
 		binding.SBSID = ""
-		binding.StorageID = ""
 	}
 }
 

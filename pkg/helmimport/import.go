@@ -29,8 +29,9 @@ import (
 
 // Source contains only verified inputs. Namespace is the workload namespace,
 // Version is the component version, and Revision is the Helm revision.
-// ImageDigest stays empty when no single registry digest represents the source. Bindings follow NODE_IPS,
-// with database and disk identities intentionally left for DB.Observe.
+// ImageDigest stays empty when no single registry digest represents the source.
+// Bindings follow NODE_IPS and record the database host path. Adoption uses
+// DB.Observe to verify the live mount and database identities.
 type Source struct {
 	Config                                map[string]any
 	Namespace, Hash, Version, ImageDigest string

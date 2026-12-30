@@ -82,7 +82,7 @@ spec:
                   minLength: 1
                   maxLength: 253
                   pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
-                  description: Desired Kubernetes Node name. The Operator resolves and checks the Node UID, address and database storage before moving a member.
+                  description: Desired Kubernetes Node name. The Operator resolves and checks the Node UID, address and database path before moving a member.
             status:
               type: object
               description: Committed placement, observed workload and voter health, and progress toward the desired placement. replacementCheckpoint persists slot-specific replacement move details before Installation status.reconciliation.moveRef references their digest; cross-resource updates are not atomic.
@@ -120,7 +120,7 @@ spec:
                   description: Committed host IPv4 or IPv6 address of this Raft voter. The slot Service has a separate ClusterIP.
                 storage:
                   type: object
-                  description: Host storage at the committed placement. The startup check also verifies the underlying disk identity.
+                  description: Host storage type and path at the committed placement.
                   required: [type, path]
                   properties:
                     type:
@@ -269,9 +269,6 @@ spec:
                             targetAddress:
                               type: string
                               description: 'Unbracketed host IPv4 or IPv6 address of the replacement voter, for example 192.0.2.10 or fd00:96::10.'
-                            targetStorageId:
-                              type: string
-                              description: Stable storage identity of the replacement target host.
                             targetStoragePath:
                               type: string
                               description: Host path of the replacement target database files.
@@ -298,9 +295,6 @@ spec:
                                 targetAddress:
                                   type: string
                                   description: 'Unbracketed host IPv4 or IPv6 address of the pending retarget voter, for example 192.0.2.10 or fd00:96::10.'
-                                targetStorageId:
-                                  type: string
-                                  description: Storage identity of the pending retarget host.
                                 targetStoragePath:
                                   type: string
                                   description: Host storage path of the pending retarget member.

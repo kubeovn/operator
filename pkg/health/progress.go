@@ -267,7 +267,7 @@ func centralObservationSignature(p *model.Pass) []any {
 			"sbConnected": observation.SB.Connected,
 			"sbCaughtUp":  observation.SB.CaughtUp,
 			"sbRole":      normalizeRole(observation.SB.Role),
-			"storageId":   observation.StorageID,
+			"storagePath": observation.StoragePath,
 			"clients":     observation.Clients,
 			"synced":      observation.Synced,
 		})
