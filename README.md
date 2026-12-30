@@ -118,9 +118,11 @@ formatting, lint, unit tests, the Helm Chart and Kind fixtures, and runs
 the API and controller integration tests in envtest. Native Linux amd64
 and arm64 runners each build and start the Operator image. Download either
 image artifact and run `docker load -i operator.tar` to use it locally.
-The three-node Kind job loads the amd64 artifact and tests installation,
-readiness, admission and Pod traffic against the branch's Kube-OVN version.
-CI saves JUnit reports and publishes no images to a registry.
+The [full Kind matrix](test/e2e/README.md#github-actions) runs every Ginkgo
+case on amd64. Each lifecycle gets a fresh cluster and the same Operator
+artifact. The final check compares the JUnit results with the discovered
+test names and fails if any case lacks a passing result. CI publishes no
+images to a registry.
 
 Prerequisites for the local gates are Go `1.27.5`, Helm for the Chart fixture and lint, Docker for image builds, and `golangci-lint` for `make lint`. OLM bundle generation and validation additionally require `operator-sdk` `1.42.3`. Chart users need no OLM or SDK. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Integration tests require etcd, kube-apiserver, and kubectl from envtest. End-to-end targets require Kubernetes `1.30` or later.
 

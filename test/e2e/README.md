@@ -2,6 +2,36 @@
 
 These Ginkgo v2 suites exercise the installed Operator through Kubernetes APIs. They check the Installation and Member status, including the authoritative `status.reconciliation` record and `replacementCheckpoint`, against workloads, Service endpoints and live Pod traffic. Adoption previews are sanitized structured status, not ConfigMaps or `plan.json`. Admission checks use the native ValidatingAdmissionPolicy objects and identically named bindings and CRD CEL rules; there is no admission webhook server in the test fixture. See the [scenario matrix](scenarios.md) for the separate fixtures and failure cases. A passing run covers only its fixture and build and does not claim that every scenario is tested. These Kind fixtures use the Helm management plane. OLM Classic is an independent management-plane alternative with the same Operator image, equivalent CRDs and guard semantics, and five native policy and binding pairs. Installer RBAC scope differs, including OLM AllNamespaces namespaced event permissions. See the [OLM guide](../../docs/olm.md) for the standalone OLM administrator procedure.
 
+## GitHub Actions
+
+The [CI workflow](../../.github/workflows/ci.yaml) runs the full IPv4 matrix on
+each configured push, pull request and manual dispatch. Each flow runs on a
+separate amd64 runner with a fresh Kind cluster. A failure leaves the other
+flows running. Each cluster runs its suites serially.
+
+| Category | Kind flows | Main checks |
+| --- | --- | --- |
+| Bootstrap | `management`, `chart`, `placement`, `install` | Management without a network, blocked requests, Helm bootstrap, node selection, admission, readiness and Pod traffic |
+| Reconciliation | `reconcile`, `rollout`, `tls` | Configuration changes, pause, drift, Subnet preservation, DaemonSet recovery and certificates |
+| Central | `central`, `single`, `replace` | In-place restart, resource repair, standalone placement and voter replacement |
+| Helm adoption | `adopt`, `adopt-edit`, `adopt-failure` | Import, revised preview, staged transfer and withdrawal |
+| Lifecycle | `upgrade`, `uninstall` | Forward upgrade, downgrade rejection, deletion protection and cleanup |
+
+The [matrix](../../hack/e2e/ci.py) selects flows from the [Kind runner](../../hack/e2e/kind.py).
+The build job compiles the test binary once and collects test names with a
+Ginkgo dry run. Each flow uploads `kind-junit-<flow>`. The final job checks
+every expected suite report and counts distinct passing test names across
+clusters. Filtered cases and dry runs contribute no passes. A repeated
+installation case counts once. Use the job summary to locate missing cases.
+
+Adoption uses the official `kubeovn/kube-ovn` chart at `minimumAdoptVersion`
+with [Kind values](../../hack/e2e/adopt-values.yaml). The upgrade flow builds
+a [test-only source Operator](../../hack/e2e/upgrade_source.py) in a temporary
+directory. It runs the first `upgradeFrom` release using the v1.17 single-container
+Central entrypoint and compatible controller flags. The target is the regular
+amd64 CI artifact. Both releases use the corresponding official Kube-OVN
+images. Review the fixture when changing the source release family.
+
 ## Run on Kind
 
 Run from the repository root on a Linux Docker host with Kind, kubectl, Helm, Python 3, Make and Go. Kubernetes `1.30` or later is required; the default Kind node image is `kindest/node:v1.34.3`. The host must support privileged Kind nodes and the OVS kernel datapath for network tests. The runner uses a private kubeconfig and creates a cluster with kube-proxy enabled and the default CNI disabled. It waits for Node registration before installing the Operator. Nodes can remain NotReady until Kube-OVN starts.

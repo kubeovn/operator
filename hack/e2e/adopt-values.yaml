@@ -1,0 +1,6 @@
+# The upstream chart discovers Central addresses from the Kind node labels.
+networking:
+  IFACE: eth0
+ipv4:
+  PINGER_EXTERNAL_ADDRESS: ""
+  PINGER_EXTERNAL_DOMAIN: ""
