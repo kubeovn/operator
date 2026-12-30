@@ -1,5 +1,5 @@
 {
-  "operatorVersion": "v0.1.0",
+  "operatorVersion": "v1.18.0",
   "version": "v1.18.0",
   "architectures": ["amd64", "arm64"],
   "upgradeFrom": ["v1.17.5"],

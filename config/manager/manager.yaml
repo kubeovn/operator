@@ -53,7 +53,7 @@ spec:
           operator: Exists
       containers:
         - name: operator
-          image: "docker.io/kubeovn/operator:v0.1.0"
+          image: "docker.io/kubeovn/operator:v1.18.0"
           imagePullPolicy: IfNotPresent
           args:
             - --namespace=$(POD_NAMESPACE)

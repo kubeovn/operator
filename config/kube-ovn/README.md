@@ -81,7 +81,7 @@ Run from the repository root.
 
 ```sh
 make verify-release
-make image VERSION=v0.1.0 IMAGE=registry.example.com/kubeovn/operator TAG=v0.1.0
+make image VERSION=v1.18.0 IMAGE=registry.example.com/kubeovn/operator TAG=v1.18.0
 ```
 
 `make check` and `make image` both run `make verify-release`. It checks the

@@ -152,7 +152,7 @@ pushes to `kubeovn/operator` publish to `docker.io/kubeovn/operator`.
 |---|---|
 | `main` branch | Full commit SHA. The current branch head also updates `dev-latest`. |
 | `release-*` branch | Full commit SHA. The current branch head also updates the tag matching the branch name. |
-| Git tag such as `v0.1.0` | The Git tag must match `operatorVersion` in the release manifest. The separate `version` field selects Kube-OVN. |
+| Git tag such as `v1.18.0` | The Git tag must match `operatorVersion` in the release manifest. The separate `version` field selects Kube-OVN. |
 
 Set the Actions secrets `DOCKER_USERNAME` and `DOCKER_PASSWORD` to a Docker Hub
 username and an access token with write access to the repository. Use a published
@@ -168,7 +168,7 @@ To build a local image, run the following commands.
 
 ```sh
 make verify-release
-make image VERSION=v0.1.0 IMAGE=registry.example.com/kubeovn/operator TAG=v0.1.0
+make image VERSION=v1.18.0 IMAGE=registry.example.com/kubeovn/operator TAG=v1.18.0
 ```
 
 ## Install the management plane
@@ -499,7 +499,7 @@ There is no automatic rollback. The Operator repairs supported drift only after 
 
 ## OLM packaging
 
-OLM Classic is a standalone management-plane alternative. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Both alternatives use the same Operator image. The Operator command entrypoint is `cmd/main.go`, built from `./cmd`. The OLM package is `kube-ovn-operator` on the stable channel, version `0.1.0`, default namespace `kube-ovn-operator`, ServiceAccount `kube-ovn-operator`, with `minKubeVersion` `1.30.0`. No `KubeOVNInstallation` instance ships alongside the CSV.
+OLM Classic is a standalone management-plane alternative. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Both alternatives use the same Operator image. The Operator command entrypoint is `cmd/main.go`, built from `./cmd`. The OLM package is `kube-ovn-operator` on the stable channel, version `1.18.0`, default namespace `kube-ovn-operator`, ServiceAccount `kube-ovn-operator`, with `minKubeVersion` `1.30.0`. No `KubeOVNInstallation` instance ships alongside the CSV.
 
 SDK release inputs live under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`. `make bundle` builds the OLM bundle from these inputs with `operator-sdk` `1.42.3`. `make bundle-validate` validates the bundle. `make bundle-build` builds the bundle image. The generated OLM `bundle/` is independent of the component release manifest `config/kube-ovn/release.json`. The bundle contains the two management CRDs, RBAC, the single-replica Operator Deployment and CSV metadata. It uses the same host networking, rolling update limits, node selector and tolerations as Helm. It contains no operand CRDs, singleton CR instance, ConfigMap, admission webhook or TLS material, or init resources.
 

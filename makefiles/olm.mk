@@ -2,7 +2,7 @@
 # downloaded by these targets.
 OPERATOR_SDK ?= operator-sdk
 OPERATOR_SDK_VERSION := 1.42.3
-BUNDLE_VERSION ?= 0.1.0
+BUNDLE_VERSION ?= 1.18.0
 BUNDLE_IMG ?= $(IMAGE)-bundle:v$(BUNDLE_VERSION)
 BUNDLE_DIR ?= bundle
 OLM_NAMESPACE ?= kube-ovn-operator

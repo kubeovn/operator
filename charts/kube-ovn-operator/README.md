@@ -25,6 +25,8 @@ helm install kube-ovn-operator ./charts/kube-ovn-operator \
   --create-namespace
 ```
 
+The release Chart defaults to the image tag in `appVersion`. For a build from `main`, pass `--set-string operator.image.tag=<full-commit-sha>` or use `dev-latest` to follow the latest successful build. A push to `main` publishes both tags. A release tag requires a separate Git tag push.
+
 The Operator Deployment and `KubeOVNInstallation/cluster` can be created in parallel. No Pod readiness or leader election is required before submitting a valid Installation. The API server stores the CR while the manager is Pending and status can be absent until startup. After leader election and cache sync, the initial reconcile processes the same UID without resubmission.
 
 On fresh installs the standard post-install hook runs after ordinary resource submission, not after Pod readiness. If chosen, `--wait` (or implicit readiness waiting such as Helm 3 `--atomic` or Helm 4 `--rollback-on-failure`) delays the post-install hook until Deployment readiness. Upgrades may keep `--wait`.

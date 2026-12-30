@@ -275,7 +275,7 @@ kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings
 kubectl get validatingwebhookconfigurations
 ```
 
-For the initial `0.1.0` release, when healthy expect CSV `kube-ovn-operator.v0.1.0` in `Succeeded`, a ready Deployment, both CRDs `Established`, the five policy/binding pairs present, and no Operator-owned `ValidatingWebhookConfiguration` (unrelated cluster webhooks may exist). The bundle does not create an Installation or Member instance (an explicitly submitted Installation may already exist) and creates no Operator runtime-state ConfigMap; OLM may have its own unpacked bundle ConfigMap. On an update, preserve existing CRs, operand CRDs/workloads and network state while checking the new CSV and Deployment.
+For the initial `1.18.0` release, when healthy expect CSV `kube-ovn-operator.v1.18.0` in `Succeeded`, a ready Deployment, both CRDs `Established`, the five policy/binding pairs present, and no Operator-owned `ValidatingWebhookConfiguration` (unrelated cluster webhooks may exist). The bundle does not create an Installation or Member instance (an explicitly submitted Installation may already exist) and creates no Operator runtime-state ConfigMap; OLM may have its own unpacked bundle ConfigMap. On an update, preserve existing CRs, operand CRDs/workloads and network state while checking the new CSV and Deployment.
 
 ## Upgrade
 
@@ -378,11 +378,11 @@ Selective removal leaves the two management CRDs, the five VAP/B pairs, operand 
 | Property | Value |
 |---|---|
 | Package / channel | `kube-ovn-operator` / `stable` (default `stable`) |
-| Version / minimum Kubernetes | `0.1.0` / `1.30.0` |
+| Version / minimum Kubernetes | `1.18.0` / `1.30.0` |
 | Install mode | `AllNamespaces` only |
 | Default namespace / ServiceAccount | `kube-ovn-operator` / `kube-ovn-operator` |
 | Operator SDK | `1.42.3` |
-| Default Operator image | `docker.io/kubeovn/operator:v0.1.0` (override at bundle build) |
+| Default Operator image | `docker.io/kubeovn/operator:v1.18.0` (override at bundle build) |
 
 The OLM inputs are `config/manager` (manager Deployment/specs), `config/rbac`, `config/crd/bases` (the two management CRDs), `config/manifests/bases` (CSV base), `config/samples`, `config/scorecard` and standalone `config/olm/prerequisites.yaml`. The generated `bundle/` is a `registry+v1` bundle whose manifests contain the CSV, two management CRDs and metadata; they contain no operand CRDs, Installation/Member instance, Operator runtime-state ConfigMap, Operator admission webhook/TLS or VAP/B objects. OLM may create its own unpacked bundle ConfigMap at install time, and operand ConfigMaps are created by the Operator only after a primary network is reconciled. OLM bundle generation, validation, catalog publication and custom prerequisite rendering do not read `charts/`, do not require Helm, and must work in a checkout without `charts/`.
 
@@ -391,9 +391,9 @@ The OLM inputs are `config/manager` (manager Deployment/specs), `config/rbac`, `
 Tooling is not downloaded by Make targets. The SDK CLI is for publishing and optional testing only: place `operator-sdk` `1.42.3` on `PATH` for bundle generation/validation. Build and push the runtime image and bundle image to a registry the cluster can pull:
 
 ```sh
-export BUNDLE_VERSION=0.1.0
+export BUNDLE_VERSION=1.18.0
 export IMAGE=registry.example.com/kubeovn/operator
-export TAG=v0.1.0
+export TAG=v1.18.0
 export VERSION="$TAG"
 export BUNDLE_IMG="${IMAGE}-bundle:v${BUNDLE_VERSION}"
 

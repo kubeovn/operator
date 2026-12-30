@@ -77,12 +77,12 @@ metadata:
       ]
     capabilities: Basic Install
     categories: Networking
-    containerImage: docker.io/kubeovn/operator:v0.1.0
+    containerImage: docker.io/kubeovn/operator:v1.18.0
     description: Manages the primary Kube-OVN network on Kubernetes.
     operatorframework.io/suggested-namespace: kube-ovn-operator
     operators.operatorframework.io/builder: operator-sdk-v1.42.3
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
-  name: kube-ovn-operator.v0.1.0
+  name: kube-ovn-operator.v1.18.0
 spec:
   apiservicedefinitions: {}
   customresourcedefinitions:
@@ -336,7 +336,7 @@ spec:
                   valueFrom:
                     fieldRef:
                       fieldPath: status.podIP
-                image: docker.io/kubeovn/operator:v0.1.0
+                image: docker.io/kubeovn/operator:v1.18.0
                 imagePullPolicy: IfNotPresent
                 livenessProbe:
                   httpGet:
@@ -416,4 +416,4 @@ spec:
   minKubeVersion: 1.30.0
   provider:
     name: Kube-OVN
-  version: 0.1.0
+  version: 1.18.0

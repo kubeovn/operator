@@ -6,7 +6,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
 operator_sdk="operator-sdk"
-version="0.1.0"
+version="1.18.0"
 image_repository=""
 image_tag=""
 

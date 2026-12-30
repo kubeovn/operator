@@ -2,6 +2,6 @@ apiVersion: v2
 name: kube-ovn-operator
 description: Management plane and admission policy for the Kube-OVN Operator
 type: application
-version: 0.1.0
-appVersion: "v0.1.0"
+version: 1.18.0
+appVersion: "v1.18.0"
 kubeVersion: ">=1.30.0-0"
