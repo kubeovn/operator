@@ -27,8 +27,8 @@ esac
 for image in "${images[@]}"; do
   docker pull "$image"
 done
-case "$KIND_SUITE" in
-  install|adopt|adopt-edit|upgrade) docker pull "${E2E_NETWORK_IMAGE:?}" ;;
-esac
+if [[ -n "${E2E_NETWORK_IMAGE:-}" ]]; then
+  docker pull "$E2E_NETWORK_IMAGE"
+fi
 export KIND_LOAD_IMAGES="${images[*]}"
 make "e2e-$KIND_SUITE"

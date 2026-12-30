@@ -227,16 +227,36 @@ var _ = ginkgo.Describe("Kube-OVN network data plane", ginkgo.Label("network"), 
 func networkStartRetentionCheck(ctx context.Context, ready *operatorv1.KubeOVNInstallation) func(context.Context, *operatorv1.KubeOVNInstallation) {
 	ginkgo.GinkgoHelper()
 	nodes := networkReadyNodes(ctx, f)
-	subnetName, subnetPrefixes := networkDefaultSubnet(ctx, f, ready)
-	harness := networkNewHarness(f)
-	namespace := networkCreateNamespace(ctx, f)
-
 	clientNode := nodes[0]
 	if len(nodes) > 1 {
 		clientNode = nodes[1]
 	}
-	ginkgo.By("creating two Pods and a Service to check address and traffic retention")
-	server := networkCreateServerPod(ctx, f, namespace, networkServerName, nodes[0])
+	return networkProbe(ctx, ready, nodes[0], clientNode)
+}
+
+// Create new Pods after a fault so existing flows cannot hide a broken CNI.
+func networkCheckFresh(ctx context.Context, ready *operatorv1.KubeOVNInstallation, serverNode string) {
+	ginkgo.GinkgoHelper()
+	nodes := networkReadyNodes(ctx, f)
+	gomega.Expect(len(nodes)).To(gomega.BeNumerically(">=", 2))
+	if serverNode == "" {
+		serverNode = nodes[0]
+	}
+	gomega.Expect(nodes).To(gomega.ContainElement(serverNode))
+	clientNode := nodes[0]
+	if serverNode == clientNode {
+		clientNode = nodes[1]
+	}
+	networkProbe(ctx, ready, serverNode, clientNode)
+}
+
+func networkProbe(ctx context.Context, ready *operatorv1.KubeOVNInstallation, serverNode, clientNode string) func(context.Context, *operatorv1.KubeOVNInstallation) {
+	ginkgo.GinkgoHelper()
+	subnetName, subnetPrefixes := networkDefaultSubnet(ctx, f, ready)
+	harness := networkNewHarness(f)
+	namespace := networkCreateNamespace(ctx, f)
+	ginkgo.By(fmt.Sprintf("creating new Pods on %s and %s and a Service", serverNode, clientNode))
+	server := networkCreateServerPod(ctx, f, namespace, networkServerName, serverNode)
 	client := networkCreateClientPod(ctx, f, namespace, "network-client", clientNode, nil)
 	server = networkWaitPodReady(ctx, f, server)
 	client = networkWaitPodReady(ctx, f, client)

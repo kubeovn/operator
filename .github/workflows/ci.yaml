@@ -138,7 +138,7 @@ jobs:
       KIND_SUITE: ${{ matrix.flow }}
       E2E_BIN: ${{ github.workspace }}/bin/e2e.test
       E2E_SOURCE_IMAGE: kubeovn/kube-ovn-operator:ci-source
-      E2E_NETWORK_IMAGE: docker.io/rancher/mirrored-library-busybox:1.36.1
+      E2E_NETWORK_IMAGE: ${{ matrix.network_image }}
       E2E_TIMEOUT: 15m
     steps:
       - uses: actions/checkout@v7

@@ -19,6 +19,7 @@ import (
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,6 +35,49 @@ const (
 )
 
 var _ = ginkgo.Describe("Kube-OVN Operator OVN TLS", ginkgo.Label("tls"), ginkgo.Serial, func() {
+	ginkgo.It("reports a deleted TLS Secret and accepts external restoration without taking ownership", func(ctx ginkgo.SpecContext) {
+		namespace, original, _ := tlsE2ERequireEnabled(ctx)
+		key := client.ObjectKeyFromObject(original)
+		// Restore only the original credentials. A new external Secret must
+		// not inherit the old UID or the Operator's ownership metadata.
+		restore := func(ctx context.Context) error {
+			return f.Client.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: original.Name},
+				Type:       original.Type,
+				Data:       original.Data,
+			})
+		}
+		ginkgo.By("deleting the initialized Secret while keeping its credentials in memory")
+		gomega.Expect(f.Client.Delete(ctx, original, client.Preconditions{UID: &original.UID})).To(gomega.Succeed())
+		restored := false
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			if !restored {
+				gomega.Expect(client.IgnoreAlreadyExists(restore(ctx))).To(gomega.Succeed())
+			}
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			current := &operatorv1.KubeOVNInstallation{}
+			g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, current)).To(gomega.Succeed())
+			g.Expect(tlsE2EConditionStatus(current, "Degraded")).To(gomega.Equal(metav1.ConditionTrue))
+			g.Expect(tlsE2EConditionReason(current, "Degraded")).To(gomega.Equal("InvalidTLSConfiguration"))
+			g.Expect(current.Status.TLS).NotTo(gomega.BeNil())
+			g.Expect(current.Status.TLS.EffectiveEnabled).To(gomega.HaveValue(gomega.BeFalse()))
+			g.Expect(apierrors.IsNotFound(f.Client.Get(ctx, key, &corev1.Secret{}))).To(gomega.BeTrue())
+		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+
+		ginkgo.By("restoring the original trust under a new Secret UID")
+		gomega.Expect(restore(ctx)).To(gomega.Succeed())
+		restored = true
+		ready := waitReady(ctx)
+		live := tlsE2EGetSecret(ctx, namespace)
+		gomega.Expect(live.UID).NotTo(gomega.Equal(original.UID))
+		gomega.Expect(metav1.IsControlledBy(live, ready)).To(gomega.BeFalse())
+		gomega.Expect(ready.Status.Reconciliation.Inventory).NotTo(gomega.HaveKey("Secret/" + namespace + "/" + original.Name))
+		tlsE2EAssertSecretDataUnchanged(original, live)
+		tlsE2EAssertHealthMatchesSecret(ready, live)
+		tlsE2EAssertNoSecretMaterial(ctx, ready, live)
+	})
+
 	ginkgo.It("reports an invalid TLS Secret without replacing credentials and recovers after administrator repair", func(ctx ginkgo.SpecContext) {
 		namespace, original, _ := tlsE2ERequireEnabled(ctx)
 		ginkgo.By("removing one data key while preserving the Secret identity")

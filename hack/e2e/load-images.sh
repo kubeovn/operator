@@ -15,11 +15,7 @@ done
 for ref in "${images[@]}"; do
   docker image inspect -- "$ref" >/dev/null
 done
-case "$KIND_SUITE" in
-  install|network|adopt|adopt-edit|upgrade)
-    if docker image inspect -- "$E2E_NETWORK_IMAGE" >/dev/null 2>&1; then
-      images+=("$E2E_NETWORK_IMAGE")
-    fi
-    ;;
-esac
+if [[ -n "${E2E_NETWORK_IMAGE:-}" ]] && docker image inspect -- "$E2E_NETWORK_IMAGE" >/dev/null 2>&1; then
+  images+=("$E2E_NETWORK_IMAGE")
+fi
 kind load docker-image --name "${KIND_CLUSTER_NAME:?}" -- "${images[@]}"

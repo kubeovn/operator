@@ -5,22 +5,23 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from kind import FLOWS
+from kind import FLOWS, NETWORK_FLOWS, NETWORK_IMAGE
 
 
 # Each entry runs in a separate VM and cluster. Keep setup suites in FLOWS,
 # so local and hosted runs exercise the same sequences.
 GROUPS = {
     "Bootstrap": ("management", "chart", "placement", "install"),
-    "Reconciliation": ("reconcile", "rollout", "tls"),
-    "Central": ("central", "single", "replace"),
+    "Reconciliation": ("reconcile", "rollout", "tls", "repair", "failover"),
+    "Central": ("central", "single", "replace", "central-failure", "replace-offline"),
     "Helm adoption": ("adopt", "adopt-edit", "adopt-failure"),
-    "Lifecycle": ("upgrade", "uninstall"),
+    "Lifecycle": ("upgrade", "uninstall", "worker"),
 }
 
 
 def matrix():
-    return {"include": [{"group": group, "flow": flow}
+    return {"include": [{"group": group, "flow": flow,
+                         "network_image": NETWORK_IMAGE if flow in NETWORK_FLOWS else ""}
                         for group, flows in GROUPS.items() for flow in flows]}
 
 

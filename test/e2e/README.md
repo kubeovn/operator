@@ -12,10 +12,10 @@ flows running. Each cluster runs its suites serially.
 | Category | Kind flows | Main checks |
 | --- | --- | --- |
 | Bootstrap | `management`, `chart`, `placement`, `install` | Management without a network, blocked requests, Helm bootstrap, node selection, admission, readiness and Pod traffic |
-| Reconciliation | `reconcile`, `rollout`, `tls` | Configuration changes, pause, drift, Subnet preservation, DaemonSet recovery and certificates |
-| Central | `central`, `single`, `replace` | In-place restart, resource repair, standalone placement and voter replacement |
+| Reconciliation | `reconcile`, `rollout`, `tls`, `repair`, `failover` | Configuration changes, pause, drift, Subnet preservation, certificates, deleted resources and Operator leader election |
+| Central | `central`, `single`, `replace`, `central-failure`, `replace-offline` | In-place restart, resource repair, standalone placement, quorum loss and explicit voter replacement |
 | Helm adoption | `adopt`, `adopt-edit`, `adopt-failure` | Import, revised preview, staged transfer and withdrawal |
-| Lifecycle | `upgrade`, `uninstall` | Forward upgrade, downgrade rejection, deletion protection and cleanup |
+| Lifecycle | `upgrade`, `uninstall`, `worker` | Forward upgrade, downgrade rejection, worker registration and restart, deletion protection and cleanup |
 
 The [matrix](../../hack/e2e/ci.py) selects flows from the [Kind runner](../../hack/e2e/kind.py).
 The build job compiles the test binary once and collects test names with a
@@ -62,11 +62,16 @@ Each invocation creates its own cluster unless you have explicitly kept or stage
 | `make e2e-chart`, `make e2e-placement` | Let the selected suite create the Installation, then run smoke. `chart` uses `cluster.create=true` and the direct post-install Installation hook while holding the Operator Deployment at zero Ready for install, then upgrades with the original values to release the selector and verify the same UID converges before the strategy-only upgrade. `placement` defaults to six nodes and accepts a minimum of five. |
 | `make e2e-adopt`, `make e2e-adopt-edit`, `make e2e-adopt-failure` | Install the legacy Helm source first, then the management Chart. Start from a paused Adopt request. Successful conversion runs smoke, and ordinary adoption also checks traffic. |
 | `make e2e-single`, `make e2e-replace` | Install standalone Central on two nodes or three voters on four nodes. The runner selects an unbound node for the move. |
+| `make e2e-repair` | Three nodes. Delete managed Deployments, DaemonSets and supporting resources individually. Check new UIDs, ownership, inventory and fresh cross-node traffic after workload repair. |
+| `make e2e-failover` | Three nodes. Scale one Operator Deployment to two replicas on separate workers. Delete the standby or leader, interrupt a pending rollout and pause the leader's worker. Verify the original standby acquires the Lease and writes to the cluster. |
+| `make e2e-worker` | Three nodes with standalone Central. Hold back a worker until after installation, then restart a different worker. Verify registration, OVS, CNI and new Pod traffic. |
+| `make e2e-central-failure` | Four nodes. Run Central on the three workers. Restart the Northbound leader's worker, then simulate a majority outage on two workers. Verify election, loss of quorum, native recovery and unchanged placement and database identities. |
+| `make e2e-replace-offline` | Four nodes. Stop a Central worker permanently, remove its Node and explicitly request a move to the spare. Delete the elected Operator during the move. Verify the new placement, both voter sets and one topology revision increase. |
 | `make e2e-upgrade` | Use a baseline `OPERATOR_IMAGE` with templates and startup commands matching its Kube-OVN version. Provide a locally available `E2E_UPGRADE_IMAGE` and the expected Kube-OVN `E2E_TARGET_VERSION`. The runner creates the baseline Installation. The upgrade suite checks its readiness and applied state before updating the Operator. For same-version template rollouts, set `E2E_EXPECTED_TEMPLATE_CHANGES` before loading images. |
 | `make e2e-uninstall` | Install a new network and pass the UID of that Installation to the removal suite. |
 | `make e2e-<suite>` | For `smoke`, `admission`, `network`, `reconcile`, `rollout`, `central` and `tls`, install a fresh network before the selected suite. |
 
-Override `KIND_NODE_IMAGE` (default `kindest/node:v1.34.3`), `KIND_NODES` (total), `CENTRAL_REPLICAS` (1 or 3) and `E2E_IP_FAMILY` (`ipv4`, `ipv6` or `dual`) as needed. One node hosts the Kubernetes control plane. All nodes are eligible for Central. The `install`, `single` and `replace` fixtures set `central.nodeSelector: {}` and omit the `kube-ovn/role` label on all Nodes. The `install`, `adopt` and `network` workflows require at least two nodes for cross-node traffic, even with one replica. The generated Kind configuration and fresh Installation share the same Pod and Service CIDRs.
+Override `KIND_NODE_IMAGE` (default `kindest/node:v1.34.3`), `KIND_NODES` (total), `CENTRAL_REPLICAS` (1 or 3) and `E2E_IP_FAMILY` (`ipv4`, `ipv6` or `dual`) as needed. One node hosts the Kubernetes control plane. All nodes are eligible for Central except the control plane in `central-failure`. The `install`, `single` and `replace` fixtures set `central.nodeSelector: {}` and omit the `kube-ovn/role` label on all Nodes. The `install`, `adopt`, `repair` and `network` workflows require at least two nodes for cross-node traffic, even with one replica. The generated Kind configuration and fresh Installation share the same Pod and Service CIDRs.
 
 ```sh
 make e2e-network E2E_IP_FAMILY=dual
@@ -74,6 +79,23 @@ make e2e-adopt E2E_HELM_CHART=/path/to/kube-ovn-chart E2E_HELM_VALUES=/path/to/l
 ```
 
 For adoption, supply the actual source Chart and values for the version under test. Match the node labels, address ranges and replica count to the Kind topology. The default source is release `kube-ovn` in `kube-system`. Override with `E2E_HELM_RELEASE` and `E2E_HELM_NAMESPACE`. The runner installs the source with `--no-hooks` because the platform's pre-install ImagePullJob CRD is absent on Kind. Use a source that can start without this hook. See [Helm adoption](#helm-adoption) for compatibility cases.
+
+### Kind worker faults
+
+Run `worker`, `failover`, `central-failure` and `replace-offline` through their
+Kind targets. The runner records the original Docker worker IDs and checks
+the cluster context. Worker operations use those IDs and leave the API
+server running. Kind joins all nodes at creation, so `worker` stops one
+kubelet and deletes its Node before installing the network. Starting that
+kubelet after installation must produce a new Node UID.
+
+Temporary outages stop and start the same container or pause and resume it.
+The tests wait for the Node to lose readiness. Recovery checks allow an
+interruption and create new Pods on separate nodes for HTTP, ICMP, ClusterIP
+and DNS probes. The quorum test waits for `CentralQuorumLost`, restores the
+original workers and checks both live databases. Only `replace-offline`
+changes `OVNCentralMember.spec.nodeName`. Its retired worker stays stopped
+until cluster deletion. Discard the whole cluster after that flow.
 
 ### Inspect and debug
 
@@ -179,7 +201,7 @@ Start each suite with a healthy managed network. Ordinary restarts delete only P
 | `network` | Pod and Service reachability, DNS, NetworkPolicy and Operator restart. Set `E2E_NETWORK_IMAGE` to a BusyBox image with httpd, wget, ping and nslookup in offline labs. Cross-node checks require two schedulable nodes. |
 | `reconcile` | Configuration edits, reserved environment variables, CPU requests, management suspension, drift and restart. Status checkpoints and previews live in structured status, not a ConfigMap journal or preview ConfigMap. Enable the Controller and Monitor. |
 | `rollout` | Native DaemonSet updates, manual replacement and workload recovery. The test injects a low memory limit and an unavailable container image. Start with Pinger enabled and using RollingUpdate. |
-| `tls` | Failure and repair of existing OVN TLS material on a TLS-enabled fixture. |
+| `tls` | Remove a key or delete the entire initialized Secret on a disposable TLS-enabled fixture. Restore the same credentials from memory and verify the Operator accepts externally restored trust under a new UID. |
 | `central` | Restart and update Central in place. Recovery cases also delete one Pod, Member Service and dedicated Deployment in separate steps. A single replica loses control-plane availability during restart. |
 | `single` | Use a single replica and a different `E2E_REPLACEMENT_NODE`. Verify that a rejected move leaves its Pod and databases intact. |
 | `replace` | Set `E2E_REPLACEMENT_NODE` to a different eligible host with clean storage. Use a disposable cluster with permission to patch the Operator Deployment. The test scales the Operator to zero, checks the uncommitted move and restart checkpoint by re-reading the live Installation `status.reconciliation.moveRef` and the corresponding Member `status.replacementCheckpoint`, then restores the original replica count. Native admission policies remain enforced while the Operator is stopped; there is no webhook availability interval. After a failure, check that the original replicas are Ready. A successful move changes cluster placement. |

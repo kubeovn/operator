@@ -17,6 +17,11 @@ class E2EMatrix(unittest.TestCase):
         self.assertEqual(len(flows), len(set(flows)))
         self.assertEqual({suite for flow in flows for suite in ci.FLOWS[flow]}, set(ci.FLOWS))
 
+    def test_preload_the_probe_image_for_traffic_checks(self):
+        flows = {row["flow"] for row in ci.matrix()["include"] if row["network_image"]}
+        self.assertEqual(flows, {"install", "adopt", "adopt-edit", "upgrade", "repair",
+                                 "worker", "failover", "central-failure", "replace-offline"})
+
 
 class E2EResults(unittest.TestCase):
     def setUp(self):

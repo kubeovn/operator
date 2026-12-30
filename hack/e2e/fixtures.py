@@ -23,6 +23,14 @@ def main():
     selector = {} if env["KIND_SUITE"] in ("install", "replace", "single") else {"kube-ovn/role": "master"}
     nodes = [{"role": "worker" if i else "control-plane", "labels": dict(selector, type="kind")}
              for i in range(int(env["KIND_NODES"]))]
+    # Keep the API server available even when the current NB leader is lost.
+    suite = env["KIND_SUITE"]
+    if suite == "central-failure":
+        del nodes[0]["labels"]["kube-ovn/role"]
+    operator_nodes = {"worker": (0,), "failover": (1, 2), "central-failure": (0,), "replace-offline": (0, 1)}
+    operator_selector = {"operator.kubeovn.io/e2e-operator": "true"}
+    for index in operator_nodes.get(suite, ()):
+        nodes[index]["labels"].update(operator_selector)
     write("kind.json", {
         "kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4", "nodes": nodes,
         "networking": {"disableDefaultCNI": True, "ipFamily": family,
@@ -35,6 +43,8 @@ def main():
     # kube-proxy and management Pods start before the primary CNI exists.
     tolerations = [{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}]
     operator = {"image": {"repository": repo, "tag": tag, "pullPolicy": "IfNotPresent"}}
+    if suite in operator_nodes:
+        operator["nodeSelector"] = operator_selector
     # In the default release namespace Helm uses the Chart's namespace value.
     if env.get("E2E_OPERATOR_NAMESPACE") == "default":
         operator["namespace"] = "default"

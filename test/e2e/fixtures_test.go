@@ -79,6 +79,40 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 	}
 }
 
+func TestKindWorkerFaultPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		suite                     string
+		nodes, voters             int
+		operatorNodes, candidates []int
+	}{
+		{"worker", 3, 1, []int{0}, []int{0, 1, 2}},
+		{"failover", 3, 1, []int{1, 2}, []int{0, 1, 2}},
+		{"central-failure", 4, 3, []int{0}, []int{1, 2, 3}},
+		{"replace-offline", 4, 3, []int{0, 1}, []int{0, 1, 2, 3}},
+	} {
+		t.Run(tc.suite, func(t *testing.T) {
+			state := t.TempDir()
+			runKindFixture(t, state, tc.suite, "ipv4", tc.nodes, tc.voters)
+			kind := fixtureDecode[map[string]any](t, fixtureFile(t, state, "kind.json"))
+			values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "operator.json"))
+			operator := values["operator"].(map[string]any)["nodeSelector"].(map[string]any)
+			request := fixtureDecode[operatorv1.KubeOVNInstallation](t, fixtureFile(t, state, "installation.json"))
+			var operatorNodes, candidates []int
+			for i, item := range kind["nodes"].([]any) {
+				labels := item.(map[string]any)["labels"].(map[string]any)
+				if labels["operator.kubeovn.io/e2e-operator"] == operator["operator.kubeovn.io/e2e-operator"] {
+					operatorNodes = append(operatorNodes, i)
+				}
+				if labels["kube-ovn/role"] == request.Spec.Config.Central.NodeSelector["kube-ovn/role"] {
+					candidates = append(candidates, i)
+				}
+			}
+			fixtureEqual(t, "eligible Operator hosts", operatorNodes, tc.operatorNodes)
+			fixtureEqual(t, "eligible Central hosts", candidates, tc.candidates)
+		})
+	}
+}
+
 func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 	t.Run("chart-values", func(t *testing.T) {
 		state := t.TempDir()

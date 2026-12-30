@@ -233,17 +233,7 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 
 		newTopologyRevision := beforeTopologyRevision + 1
 		gomega.Eventually(func(g gomega.Gomega) {
-			current := &operatorv1.OVNCentralMember{}
-			g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: source.Member.Name}, current)).To(gomega.Succeed())
-			g.Expect(current.Status.Replacement).To(gomega.BeNil())
-			g.Expect(current.Status.ObservedGeneration).NotTo(gomega.BeNil())
-			g.Expect(*current.Status.ObservedGeneration).To(gomega.Equal(current.Generation))
-			g.Expect(current.Status.Phase).NotTo(gomega.BeNil())
-			g.Expect(*current.Status.Phase).To(gomega.Equal(operatorv1.MemberPhaseReady))
-			g.Expect(current.Status.CurrentNode).NotTo(gomega.BeNil())
-			g.Expect(*current.Status.CurrentNode).To(gomega.Equal(targetNodeName))
-			g.Expect(current.Status.TopologyRevision).NotTo(gomega.BeNil())
-			g.Expect(*current.Status.TopologyRevision).To(gomega.Equal(newTopologyRevision))
+			replaceE2EExpectCommittedMember(ctx, g, source.Member.Name, targetNodeName, newTopologyRevision)
 
 			inst := &operatorv1.KubeOVNInstallation{}
 			g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, inst)).To(gomega.Succeed())
@@ -364,6 +354,18 @@ var _ = ginkgo.Describe("OVN Central planned member replacement", ginkgo.Label("
 		}
 	})
 })
+
+// The Installation and Member publish the committed topology in separate
+// status updates. An available Installation may still have a Replacing Member.
+func replaceE2EExpectCommittedMember(ctx context.Context, g gomega.Gomega, name, target string, revision int64) {
+	current := &operatorv1.OVNCentralMember{}
+	g.Expect(f.Client.Get(ctx, client.ObjectKey{Name: name}, current)).To(gomega.Succeed())
+	g.Expect(current.Status.Replacement).To(gomega.BeNil())
+	g.Expect(current.Status.ObservedGeneration).To(gomega.HaveValue(gomega.Equal(current.Generation)))
+	g.Expect(current.Status.Phase).To(gomega.HaveValue(gomega.Equal(operatorv1.MemberPhaseReady)))
+	g.Expect(current.Status.CurrentNode).To(gomega.HaveValue(gomega.Equal(target)))
+	g.Expect(current.Status.TopologyRevision).To(gomega.HaveValue(gomega.Equal(revision)))
+}
 
 type replaceE2EClientSnapshotSet []replaceE2EClientSnapshot
 

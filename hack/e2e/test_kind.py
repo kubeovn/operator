@@ -1,6 +1,7 @@
 """Offline tests for Kind ownership, stage ordering and teardown."""
 
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -19,6 +20,7 @@ class KindWorkflow(unittest.TestCase):
         self.events = []
         self.suites = []
         self.identity = "first"
+        self.workers = {}
         self.current_ca = "first-ca"
         self.failure = None
         self.existing = ""
@@ -47,12 +49,22 @@ class KindWorkflow(unittest.TestCase):
                 self.existing = name
                 (self.base / name / "kubeconfig").write_text(self.current_ca)
             if params[:2] == ["get", "nodes"]:
-                return "\n".join(name + "-" + str(i) for i in range(int(os.environ["KIND_NODES"])))
+                self.workers = {name + "-worker" + (str(i) if i > 1 else ""): f"{i:064x}"
+                                for i in range(1, int(os.environ["KIND_NODES"]))}
+                return "\n".join([name + "-control-plane", *self.workers])
             if params[:2] == ["get", "kubeconfig"]:
                 return self.current_ca
         elif program == "docker":
             if self.failure == "inspect":
                 raise subprocess.CalledProcessError(12, args)
+            if params[0] == "ps":
+                self.assertIn("label=io.x-k8s.kind.cluster=" + name, params)
+                self.assertIn("label=io.x-k8s.kind.role=worker", params)
+                return "\n".join(f"{worker} {uid}" for worker, uid in self.workers.items())
+            if params[0] == "exec":
+                self.assertEqual(params[1], self.workers[name + "-worker2"])
+                self.events.append(" ".join(params[2:]))
+                return
             return self.identity
         elif program == "kubectl":
             self.assertEqual(params[3], "kind-" + name)
@@ -64,6 +76,12 @@ class KindWorkflow(unittest.TestCase):
                 if params[1] == "/dev/stdin":
                     return stdin_text
                 return Path(params[1]).read_text()
+            if params[4:6] == ["delete", "node"]:
+                self.assertEqual(params[6], name + "-worker2")
+                self.events.append("delete worker")
+                return
+            if params[4:7] == ["get", "node", name + "-worker2"]:
+                return "old-worker-uid"
             if "nodes" in params:
                 return '{"items":[{"metadata":{"name":"a"}},{"metadata":{"name":"b"}}]}'
             if "ovncentralmembers" in params:
@@ -80,7 +98,13 @@ class KindWorkflow(unittest.TestCase):
             self.assertEqual(env["E2E_DISPOSABLE"], "true")
             self.suites.append(env["E2E_SUITE"])
             self.events.append(env["E2E_SUITE"])
-            if env["E2E_SUITE"] in ("single", "replace"):
+            if env["KIND_SUITE"] in kind.NODE_FLOWS:
+                self.assertEqual(json.loads(env["E2E_KIND_WORKERS"]), self.workers)
+                self.assertIn("E2E_NETWORK_IMAGE", env)
+            if env["E2E_SUITE"] == "worker":
+                self.assertEqual(env["E2E_JOIN_NODE"], name + "-worker2")
+                self.assertEqual(env["E2E_JOIN_OLD_UID"], "old-worker-uid")
+            if env["E2E_SUITE"] in ("single", "replace", "replace-offline"):
                 self.assertEqual(env["E2E_REPLACEMENT_NODE"], "b")
             if env["E2E_SUITE"] == "uninstall":
                 self.assertEqual(env["E2E_UNINSTALL_UID"], "created-uid")
@@ -242,7 +266,7 @@ class KindWorkflow(unittest.TestCase):
         self.assertEqual(self.events[-1], "delete cluster")
 
     def test_workflow_prerequisites(self):
-        for suite in ("single", "replace", "placement", "chart", "uninstall", "install"):
+        for suite in ("single", "replace", "placement", "chart", "uninstall", "install", "repair", *kind.NODE_FLOWS):
             with self.subTest(suite=suite), patch.dict(os.environ):
                 self.existing = ""
                 self.events.clear()
@@ -254,8 +278,26 @@ class KindWorkflow(unittest.TestCase):
                     self.assertNotIn("install.sh", self.events)
                 if suite in ("chart", "placement"):
                     self.assertNotIn("install", self.suites)
-                if suite in ("single", "replace", "uninstall"):
+                if suite in ("single", "replace", "uninstall", "repair", *kind.NODE_FLOWS):
                     self.assertEqual(self.suites, ["install", suite])
+
+    def test_worker_registration_restored_on_install_failure(self):
+        self.failure = "install"
+        os.environ["KIND_SUITE"] = "worker"
+        with self.assertRaises(subprocess.CalledProcessError):
+            kind.main("run")
+        start = self.events.index("systemctl stop kubelet")
+        self.assertEqual(self.events[start:start + 4], ["systemctl stop kubelet", "delete worker",
+                                                      "install", "systemctl start kubelet"])
+        self.assertEqual(self.events[-2:], ["diagnostics.sh", "delete cluster"])
+
+    def test_unexpected_worker_inventory_is_rejected(self):
+        cluster = kind.Cluster("test")
+        self.workers = {"test-worker": "worker-id"}
+        for nodes in (["test-worker"], ["test-control-plane", "other-worker"],
+                      ["test-control-plane", "test-worker", "test-worker2"]):
+            with self.subTest(nodes=nodes), self.assertRaisesRegex(ValueError, "worker containers"):
+                cluster.workers(nodes)
 
     def test_namespaces(self):
         profile = kind.settings("install")
@@ -268,6 +310,8 @@ class KindWorkflow(unittest.TestCase):
 
     def test_topologies(self):
         for suite, nodes, voters in [("management", 1, 1), ("single", 2, 1), ("install", 3, 3),
+                                     ("worker", 3, 1), ("failover", 3, 1), ("repair", 3, 3),
+                                     ("central-failure", 4, 3), ("replace-offline", 4, 3),
                                      ("replace", 4, 3), ("placement", 6, 3)]:
             profile = kind.settings(suite)
             self.assertEqual((int(profile["KIND_NODES"]), int(profile["CENTRAL_REPLICAS"])), (nodes, voters))
@@ -279,7 +323,7 @@ class KindWorkflow(unittest.TestCase):
 
     def test_network_flows_need_two_nodes_even_with_one_voter(self):
         os.environ["CENTRAL_REPLICAS"] = "1"
-        for suite in ("install", "adopt", "network"):
+        for suite in ("install", "adopt", "network", "repair"):
             with self.subTest(suite=suite), patch.dict(os.environ):
                 self.assertEqual(kind.settings(suite)["KIND_NODES"], "2")
                 os.environ["KIND_NODES"] = "1"

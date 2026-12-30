@@ -28,9 +28,14 @@ FLOWS = {
     "adopt-edit": ["adopt-edit", "smoke"],
     "adopt-failure": ["adopt-failure"],
 }
-for _suite in ("smoke", "admission", "network", "reconcile",
-               "rollout", "central", "single", "replace", "uninstall", "tls"):
+NODE_FLOWS = ("worker", "failover", "central-failure", "replace-offline")
+for _suite in ("smoke", "admission", "network", "reconcile", "repair",
+               "rollout", "central", "single", "replace", "uninstall", "tls", *NODE_FLOWS):
     FLOWS[_suite] = ["install", _suite]
+
+NETWORK_IMAGE = "docker.io/rancher/mirrored-library-busybox:1.36.1"
+NETWORK_FLOWS = {flow for flow, suites in FLOWS.items() if "network" in suites}
+NETWORK_FLOWS.update(("adopt-edit", "upgrade", "repair", *NODE_FLOWS))
 
 RANGES = {
     "ipv4": ("10.16.0.0/16", "10.96.0.0/12"),
@@ -45,13 +50,16 @@ def settings(suite):
     family = os.getenv("E2E_IP_FAMILY", "ipv4")
     if family not in RANGES:
         raise ValueError("E2E_IP_FAMILY must be ipv4, ipv6 or dual")
-    small = suite in ("management", "blocked", "admission", "single")
+    small = suite in ("management", "blocked", "admission", "single", "worker", "failover")
     replicas = int(os.getenv("CENTRAL_REPLICAS", "1" if small else "3"))
-    if replicas not in (1, 3) or (suite == "single" and replicas != 1):
-        raise ValueError("CENTRAL_REPLICAS must be 1 or 3, and 1 for single")
-    if suite in ("replace", "placement") and replicas != 3:
+    if replicas not in (1, 3):
+        raise ValueError("CENTRAL_REPLICAS must be 1 or 3")
+    if suite in ("single", "worker", "failover") and replicas != 1:
+        raise ValueError(f"{suite} requires CENTRAL_REPLICAS=1")
+    if suite in ("replace", "placement", "central-failure", "replace-offline") and replicas != 3:
         raise ValueError(f"{suite} requires CENTRAL_REPLICAS=3")
-    minimum = max(replicas, {"single": 2, "replace": 4, "placement": 5}.get(suite, 1))
+    minimum = max(replicas, {"single": 2, "replace": 4, "placement": 5, "repair": 2,
+                             "worker": 3, "failover": 3, "central-failure": 4, "replace-offline": 4}.get(suite, 1))
     if "network" in FLOWS[suite]:
         minimum = max(minimum, 2)
     nodes = int(os.getenv("KIND_NODES", "6" if suite == "placement" else str(minimum)))
@@ -136,6 +144,10 @@ class Cluster:
         nodes = run("kind", "get", "nodes", "--name", self.name, capture=True).splitlines()
         if len(nodes) != int(profile["KIND_NODES"]):
             raise ValueError(f"unexpected Kind node inventory: {nodes}")
+        if profile["KIND_SUITE"] in NODE_FLOWS:
+            record = self.verify()
+            record["workers"] = self.workers(nodes)
+            self.save(record)
         # Nodes are NotReady by design until the primary CNI has been installed.
         for node in nodes:
             run(*self.kubectl, "wait", "--for=create", "node/" + node, "--timeout=120s")
@@ -145,6 +157,18 @@ class Cluster:
         key = "node-role.kubernetes.io/control-plane"
         if any(t["key"] == key and t["effect"] == "NoSchedule" for t in node["spec"].get("taints", [])):
             run(*self.kubectl, "taint", "node", cp, key + ":NoSchedule-")
+
+    def workers(self, nodes):
+        # Only hand the test immutable IDs of this session's Kind workers.
+        # Never pass a Node name from the Kubernetes API to docker stop.
+        rows = run("docker", "ps", "--no-trunc", "--filter", "label=io.x-k8s.kind.cluster=" + self.name,
+                   "--filter", "label=io.x-k8s.kind.role=worker", "--format", "{{.Names}} {{.ID}}",
+                   capture=True)
+        workers = dict(row.split() for row in rows.splitlines())
+        cp = self.name + "-control-plane"
+        if cp not in nodes or set(workers) != set(nodes) - {cp} or not workers:
+            raise ValueError("Kind worker containers do not match the cluster inventory")
+        return workers
 
     def clean(self):
         if self.record.exists():
@@ -185,9 +209,8 @@ class Cluster:
         if record["stage"] == "init" or action == "load":
             # These references can be supplied after init. Pin them when
             # loading so a later stage uses the same images in a new shell.
-            if "network" in FLOWS[suite] or suite in ("adopt-edit", "upgrade"):
-                profile["E2E_NETWORK_IMAGE"] = os.environ.setdefault(
-                    "E2E_NETWORK_IMAGE", "docker.io/rancher/mirrored-library-busybox:1.36.1")
+            if suite in NETWORK_FLOWS:
+                profile["E2E_NETWORK_IMAGE"] = os.environ.setdefault("E2E_NETWORK_IMAGE", NETWORK_IMAGE)
             if suite == "upgrade":
                 profile["E2E_UPGRADE_IMAGE"] = os.environ["E2E_UPGRADE_IMAGE"]
                 # Pin the expected workload names with the image pair. The
@@ -216,14 +239,35 @@ class Cluster:
         run("bash", SCRIPTS / "diagnostics.sh")
 
     def test(self, suites, artifacts):
+        record = self.verify()
+        workers = record.get("workers", {})
+        env = {}
+        if workers:
+            env["E2E_KIND_WORKERS"] = json.dumps(workers)
+        if "worker" not in suites:
+            return self.run_suites(suites, artifacts, env)
+
+        # Kind joins every worker at creation. Hold one back before the CNI
+        # exists so the suite can exercise a real, new Node registration.
+        name = self.name + "-worker2"
+        uid = run(*self.kubectl, "get", "node", name, "-o", "jsonpath={.metadata.uid}", capture=True)
+        run("docker", "exec", workers[name], "systemctl", "stop", "kubelet")
+        try:
+            run(*self.kubectl, "delete", "node", name, "--timeout=120s")
+            env.update(E2E_JOIN_NODE=name, E2E_JOIN_OLD_UID=uid)
+            self.run_suites(suites, artifacts, env)
+        finally:
+            run("docker", "exec", workers[name], "systemctl", "start", "kubelet")
+
+    def run_suites(self, suites, artifacts, extra):
         binary = Path(os.getenv("E2E_BIN", ROOT / "bin/e2e.test")).resolve()
         for suite in suites:
-            env = dict(os.environ, E2E_DISPOSABLE="true", E2E_SUITE=suite)
+            env = dict(os.environ, E2E_DISPOSABLE="true", E2E_SUITE=suite, **extra)
             if suite == "upgrade":
                 # The source release can have a different Central template.
                 # The upgrade suite verifies its readiness before changing it.
                 run(*self.kubectl, "create", "-f", env["E2E_INSTALLATION"])
-            if suite in ("replace", "single"):
+            if suite in ("replace", "single", "replace-offline"):
                 nodes = run(*self.kubectl, "get", "nodes", "-o", "json", capture=True)
                 members = run(*self.kubectl, "get", "ovncentralmembers", "-o", "json", capture=True)
                 used = {m["spec"]["nodeName"] for m in json.loads(members)["items"]}

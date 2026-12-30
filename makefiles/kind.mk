@@ -25,7 +25,8 @@ kind-clean:
 # Run one workflow per cluster. The prerequisites of each suite are
 # selected by kind.py, including the legacy Helm release for adoption.
 KIND_SUITES := management blocked install placement chart admission smoke network \
-	adopt adopt-edit adopt-failure reconcile upgrade rollout central single replace uninstall tls
+	adopt adopt-edit adopt-failure reconcile upgrade rollout central single replace uninstall tls \
+	repair failover worker central-failure replace-offline
 
 .PHONY: e2e $(addprefix e2e-,$(KIND_SUITES))
 ifeq ($(strip $(E2E_BIN)),)
