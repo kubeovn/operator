@@ -217,9 +217,6 @@ func TestDefaultRollingUpdateLimits(t *testing.T) {
 		t.Fatalf("default strategy type = %q, want RollingUpdate", dep.Spec.Strategy.Type)
 	}
 	assertRollingUpdateLimits(t, dep.Spec.Strategy.RollingUpdate, 0, 1)
-	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 || !dep.Spec.Template.Spec.HostNetwork {
-		t.Fatalf("default Operator Deployment must remain one host-networked replica: replicas=%v hostNetwork=%v", dep.Spec.Replicas, dep.Spec.Template.Spec.HostNetwork)
-	}
 }
 
 func TestOperatorTolerations(t *testing.T) {
@@ -267,6 +264,7 @@ operator:
 func TestOperatorOverridesAndNativeStrategy(t *testing.T) {
 	baseValues := `
 operator:
+  replicas: 1
   healthProbe:
     port: 18081
   image:
@@ -276,7 +274,6 @@ operator:
   imagePullSecrets:
     - name: operator-pull
   nodeSelector:
-    kubernetes.io/os: linux
     node-role.kubernetes.io/control-plane: ""
   resources:
     requests:
@@ -309,7 +306,7 @@ operator:
 	rollingDep := decodeDeployment(t, rollingOut)
 	recreateDep := decodeDeployment(t, recreateOut)
 	if recreateDep.Spec.Replicas == nil || *recreateDep.Spec.Replicas != 1 {
-		t.Fatalf("Operator deployment must keep one replica: %#v", recreateDep.Spec.Replicas)
+		t.Fatalf("expected one replica after override, got %#v", recreateDep.Spec.Replicas)
 	}
 	if recreateDep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || recreateDep.Spec.Strategy.RollingUpdate != nil {
 		t.Fatalf("Recreate must drop rollingUpdate, got %#v", recreateDep.Spec.Strategy)
@@ -323,7 +320,7 @@ operator:
 	}
 
 	podSpec := recreateDep.Spec.Template.Spec
-	if podSpec.NodeSelector["kubernetes.io/os"] != "linux" || podSpec.NodeSelector["node-role.kubernetes.io/control-plane"] != "" {
+	if !reflect.DeepEqual(podSpec.NodeSelector, map[string]string{"kubernetes.io/os": "linux", "node-role.kubernetes.io/control-plane": ""}) {
 		t.Fatalf("nodeSelector override missing: %#v", podSpec.NodeSelector)
 	}
 	if len(podSpec.Tolerations) != 1 || podSpec.Tolerations[0].Key != "node.kubernetes.io/not-ready" {
@@ -348,11 +345,16 @@ operator:
 	}
 }
 
-func TestInvalidHealthProbePort(t *testing.T) {
-	for _, port := range []string{"0", "-1", "65536", "1.5", "http"} {
-		out, err := runHelm(t, "template", releaseName, chartDir, "--kube-version", "1.30.0", "--set", "operator.healthProbe.port="+port)
-		if err == nil || !strings.Contains(out, "operator.healthProbe.port") {
-			t.Errorf("expected invalid port %q to fail, err=%v output=%s", port, err, out)
+func TestInvalidOperatorValues(t *testing.T) {
+	for key, values := range map[string][]string{
+		"operator.healthProbe.port": {"0", "-1", "65536", "1.5", "http"},
+		"operator.replicas":         {"-1", "2147483648", "1.5", "two"},
+	} {
+		for _, value := range values {
+			out, err := runHelm(t, "template", releaseName, chartDir, "--kube-version", "1.30.0", "--set", key+"="+value)
+			if err == nil || !strings.Contains(out, key) {
+				t.Errorf("expected invalid %s=%q to fail, err=%v output=%s", key, value, err, out)
+			}
 		}
 	}
 }
@@ -670,7 +672,7 @@ cluster:
 
 func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace string) {
 	t.Helper()
-	if dep.Namespace != namespace || dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 {
+	if dep.Namespace != namespace || dep.Spec.Replicas == nil || *dep.Spec.Replicas != 2 {
 		t.Fatalf("unexpected Operator Deployment identity/replicas: ns=%s replicas=%v", dep.Namespace, dep.Spec.Replicas)
 	}
 	if dep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType {
@@ -683,6 +685,9 @@ func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace st
 	}
 	if podSpec.PriorityClassName != "system-cluster-critical" || podSpec.ServiceAccountName != "kube-ovn-operator" {
 		t.Fatalf("unexpected scheduling identity: priority=%q serviceAccount=%q", podSpec.PriorityClassName, podSpec.ServiceAccountName)
+	}
+	if !reflect.DeepEqual(podSpec.NodeSelector, map[string]string{"kubernetes.io/os": "linux"}) {
+		t.Fatalf("unexpected default node selector: %#v", podSpec.NodeSelector)
 	}
 	assertDefaultTolerations(t, podSpec.Tolerations)
 	if podSpec.SecurityContext == nil || podSpec.SecurityContext.SeccompProfile == nil || podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
@@ -745,13 +750,20 @@ func assertOperatorProbes(t *testing.T, container corev1.Container, port int32) 
 
 func assertDefaultTolerations(t *testing.T, tolerations []corev1.Toleration) {
 	t.Helper()
-	want := []corev1.Toleration{{
-		Key:      "node.kubernetes.io/not-ready",
-		Operator: corev1.TolerationOpExists,
-		Effect:   corev1.TaintEffectNoSchedule,
-	}}
+	var want []corev1.Toleration
+	for _, key := range []string{
+		"node.kubernetes.io/not-ready",
+		"node.kubernetes.io/network-unavailable",
+		"node-role.kubernetes.io/control-plane",
+		"node-role.kubernetes.io/master",
+		"CriticalAddonsOnly",
+	} {
+		want = append(want, corev1.Toleration{
+			Key: key, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+		})
+	}
 	if !reflect.DeepEqual(tolerations, want) {
-		t.Fatalf("default tolerations = %#v, want one explicit Exists toleration for node.kubernetes.io/not-ready NoSchedule", tolerations)
+		t.Fatalf("default tolerations = %#v, want %#v", tolerations, want)
 	}
 }
 

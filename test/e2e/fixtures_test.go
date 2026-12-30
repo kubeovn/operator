@@ -61,8 +61,8 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 			configMap := rawSpec["config"].(map[string]any)
 			fixtureEqual(t, "operand namespace", configMap["namespace"], "kube-system")
 			fixtureEqual(t, "central.replicas", configMap["central"].(map[string]any)["replicas"], int64(replicas))
-			fixtureAssertOperatorDefaults(t, state)
-			fixtureEqual(t, "operand global tolerations", configMap["global"].(map[string]any)["tolerations"], []any{map[string]any{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}})
+			fixtureAssertOperatorDefaults(t, state, nodes)
+			fixtureEqual(t, "operand global overrides", configMap["global"], nil)
 			if registry != "" {
 				fixtureEqual(t, "image.registry", configMap["image"].(map[string]any)["registry"], registry)
 			}
@@ -75,6 +75,10 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 			fixtureEqual(t, "resolved network", []any{networking["stack"], networking["pods"].(map[string]any)["cidr"], networking["services"].(map[string]any)["cidr"]}, []any{profile.stack, profile.podCIDRs, profile.serviceCIDRs})
 			central := resolved["central"].(map[string]any)
 			fixtureEqual(t, "resolved Central", []any{central["replicas"], central["nodeSelector"]}, []any{int64(replicas), selector})
+			controller := resolved["controller"].(map[string]any)
+			fixtureEqual(t, "resolved controller.replicas", controller["replicas"], int64(replicas))
+			fixtureEqual(t, "controller nodeSelector override", controller["nodeSelector"], nil)
+			fixtureEqual(t, "controller tolerations override", controller["tolerations"], nil)
 		})
 	}
 }
@@ -108,6 +112,11 @@ func TestKindWorkerFaultPlacement(t *testing.T) {
 				}
 			}
 			fixtureEqual(t, "eligible Operator hosts", operatorNodes, tc.operatorNodes)
+			var wantReplicas any // Omit the override to exercise the Chart default.
+			if len(tc.operatorNodes) == 1 {
+				wantReplicas = int64(1)
+			}
+			fixtureEqual(t, "Operator replica override", values["operator"].(map[string]any)["replicas"], wantReplicas)
 			fixtureEqual(t, "eligible Central hosts", candidates, tc.candidates)
 		})
 	}
@@ -117,7 +126,7 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 	t.Run("chart-values", func(t *testing.T) {
 		state := t.TempDir()
 		runKindFixture(t, state, "chart", "ipv4", 3, 3, "E2E_OPERAND_NAMESPACE=network-components")
-		fixtureAssertOperatorDefaults(t, state)
+		fixtureAssertOperatorDefaults(t, state, 3)
 		raw := fixtureFile(t, state, "installation.json")
 		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
 		values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "values.json"))
@@ -126,12 +135,12 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 		fixtureEqual(t, "chart cluster.spec", values["cluster"].(map[string]any)["spec"], fixtureDecode[map[string]any](t, raw)["spec"])
 		configMap := values["cluster"].(map[string]any)["spec"].(map[string]any)["config"].(map[string]any)
 		fixtureEqual(t, "chart operand namespace", configMap["namespace"], "network-components")
-		fixtureEqual(t, "chart operand global tolerations", configMap["global"].(map[string]any)["tolerations"], []any{map[string]any{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}})
+		fixtureEqual(t, "chart operand global overrides", configMap["global"], nil)
 	})
 	t.Run("management-values", func(t *testing.T) {
 		state := t.TempDir()
 		runKindFixture(t, state, "management", "ipv4", 1, 1)
-		fixtureAssertOperatorDefaults(t, state)
+		fixtureAssertOperatorDefaults(t, state, 1)
 		operator := fixtureDecode[map[string]any](t, fixtureFile(t, state, "operator.json"))
 		image := operator["operator"].(map[string]any)["image"].(map[string]any)
 		fixtureEqual(t, "chart values", []any{operator["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{false, "localhost:5000/kubeovn/operator", "dev"})
@@ -147,7 +156,7 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 	t.Run("adoption-paused", func(t *testing.T) {
 		state := t.TempDir()
 		runKindFixture(t, state, "adopt", "ipv4", 3, 3, "E2E_HELM_RELEASE=legacy-ovn", "E2E_HELM_NAMESPACE=legacy-system")
-		fixtureAssertOperatorDefaults(t, state)
+		fixtureAssertOperatorDefaults(t, state, 3)
 		raw := fixtureFile(t, state, "installation.json")
 		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
 		spec := fixtureDecode[map[string]any](t, raw)["spec"].(map[string]any)
@@ -198,13 +207,16 @@ func fixtureEqual(t *testing.T, name string, got, want any) {
 	}
 }
 
-func fixtureAssertOperatorDefaults(t *testing.T, state string) {
+func fixtureAssertOperatorDefaults(t *testing.T, state string, eligible int) {
 	t.Helper()
 	want := map[string]any{"image": map[string]any{
 		"repository": "localhost:5000/kubeovn/operator",
 		"tag":        "dev",
 		"pullPolicy": "IfNotPresent",
 	}}
+	if eligible == 1 {
+		want["replicas"] = int64(1)
+	}
 	for _, name := range []string{"operator.json", "values.json"} {
 		root := fixtureDecode[map[string]any](t, fixtureFile(t, state, name))
 		operator := root["operator"].(map[string]any)

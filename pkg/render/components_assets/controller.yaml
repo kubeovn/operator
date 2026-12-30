@@ -115,7 +115,6 @@ spec:
         - "--secure-serving=false"
         - "--tls-min-version=TLS13"
         - "--tls-max-version=TLS13"
-        - "--tls-curve-preferences=X25519MLKEM768"
         - "--enable-ovn-ipsec=false"
         - "--cert-manager-ipsec-cert=false"
         - "--cert-manager-issuer-name=kube-ovn"

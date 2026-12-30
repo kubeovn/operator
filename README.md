@@ -190,6 +190,10 @@ Choose exactly one management-plane alternative for this Operator. The Helm Char
 
 The Helm Chart is the default path for primary network bootstrap. The Chart defaults `cluster.create` to false. Its default configuration creates no `KubeOVNInstallation`, operand workload, or operand ConfigMap.
 
+Helm starts two Operator replicas with Lease-based leader election. Each needs a separate Linux node with the health port available. If only one node is eligible, add `--set operator.replicas=1` to the install and upgrade commands.
+
+Size Central independently. For a fresh single-node network, set `spec.config.central.replicas: 1` and `spec.config.central.nodeSelector: {}` in the Installation. The Kube-OVN controller defaults to the Central member count. See the [Helm hook example](charts/kube-ovn-operator/README.md#optional-one-shot-hook).
+
 ```sh
 helm install kube-ovn-operator ./charts/kube-ovn-operator \
   --namespace kube-ovn-operator \
@@ -238,13 +242,13 @@ spec:
 YAML
 ```
 
-Chart values cover the Operator itself. `operator.nodeSelector`, `operator.tolerations`, `operator.resources`, `operator.image`, and `operator.imagePullSecrets` configure the management Deployment. The Helm Chart and OLM bundle both run one replica with `hostNetwork` for API access before the primary CNI is available. The only default toleration is `node.kubernetes.io/not-ready` with operator `Exists` and effect `NoSchedule`. Helm allows replacing the list or setting it to `[]`.
+Helm and OLM use `hostNetwork` for API access before the primary CNI is available. Both select Linux nodes and tolerate the `NoSchedule` taints for control-plane, legacy master, not-ready, network-unavailable and CriticalAddonsOnly. OLM defaults to one replica. See the [Chart values](charts/kube-ovn-operator/README.md#values) for scheduling and image overrides.
 
 The health server binds to the primary Pod IP (`status.podIP`), normally the node's primary IP, and serves `/healthz` and `/readyz` on TCP port `8081`. To change the Helm port, use `--set operator.healthProbe.port=18081`.
 
 The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) scale down the old ReplicaSet without waiting for a Ready surge Pod. With one eligible node the replacement may briefly stay `Pending` until the old Pod releases the health port. Set `operator.strategy` to configure rolling limits or select `Recreate`, which waits for the old Pod to terminate and omits `rollingUpdate`. Changing only the strategy takes effect on the next Pod template rollout. Reconciliation pauses briefly during rotation while server-side CEL and native admission policies remain active. Operand strategies and replicas stay unchanged.
 
-Do not confuse Operator scheduling with operand scheduling. Operand components use their own `spec.config.*.nodeSelector`, `tolerations`, resources, and rollout settings.
+Network components use their own `spec.config.*.nodeSelector`, `tolerations`, resources and rollout settings. On fresh installs the Kube-OVN controller defaults to one replica per Central member (three by default). The monitor defaults to one replica. Explicit replica counts and counts imported during adoption take precedence.
 
 Set `cluster.create: true` and place the desired Installation `spec` under `cluster.spec` to create the singleton once during a fresh Helm install. The Chart validates the external shape of `spec.config` or `spec.adoption` before rendering. It renders the `KubeOVNInstallation/cluster` object directly as a one-shot `post-install` hook. There is no init Job, init command, config map, or other install artifact. The hook object is outside Helm release ownership. It is kept on Chart removal and is not recreated on upgrade. It does not overwrite an existing Installation because the template skips rendering when the singleton already exists. A retry never overwrites an existing request with different intent. Changing management Chart values never edits an existing Installation CR. The normal path is still to set `cluster.create: false` and submit the Installation CR explicitly.
 
@@ -350,6 +354,8 @@ After startup the Operator checks the live databases. In a three-member cluster,
 The default fresh-install network profile is standalone Kubernetes with Geneve, IPv4, IPv6, or dual stack and hostPath database storage. An IPv4 or IPv6 Node InternalIP is required for every Central host independently of the Pod and Service address family. A single replica has control-plane downtime during restart.
 
 The Operator creates the initial OVN TLS Secret when OVN TLS is enabled. After initialization, `kube-ovn-controller` owns certificate renewal. The Operator reports invalid or missing TLS state and does not generate replacement credentials.
+
+Component HTTPS is independent of OVN database TLS. With metrics and `spec.config.networking.tls.secureServing` enabled, the controller, CNI and monitor serve HTTPS probes. They default to TLS 1.3 and use Go's default key exchange groups so older kubelets can negotiate a shared group.
 
 ## Adopt an existing Helm cluster
 
@@ -491,7 +497,7 @@ There is no automatic rollback. The Operator repairs supported drift only after 
 
 OLM Classic is a standalone management-plane alternative. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Both alternatives use the same Operator image. The Operator command entrypoint is `cmd/main.go`, built from `./cmd`. The OLM package is `kube-ovn-operator` on the stable channel, version `0.1.0`, default namespace `kube-ovn-operator`, ServiceAccount `kube-ovn-operator`, with `minKubeVersion` `1.30.0`. No `KubeOVNInstallation` instance ships alongside the CSV.
 
-SDK release inputs live under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`. `make bundle` builds the OLM bundle from these inputs with `operator-sdk` `1.42.3`, not from the Helm Chart. `make bundle-validate` validates the bundle. `make bundle-build` builds the bundle image. The generated OLM `bundle/` is independent of the component release manifest `config/kube-ovn/release.json`. The bundle contains the two management CRDs, RBAC, the Operator Deployment with the same hostNetwork, single-replica, `RollingUpdate` limits and default NotReady toleration, and CSV metadata. It contains no operand CRDs, singleton CR instance, ConfigMap, admission webhook or TLS material, or init resources.
+SDK release inputs live under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`. `make bundle` builds the OLM bundle from these inputs with `operator-sdk` `1.42.3`. `make bundle-validate` validates the bundle. `make bundle-build` builds the bundle image. The generated OLM `bundle/` is independent of the component release manifest `config/kube-ovn/release.json`. The bundle contains the two management CRDs, RBAC, the single-replica Operator Deployment and CSV metadata. It uses the same host networking, rolling update limits, node selector and tolerations as Helm. It contains no operand CRDs, singleton CR instance, ConfigMap, admission webhook or TLS material, or init resources.
 
 SDK `1.42.3` rejects ValidatingAdmissionPolicy and binding objects in a `registry+v1` bundle. Separately deliver `config/olm/prerequisites.yaml` as a release artifact ready for `kubectl apply --server-side -f config/olm/prerequisites.yaml` before the Subscription. The artifact contains the five policy and binding pairs and uses the actual Operator ServiceAccount identity in the deployment namespace. The default namespace is `kube-ovn-operator`. For a custom namespace run `make olm-prerequisites-render OLM_NAMESPACE=<namespace>` and apply `dist/olm/prerequisites.yaml`. Only the exact Operator ServiceAccount identities change and the renderer needs no Helm. See [docs/olm.md](docs/olm.md) for the standalone OLM administrator procedure.
 

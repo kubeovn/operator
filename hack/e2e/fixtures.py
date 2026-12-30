@@ -40,11 +40,12 @@ def main():
     repo, _, tag = env["OPERATOR_IMAGE"].rpartition(":")
     if not repo or not tag or "/" in tag or "@" in env["OPERATOR_IMAGE"]:
         raise SystemExit("OPERATOR_IMAGE must be a tagged Docker image")
-    # kube-proxy and management Pods start before the primary CNI exists.
-    tolerations = [{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}]
     operator = {"image": {"repository": repo, "tag": tag, "pullPolicy": "IfNotPresent"}}
     if suite in operator_nodes:
         operator["nodeSelector"] = operator_selector
+    # Each host-network replica needs the same health port on a distinct node.
+    if len(operator_nodes.get(suite, nodes)) == 1:
+        operator["replicas"] = 1
     # In the default release namespace Helm uses the Chart's namespace value.
     if env.get("E2E_OPERATOR_NAMESPACE") == "default":
         operator["namespace"] = "default"
@@ -58,7 +59,6 @@ def main():
     else:
         spec["config"] = {
             "namespace": env["E2E_OPERAND_NAMESPACE"],
-            "global": {"tolerations": tolerations},
             "central": {"replicas": int(env["CENTRAL_REPLICAS"]), "nodeSelector": selector},
             "agent": {"tunnelInterface": {"default": "eth0"}},
             "networking": {

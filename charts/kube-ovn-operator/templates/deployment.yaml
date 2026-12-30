@@ -6,6 +6,10 @@
 {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $healthPort)) (gt (int $healthPort) 65535) -}}
 {{- fail "operator.healthProbe.port must be an integer from 1 to 65535" -}}
 {{- end -}}
+{{- $replicas := .Values.operator.replicas | toString -}}
+{{- if or (not (regexMatch "^(0|[1-9][0-9]{0,9})$" $replicas)) (gt (int64 $replicas) 2147483647) -}}
+{{- fail "operator.replicas must be a non-negative 32-bit integer" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,7 +18,7 @@ metadata:
   labels:
     {{- include "kubeovn-operator.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ $replicas }}
   strategy:
     type: {{ $strategyType }}
     {{- if and (eq $strategyType "RollingUpdate") .Values.operator.strategy.rollingUpdate }}

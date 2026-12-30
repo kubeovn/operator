@@ -4,6 +4,9 @@
 operator:
   # A non-default Helm release namespace takes precedence.
   namespace: kube-ovn-operator
+  # Each replica needs a distinct node for the host-network health port.
+  # Set this to 1 when only one node is eligible.
+  replicas: 2
   image:
     repository: docker.io/kubeovn/operator
     tag: ""
@@ -12,18 +15,30 @@ operator:
   # The kubelet probes the primary Pod IP on this TCP port.
   healthProbe:
     port: 8081
-  nodeSelector: {}
+  nodeSelector:
+    kubernetes.io/os: linux
   resources: {}
-  # Lets the host-network Operator schedule while Nodes are NotReady before a
-  # primary CNI exists. Replace the list to override it or set [] to clear it.
+  # Allow bootstrap before the primary CNI is ready and on control-plane nodes.
+  # Replace this list to override it or set [] to clear it.
   tolerations:
     - key: node.kubernetes.io/not-ready
       operator: Exists
       effect: NoSchedule
+    - key: node.kubernetes.io/network-unavailable
+      operator: Exists
+      effect: NoSchedule
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+    - key: node-role.kubernetes.io/master
+      operator: Exists
+      effect: NoSchedule
+    - key: CriticalAddonsOnly
+      operator: Exists
+      effect: NoSchedule
   strategy:
     type: RollingUpdate
-    # Scale down the old ReplicaSet without waiting for a Ready surge Pod on a
-    # single eligible node. The old Pod holds the health port until it exits.
+    # Free a health port before starting the replacement Pod.
     rollingUpdate:
       maxSurge: 0
       maxUnavailable: 1
@@ -35,5 +50,7 @@ cluster:
   # This never templates Kube-OVN operand workloads.
   create: false
   # Fresh installs default spec.config.namespace to kube-system.
+  # The controller defaults to the Central replica count (3 or 1), monitor to 1.
+  # Omit component selectors and tolerations to use Kube-OVN's native defaults.
   # Keep config absent for Adopt so the existing workload namespace is imported.
   spec: {}

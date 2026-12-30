@@ -78,7 +78,6 @@ spec:
         - "--secure-serving=false"
         - "--tls-min-version=TLS13"
         - "--tls-max-version=TLS13"
-        - "--tls-curve-preferences=X25519MLKEM768"
         - "--log_file=/var/log/kube-ovn/kube-ovn-monitor.log"
         - "--logtostderr=false"
         - "--alsologtostderr=true"

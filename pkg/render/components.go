@@ -10,6 +10,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -104,7 +105,12 @@ func newComponentRenderer(in model.RenderInput) (*componentRenderer, error) {
 	raw["namespace"] = in.Namespace
 	if replicas, ok, err := componentInt64At(raw, "central", "replicas"); err != nil {
 		return nil, err
-	} else if ok && replicas != int64(count) {
+	} else if !ok {
+		// Partial render inputs still have the exact membership from the Services.
+		if err := unstructured.SetNestedField(raw, int64(count), "central", "replicas"); err != nil {
+			return nil, err
+		}
+	} else if replicas != int64(count) {
 		return nil, fmt.Errorf("central.replicas %d does not match %d member Service IPs", replicas, count)
 	}
 

@@ -193,6 +193,7 @@ func TestDeliveryCSVParity(t *testing.T) {
 		!reflect.DeepEqual(csvDeployment.Strategy, deployment.Spec.Strategy) ||
 		csvPod.ServiceAccountName != helmPod.ServiceAccountName ||
 		csvPod.HostNetwork != helmPod.HostNetwork ||
+		!reflect.DeepEqual(csvPod.NodeSelector, helmPod.NodeSelector) ||
 		!reflect.DeepEqual(csvPod.Tolerations, helmPod.Tolerations) {
 		t.Error("CSV deployment differs from Helm render")
 	}

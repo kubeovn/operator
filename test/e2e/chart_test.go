@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,8 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 	ginkgo.It("creates the singleton once before Operator readiness and changes only the Operator strategy on upgrade", func(ctx ginkgo.SpecContext) {
 		valuesPath := chartE2ERequireValuesPath()
 		values := chartE2ELoadValues(valuesPath)
+		replicas, err := chartE2EOperatorReplicas(values.Operator)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		chartPath := chartE2EChartPath()
 		releaseName := chartE2EChartName
 		operatorNamespace := f.OperatorNamespace
@@ -78,25 +81,26 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 			"--timeout", timeout.String(),
 		)
 
-		ginkgo.By("verifying the held Operator Deployment has desired replica 1, zero ready replicas, and a selector that matches no Node")
+		ginkgo.By("verifying every requested Operator Pod is held by the unmatched selector")
 		heldDeployment := &appsv1.Deployment{}
 		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: operatorNamespace, Name: fullname}, heldDeployment)).To(gomega.Succeed())
 		chartE2EExpectOperatorDeployment(heldDeployment, operatorNamespace, fullname, values.Operator)
-		gomega.Expect(heldDeployment.Spec.Replicas).NotTo(gomega.BeNil())
-		gomega.Expect(*heldDeployment.Spec.Replicas).To(gomega.Equal(int32(1)))
+		gomega.Expect(heldDeployment.Spec.Replicas).To(gomega.HaveValue(gomega.Equal(replicas)))
 		gomega.Expect(heldDeployment.Spec.Template.Spec.NodeSelector).To(gomega.HaveKeyWithValue(chartE2EHoldLabel, chartE2EHoldValue))
 		gomega.Expect(heldDeployment.Status.ReadyReplicas).To(gomega.Equal(int32(0)), "the held Operator Deployment must have zero ready replicas")
 		gomega.Expect(heldDeployment.Status.AvailableReplicas).To(gomega.Equal(int32(0)), "the held Operator Deployment must have zero available replicas")
-		var heldPod corev1.Pod
+		var heldPods []corev1.Pod
 		gomega.Eventually(func(g gomega.Gomega) {
 			pods, err := deploymentPods(ctx, f.Client, heldDeployment)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
-			g.Expect(pods).To(gomega.HaveLen(1), "the held Operator Deployment must own exactly one Pod")
-			pod := pods[0]
-			g.Expect(pod.Spec.NodeName).To(gomega.BeEmpty(), "held Operator Pod %s/%s must remain unscheduled", pod.Namespace, pod.Name)
-			g.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodPending), "held Operator Pod %s/%s must remain Pending", pod.Namespace, pod.Name)
-			g.Expect(frameworkPodReady(&pod)).To(gomega.BeFalse(), "held Operator Pod %s/%s must not be Ready", pod.Namespace, pod.Name)
-			heldPod = pod
+			g.Expect(pods).To(gomega.HaveLen(int(replicas)))
+			for i := range pods {
+				pod := &pods[i]
+				g.Expect(pod.Spec.NodeName).To(gomega.BeEmpty(), "held Operator Pod %s/%s must remain unscheduled", pod.Namespace, pod.Name)
+				g.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodPending), "held Operator Pod %s/%s must remain Pending", pod.Namespace, pod.Name)
+				g.Expect(frameworkPodReady(pod)).To(gomega.BeFalse(), "held Operator Pod %s/%s must not be Ready", pod.Namespace, pod.Name)
+			}
+			heldPods = pods
 		}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 
 		ginkgo.By("verifying the post-install hook stored the singleton before any Operator readiness or reconciliation")
@@ -113,8 +117,11 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 		chartE2EExpectManagementReleaseBoundary(ctx, releaseName, operatorNamespace, true)
 		blockedE2EAssertNoResources(ctx)
 		frameworkAssertNoOperatorStateConfigMap(ctx, operandNamespace(ctx))
-		_, _ = fmt.Fprintf(ginkgo.GinkgoWriter, "held Operator Deployment desiredReplicas=%d readyReplicas=%d pod=%s/%s phase=%s nodeName=%q, KubeOVNInstallation UID=%s\n",
-			*heldDeployment.Spec.Replicas, heldDeployment.Status.ReadyReplicas, heldPod.Namespace, heldPod.Name, heldPod.Status.Phase, heldPod.Spec.NodeName, heldUID)
+		for i := range heldPods {
+			pod := &heldPods[i]
+			_, _ = fmt.Fprintf(ginkgo.GinkgoWriter, "held Operator Deployment desiredReplicas=%d readyReplicas=%d pod=%s/%s phase=%s nodeName=%q, KubeOVNInstallation UID=%s\n",
+				replicas, heldDeployment.Status.ReadyReplicas, pod.Namespace, pod.Name, pod.Status.Phase, pod.Spec.NodeName, heldUID)
+		}
 
 		ginkgo.By("waiting for both management CRDs to be established")
 		for _, crdName := range []string{
@@ -143,7 +150,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 		)
 
 		ginkgo.By("verifying the restored Operator Deployment becomes Ready with the original selector")
-		deployment := chartE2EWaitForOperatorDeployment(ctx, operatorNamespace, fullname, timeout, poll)
+		deployment := chartE2EWaitForOperatorDeployment(ctx, operatorNamespace, fullname, replicas, timeout, poll)
 		chartE2EExpectOperatorDeployment(deployment, operatorNamespace, fullname, values.Operator)
 		gomega.Expect(deployment.Spec.Template.Spec.NodeSelector).NotTo(gomega.HaveKey(chartE2EHoldLabel), "the restore upgrade must remove the temporary hold selector")
 
@@ -172,14 +179,14 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 
 		ginkgo.By("changing only operator.strategy from RollingUpdate to Recreate through the same release")
 		overridePath := filepath.Join(ginkgo.GinkgoT().TempDir(), "recreate-strategy.yaml")
-		err := os.WriteFile(overridePath, []byte("operator:\n  strategy:\n    type: Recreate\n"), 0o600)
+		err = os.WriteFile(overridePath, []byte("operator:\n  strategy:\n    type: Recreate\n"), 0o600)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		installationBeforeUpgrade := currentInstallation.DeepCopy()
 		templateBeforeUpgrade := deployment.Spec.Template.DeepCopy()
 		generationBeforeUpgrade := deployment.Generation
 		podUIDsBeforeUpgrade := chartE2EOperatorPodUIDs(ctx, deployment)
-		gomega.Expect(podUIDsBeforeUpgrade).To(gomega.HaveLen(1), "the single-replica Operator Deployment must own exactly one Pod before upgrade")
+		gomega.Expect(podUIDsBeforeUpgrade).To(gomega.HaveLen(int(replicas)))
 
 		chartE2ERunHelm(ctx,
 			"upgrade", releaseName, chartPath,
@@ -197,6 +204,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 			current := &appsv1.Deployment{}
 			g.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: operatorNamespace, Name: fullname}, current)).To(gomega.Succeed())
 			g.Expect(current.Generation).To(gomega.BeNumerically(">", generationBeforeUpgrade))
+			g.Expect(current.Spec.Replicas).To(gomega.HaveValue(gomega.Equal(replicas)))
 			g.Expect(current.Spec.Strategy.Type).To(gomega.Equal(appsv1.RecreateDeploymentStrategyType))
 			g.Expect(current.Spec.Strategy.RollingUpdate).To(gomega.BeNil())
 			g.Expect(current.Status.ObservedGeneration).To(gomega.BeNumerically(">=", current.Generation))
@@ -206,7 +214,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 		gomega.Consistently(func(g gomega.Gomega) {
 			uids, listErr := chartE2EListOperatorPodUIDs(ctx, deployment)
 			g.Expect(listErr).NotTo(gomega.HaveOccurred())
-			g.Expect(uids).To(gomega.Equal(podUIDsBeforeUpgrade), "a strategy-only chart upgrade must not recycle the Operator Pod")
+			g.Expect(uids).To(gomega.Equal(podUIDsBeforeUpgrade), "a strategy-only chart upgrade must not recycle any Operator Pod")
 		}, 4*time.Second, poll).WithContext(ctx).Should(gomega.Succeed())
 
 		ginkgo.By("verifying the existing Installation intent, native policy identities, and single release identity are preserved")
@@ -271,6 +279,22 @@ func chartE2ELoadValues(path string) chartE2EValues {
 		gomega.Expect(exists).To(gomega.BeFalse(), "E2E_CHART_VALUES must not define the temporary hold label %s", chartE2EHoldLabel)
 	}
 	return values
+}
+
+func chartE2EOperatorReplicas(operator map[string]any) (int32, error) {
+	value, ok := operator["replicas"]
+	if !ok {
+		return 2, nil
+	}
+	raw := fmt.Sprint(value)
+	if number, ok := value.(float64); ok {
+		raw = strconv.FormatFloat(number, 'f', -1, 64)
+	}
+	count, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || count < 1 || strconv.FormatInt(count, 10) != raw {
+		return 0, fmt.Errorf("the chart readiness test requires operator.replicas to be a positive 32-bit integer, got %v", value)
+	}
+	return int32(count), nil
 }
 
 func chartE2EChartPath() string {
@@ -348,16 +372,16 @@ func chartE2EWaitForCRD(ctx context.Context, name string, timeout, poll time.Dur
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 }
 
-func chartE2EWaitForOperatorDeployment(ctx context.Context, namespace, name string, timeout, poll time.Duration) *appsv1.Deployment {
+func chartE2EWaitForOperatorDeployment(ctx context.Context, namespace, name string, replicas int32, timeout, poll time.Duration) *appsv1.Deployment {
 	ginkgo.GinkgoHelper()
 	deployment := &appsv1.Deployment{}
 	gomega.Eventually(func(g gomega.Gomega) {
 		g.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, deployment)).To(gomega.Succeed())
-		g.Expect(deployment.Spec.Replicas).NotTo(gomega.BeNil())
-		g.Expect(*deployment.Spec.Replicas).To(gomega.Equal(int32(1)))
+		g.Expect(deployment.Spec.Replicas).To(gomega.HaveValue(gomega.Equal(replicas)))
 		g.Expect(deployment.Status.ObservedGeneration).To(gomega.BeNumerically(">=", deployment.Generation))
-		g.Expect(deployment.Status.ReadyReplicas).To(gomega.Equal(int32(1)))
-		g.Expect(deployment.Status.AvailableReplicas).To(gomega.Equal(int32(1)))
+		g.Expect(deployment.Status.UpdatedReplicas).To(gomega.Equal(replicas))
+		g.Expect(deployment.Status.ReadyReplicas).To(gomega.Equal(replicas))
+		g.Expect(deployment.Status.AvailableReplicas).To(gomega.Equal(replicas))
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 	return deployment
 }
@@ -722,7 +746,7 @@ func chartE2EOperatorPodUIDs(ctx context.Context, deployment *appsv1.Deployment)
 }
 
 func chartE2EListOperatorPodUIDs(ctx context.Context, deployment *appsv1.Deployment) ([]types.UID, error) {
-	pods, err := deploymentPods(ctx, f.Client, deployment)
+	pods, err := activeDeploymentPods(ctx, deployment)
 	if err != nil {
 		return nil, err
 	}

@@ -103,8 +103,8 @@ func applyDefaults(cfg object) {
 			"databaseInactivityProbeIntervalMs": int64(180000), "leaderCheckIntervalSeconds": int64(5),
 		},
 		"controller": object{
-			"replicas": int64(1), "priorityClassName": "system-cluster-critical",
-			"workerNum": int64(3), "gcInterval": "360s", "inspectInterval": "20s", "ovnTimeout": "60s",
+			"priorityClassName": "system-cluster-critical",
+			"workerNum":         int64(3), "gcInterval": "360s", "inspectInterval": "20s", "ovnTimeout": "60s",
 			"leaderElection": object{"leaseDuration": "30s", "renewDeadline": "20s", "retryPeriod": "6s"},
 			"ovsdb":          object{"connectionTimeout": "3s", "maxRetries": int64(60), "inactivityTimeout": "10s"},
 			"logicalSwitch":  object{"dnatModifyDestinationMac": true, "conntrackSkipDestinationLportIps": false},
@@ -145,6 +145,8 @@ func applyDefaults(cfg object) {
 		},
 		"logging": object{"directory": "/var/log"}, "kubelet": object{"directory": "/var/lib/kubelet"},
 	})
+	// The native chart sizes the controller from the Central member count.
+	fill(section(cfg, "controller"), object{"replicas": lookup(cfg, "central.replicas")})
 	net := section(cfg, "networking")
 	for _, family := range families {
 		if !family.active(net["stack"]) {

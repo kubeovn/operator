@@ -15,10 +15,12 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
+	"github.com/kubeovn/kube-ovn-operator/pkg/config"
 )
 
 const (
@@ -134,12 +136,14 @@ var _ = ginkgo.Describe("Declarative reconciliation", ginkgo.Label("reconcile"),
 		previousPods := reconcileDeploymentPodUIDs(ctx, namespace, reconcileControllerDeployment)
 		gomega.Expect(previousPods).NotTo(gomega.BeEmpty())
 
-		ginkgo.By("writing an explicit value equal to the effective controller default")
-		reconcilePatchSpec(ctx, map[string]any{
-			"config": map[string]any{
-				"controller": reconcileSemanticNoopControllerPatch(baseline, controller),
-			},
-		})
+		ginkgo.By("toggling a controller field between its explicit and implicit default")
+		patch, err := reconcileSemanticNoopControllerPatch(before)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		if patch == nil {
+			ginkgo.Skip("all tested controller fields have explicit non-default values")
+		}
+		updated := reconcilePatchSpec(ctx, map[string]any{"config": map[string]any{"controller": patch}})
+		gomega.Expect(updated.Generation).To(gomega.BeNumerically(">", before.Generation))
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			current, getErr := reconcileFetchInstallation(ctx)
@@ -536,33 +540,33 @@ func reconcileBaselineWithStrategies(
 	return restore
 }
 
-func reconcileSemanticNoopControllerPatch(
-	baseline *operatorv1.KubeOVNInstallation,
-	live *appsv1.Deployment,
-) map[string]any {
-	controller := (*operatorv1.ControllerConfig)(nil)
-	if baseline.Spec.Config != nil {
-		controller = baseline.Spec.Config.Controller
+func reconcileSemanticNoopControllerPatch(baseline *operatorv1.KubeOVNInstallation) (map[string]any, error) {
+	spec, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&baseline.Spec)
+	if err != nil {
+		return nil, err
 	}
-	if controller == nil || controller.Replicas == nil {
-		return map[string]any{"replicas": *live.Spec.Replicas}
+	raw, _ := spec["config"].(map[string]any)
+	current, _ := raw["controller"].(map[string]any)
+	// Only Central's replica count affects the controller defaults tested here.
+	input := map[string]any{}
+	if central, ok := raw["central"].(map[string]any); ok {
+		if replicas, set := central["replicas"]; set {
+			input["central"] = map[string]any{"replicas": replicas}
+		}
 	}
-	if controller.WorkerNum == nil {
-		return map[string]any{"workerNum": int64(3)}
+	defaults, err := config.Resolve(input)
+	if err != nil {
+		return nil, err
 	}
-	if controller.GCInterval == nil {
-		return map[string]any{"gcInterval": "360s"}
+	controller := defaults["controller"].(map[string]any)
+	for _, key := range []string{"replicas", "workerNum", "gcInterval", "inspectInterval", "ovnTimeout"} {
+		if value, set := current[key]; !set {
+			return map[string]any{key: controller[key]}, nil
+		} else if value == controller[key] {
+			return map[string]any{key: nil}, nil
+		}
 	}
-	if controller.InspectInterval == nil {
-		return map[string]any{"inspectInterval": "20s"}
-	}
-	if controller.OVNTimeout == nil {
-		return map[string]any{"ovnTimeout": "60s"}
-	}
-	if *controller.Replicas == 1 && *live.Spec.Replicas == 1 {
-		return map[string]any{"replicas": nil}
-	}
-	return map[string]any{"replicas": *live.Spec.Replicas}
+	return nil, nil
 }
 
 func reconcileRestoreInstallation(ctx context.Context, baseline *operatorv1.KubeOVNInstallation) {

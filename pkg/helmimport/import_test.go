@@ -221,7 +221,7 @@ func TestLiveSettingsAndDrift(t *testing.T) {
 	f := newFixture(1)
 	ctrl := clientDeployment("kube-ovn-controller", "--enable-np=false", "--np-enforcement=lax", "--ovsdb-con-timeout=0", "--ovsdb-con-maxretry=0", "--enable-lb=false", "--default-exclude-ips=", "--secure-serving=true", "--tls-min-version=TLSv1.2", "--tls-cipher-suites=TLS_AES_128_GCM_SHA256", "--vmodule=client=2")
 	ctrl.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "KUBE_OVN_TLS_ROTATION_INTERVAL", Value: "0"}, {Name: "GOGC", Value: "off"}}
-	monitor := clientDeployment("kube-ovn-monitor")
+	monitor := clientDeployment("kube-ovn-monitor", "--tls-curve-preferences=X25519MLKEM768")
 	monitor.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType
 	ovs := &appsv1.DaemonSet{
 		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"}, ObjectMeta: owned("ovs-ovn"),
@@ -238,6 +238,7 @@ func TestLiveSettingsAndDrift(t *testing.T) {
 	s := f.success(t)
 	checkConfig(t, s, map[string]any{
 		"central.replicas": int64(1), "central.strategy": nil,
+		"controller.replicas": int64(2), "monitor.replicas": int64(2),
 		"controller.strategy.rollingUpdate.maxSurge": "50%", "controller.strategy.rollingUpdate.maxUnavailable": int64(0),
 		"monitor.strategy.type": "Recreate", "monitor.strategy.rollingUpdate": nil,
 		"controller.ovsdb.connectionTimeout": "0s", "controller.ovsdb.maxRetries": int64(0),

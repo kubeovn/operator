@@ -82,6 +82,12 @@ class KindWorkflow(unittest.TestCase):
                 return
             if params[4:7] == ["get", "node", name + "-worker2"]:
                 return "old-worker-uid"
+            if params[4:7] == ["get", "node", name + "-control-plane"] and self.workers:
+                return '{"spec":{"taints":[{"key":"node-role.kubernetes.io/control-plane","effect":"NoSchedule"}]}}'
+            if params[4:6] == ["taint", "node"]:
+                self.assertEqual(params[6], name + "-control-plane")
+                self.events.append(" ".join(params[7:]))
+                return
             if "nodes" in params:
                 return '{"items":[{"metadata":{"name":"a"}},{"metadata":{"name":"b"}}]}'
             if "ovncentralmembers" in params:
@@ -218,6 +224,7 @@ class KindWorkflow(unittest.TestCase):
 
     def test_default_install_flow_starts_with_install(self):
         kind.main("run")
+        self.assertIn("node-role.kubernetes.io/control-plane:NoSchedule-", self.events)
         self.assertEqual(self.suites, ["install", "smoke", "admission", "network"])
         self.assertNotIn("management", self.suites)
         self.assertEqual(self.events.count("install.sh"), 1)
@@ -225,6 +232,9 @@ class KindWorkflow(unittest.TestCase):
     def test_management_flow_is_independent(self):
         os.environ["KIND_SUITE"] = "management"
         kind.main("run")
+        taint = "node-role.kubernetes.io/control-plane:NoSchedule"
+        self.assertLess(self.events.index(taint), self.events.index("install.sh"))
+        self.assertNotIn(taint + "-", self.events)
         self.assertEqual(self.suites, ["management", "blocked"])
         self.assertNotIn("install", self.suites)
         self.assertEqual(self.events.count("install.sh"), 1)

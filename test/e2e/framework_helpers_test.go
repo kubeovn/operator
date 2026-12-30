@@ -19,6 +19,45 @@ import (
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
 )
 
+func TestChartOperatorReplicas(t *testing.T) {
+	g := gomega.NewWithT(t)
+	got, err := chartE2EOperatorReplicas(nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(got).To(gomega.Equal(int32(2)))
+	for _, value := range []any{1.0, "1"} {
+		got, err = chartE2EOperatorReplicas(map[string]any{"replicas": value})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(got).To(gomega.Equal(int32(1)))
+	}
+	for _, invalid := range []any{nil, true, 0.0, -1.0, 1.5, "01", "2147483648", "two"} {
+		_, err := chartE2EOperatorReplicas(map[string]any{"replicas": invalid})
+		g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("operator.replicas")), "input %v", invalid)
+	}
+}
+
+func TestReconcileSemanticNoopWithExplicitControllerReplicas(t *testing.T) {
+	g := gomega.NewWithT(t)
+	in := &operatorv1.KubeOVNInstallation{}
+	in.Spec.Config = &operatorv1.Config{
+		Central: &operatorv1.CentralConfig{Replicas: ptr.To[int32](3)},
+		Controller: &operatorv1.ControllerConfig{
+			Replicas: ptr.To[int32](1), WorkerNum: ptr.To[int32](3),
+			GCInterval: ptr.To("360s"), InspectInterval: ptr.To("20s"), OVNTimeout: ptr.To("60s"),
+		},
+	}
+	patch, err := reconcileSemanticNoopControllerPatch(in)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(patch).To(gomega.Equal(map[string]any{"workerNum": nil}))
+
+	in.Spec.Config.Controller.WorkerNum = ptr.To[int32](4)
+	in.Spec.Config.Controller.GCInterval = ptr.To("300s")
+	in.Spec.Config.Controller.InspectInterval = ptr.To("30s")
+	in.Spec.Config.Controller.OVNTimeout = ptr.To("90s")
+	patch, err = reconcileSemanticNoopControllerPatch(in)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(patch).To(gomega.BeNil())
+}
+
 func TestInstallationReadyRequiresCurrentConditions(t *testing.T) {
 	in := &operatorv1.KubeOVNInstallation{}
 	in.Generation = 2

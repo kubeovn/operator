@@ -17,6 +17,8 @@ Helm and OLM Classic are independent management-plane alternatives. Install only
 
 The default configuration installs both management CRDs, RBAC, the native admission policies and the host-networked Operator Deployment. It creates no `KubeOVNInstallation`, `OVNCentralMember`, operand workload or ConfigMap.
 
+The two Operator replicas use a Lease to elect one active manager. Each replica needs the health port on a separate Linux node. With only one eligible node, add `--set operator.replicas=1` on install and upgrade to avoid a second Pod staying Pending.
+
 ```sh
 helm install kube-ovn-operator ./charts/kube-ovn-operator \
   --namespace kube-ovn-operator \
@@ -95,6 +97,20 @@ helm install kube-ovn-operator ./charts/kube-ovn-operator \
 
 Then run the same rollout and Available checks above.
 
+For a fresh single-node cluster without a master label, use these values instead. Adjust the network CIDRs and tunnel interface for the cluster. `operator.replicas` controls the management Deployment independently of Central. The Kube-OVN controller defaults to one replica in this example.
+
+```yaml
+operator:
+  replicas: 1
+cluster:
+  create: true
+  spec:
+    config:
+      central:
+        replicas: 1
+        nodeSelector: {}
+```
+
 For Central on Nodes without the master label, use `cluster.spec.config.central.nodeSelector: {}`. Omitting the field or setting it to `null` inherits `global.nodeSelector`, falling back to `kube-ovn/role=master`. On empty hostPath storage the upstream image starts standalone databases for `replicas: 1` and three-member Raft groups for `replicas: 3`. Existing one-member Raft groups retain their format during adoption.
 
 Template validation rejects an empty `cluster.spec`, an unsupported `spec.adoption.mode`, a fresh Installation without a `spec.config` object, and an `Adopt` Installation that includes `spec.config` or lacks `adoption.releaseName` and `adoption.releaseNamespace`.
@@ -147,25 +163,31 @@ helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
 | Value | Default | Purpose |
 |---|---|---|
 | `operator.namespace` | `kube-ovn-operator` | Operator namespace when Helm uses `default`. Any other Helm release namespace takes precedence. |
+| `operator.replicas` | `2` | Number of Operator Pods. Set to `1` for a single eligible node. |
 | `operator.image.repository` | `docker.io/kubeovn/operator` | Operator image repository. |
 | `operator.image.tag` | Chart `appVersion` | Operator image tag. |
 | `operator.image.pullPolicy` | `IfNotPresent` | Operator image pull policy. |
 | `operator.imagePullSecrets` | `[]` | Optional image pull secret references. |
 | `operator.healthProbe.port` | `8081` | TCP port for `/healthz` and `/readyz` on the primary Pod IP. |
-| `operator.nodeSelector` | `{}` | Node labels selecting Operator Pods. |
+| `operator.nodeSelector` | `kubernetes.io/os: linux` | Additional labels narrow the set of eligible Linux nodes. |
 | `operator.resources` | `{}` | Operator container requests and limits. |
-| `operator.tolerations` | one `Exists` toleration for `node.kubernetes.io/not-ready` with effect `NoSchedule` | Lets the host-network Operator schedule on a fresh all-NotReady cluster before a primary CNI exists. Replace the list to override it or set `[]` to clear it. No control-plane or `NoExecute` toleration is added by default. |
+| `operator.tolerations` | Five `Exists` tolerations for `NoSchedule` | Allow bootstrap on control-plane nodes and before the primary CNI is ready. Replace the list to override it or set `[]` to clear it. |
 | `operator.strategy.type` | `RollingUpdate` | Native Deployment strategy, `RollingUpdate` or `Recreate`. |
 | `operator.strategy.rollingUpdate` | `maxSurge: 0`, `maxUnavailable: 1` | Native rolling limits that scale down the old ReplicaSet without waiting for a Ready surge Pod on a single eligible node. Overrides remain available for multi-node eligibility and are omitted for `Recreate`. |
 | `cluster.create` | `false` | Render the one-time `post-install` Installation hook when no `KubeOVNInstallation/cluster` exists. |
 | `cluster.spec` | `{}` | `KubeOVNInstallation.spec` used only when `cluster.create` is true. |
 | `cluster.spec.config.namespace` | `kube-system` | Namespace of the network components on fresh installation. Immutable once set. Omit the entire `config` block on adoption. |
+| `cluster.spec.config.central.replicas` | `3` | Number of Central members, either `1` or `3`. |
+| `cluster.spec.config.controller.replicas` | Central member count | Number of Kube-OVN controller Pods. |
+| `cluster.spec.config.monitor.replicas` | `1` | Number of Kube-OVN monitor Pods. |
 
-The Operator runs one `hostNetwork: true` replica to reach the API before the primary CNI is available. The health server binds only to `status.podIP`, the primary IPv4 or IPv6 address the kubelet probes. With host networking this is normally the node's primary IP. Choose a free port on eligible nodes with `--set operator.healthProbe.port=18081`. Both probes use the named `health` port.
+The Operator uses `hostNetwork: true` to reach the API before the primary CNI is available. The health server binds only to `status.podIP`, the primary IPv4 or IPv6 address the kubelet probes. With host networking this is normally the node's primary IP. Choose a free port on eligible nodes with `--set operator.healthProbe.port=18081`. Both probes use the named `health` port.
 
 The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) allow scaling down the old ReplicaSet without waiting for a Ready surge Pod. On a single eligible node the replacement Pod may briefly remain `Pending` until the old Pod releases the health port. Only `Recreate` waits for old Pods to terminate before starting replacements. Reconciliation pauses briefly during rotation while server-side CEL and native admission policies remain active. Explicit `operator.strategy.rollingUpdate` overrides remain available for multi-node eligibility. Operand rollout strategies and replicas are unchanged.
 
-The default `operator.tolerations` value contains one explicit `Exists` toleration for `node.kubernetes.io/not-ready` with effect `NoSchedule` so the host-network Operator can start before Nodes become Ready on a cluster with no primary CNI yet. It adds no wildcard, control-plane, or `NoExecute` toleration. Replace the list to override it or set it to `[]` to clear it. Scheduling on Nodes with a dedicated control-plane taint is separate. If you select or allow such Nodes, add the corresponding `node-role.kubernetes.io/control-plane` toleration explicitly.
+The Operator tolerates `node.kubernetes.io/not-ready`, `node.kubernetes.io/network-unavailable`, `node-role.kubernetes.io/control-plane`, `node-role.kubernetes.io/master` and `CriticalAddonsOnly` with effect `NoSchedule`. Tolerations allow scheduling on control-plane nodes without requiring them.
+
+The Operator resolves network component defaults when it processes the Installation. On fresh installs, the standard Kube-OVN workloads select Linux nodes. The controller and monitor tolerate `NoSchedule` and `CriticalAddonsOnly`. Central, OVS, CNI and pinger also tolerate `NoExecute`. Omit `cluster.spec.config.global.tolerations` to preserve those differences. Explicit component settings and values imported during adoption take precedence.
 
 Changing only `operator.strategy` does not change the Deployment Pod template. The Deployment controller applies the requested native strategy when a Pod template change rolls out. Other `operator` values also leave the existing `KubeOVNInstallation` spec untouched.
 

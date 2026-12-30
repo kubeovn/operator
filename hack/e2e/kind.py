@@ -151,11 +151,15 @@ class Cluster:
         # Nodes are NotReady by design until the primary CNI has been installed.
         for node in nodes:
             run(*self.kubectl, "wait", "--for=create", "node/" + node, "--timeout=120s")
-        # Single-node Kind clusters usually have no control-plane taint.
         cp = self.name + "-control-plane"
         node = json.loads(run(*self.kubectl, "get", "node", cp, "-o", "json", capture=True))
         key = "node-role.kubernetes.io/control-plane"
-        if any(t["key"] == key and t["effect"] == "NoSchedule" for t in node["spec"].get("taints", [])):
+        tainted = any(t["key"] == key and t["effect"] == "NoSchedule" for t in node["spec"].get("taints", []))
+        # Make the default Operator tolerations necessary on the only available node.
+        if profile["KIND_SUITE"] == "management" and len(nodes) == 1:
+            if not tainted:
+                run(*self.kubectl, "taint", "node", cp, key + ":NoSchedule")
+        elif tainted:
             run(*self.kubectl, "taint", "node", cp, key + ":NoSchedule-")
 
     def workers(self, nodes):

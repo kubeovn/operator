@@ -122,7 +122,6 @@ spec:
         - "--secure-serving=false"
         - "--tls-min-version=TLS13"
         - "--tls-max-version=TLS13"
-        - "--tls-curve-preferences=X25519MLKEM768"
         - "--set-geneve-tx-off=false"
         - "--mac-learning-fallback=true"
         - "--host-tunnel-src=false"

@@ -86,9 +86,11 @@ func enableOperatorPair(ctx context.Context) *appsv1.Deployment {
 	requiredEnv("E2E_KIND_WORKERS")
 	d := &appsv1.Deployment{}
 	gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Namespace: f.OperatorNamespace, Name: f.OperatorName}, d)).To(gomega.Succeed())
-	gomega.Expect(d.Spec.Replicas).To(gomega.HaveValue(gomega.Equal(int32(1))))
-	ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) { scaleOperator(ctx, d, 1) })
-	scaleOperator(ctx, d, 2)
+	gomega.Expect(d.Spec.Replicas).To(gomega.HaveValue(gomega.BeElementOf(int32(1), int32(2))))
+	if *d.Spec.Replicas == 1 {
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) { scaleOperator(ctx, d, 1) })
+		scaleOperator(ctx, d, 2)
+	}
 	return d
 }
 

@@ -193,7 +193,7 @@ func TestComponentsFresh(t *testing.T) {
 		}
 	}
 	controller := workloads["kube-ovn-controller"].object.(*appsv1.Deployment)
-	if *controller.Spec.Replicas != 1 || controller.Spec.Strategy.RollingUpdate.MaxUnavailable.String() != "100%" {
+	if *controller.Spec.Replicas != 3 || controller.Spec.Strategy.RollingUpdate.MaxUnavailable.String() != "100%" {
 		t.Fatalf("unexpected controller defaults")
 	}
 	componentArgs(t, controller.Spec.Template.Spec.Containers[0].Args, "--default-cidr=10.16.0.0/16", "--gc-interval=360",
@@ -215,6 +215,42 @@ func TestComponentsFresh(t *testing.T) {
 	before := runtime.DeepCopyJSON(in.Config)
 	if !reflect.DeepEqual(renderComponents(t, in), workloads) || !reflect.DeepEqual(in.Config, before) {
 		t.Fatal("resolved configuration changes the output or input")
+	}
+}
+
+func TestComponentsNativePlacement(t *testing.T) {
+	in := componentInput()
+	in.ServiceIPs = in.ServiceIPs[:1]
+	in.Images["dpdk"] = "local/ovn-dpdk:v1"
+	in.Config["ovsOvn"] = componentConfig{"dpdkHybrid": componentConfig{"enabled": true}}
+	in.Config["features"] = componentConfig{"enableOvnInterconnections": true}
+	workloads := renderComponents(t, in)
+	for _, name := range []string{"kube-ovn-controller", "kube-ovn-monitor", "ovn-ic-controller"} {
+		if got := *workloads[name].object.(*appsv1.Deployment).Spec.Replicas; got != 1 {
+			t.Errorf("%s replicas = %d, want 1", name, got)
+		}
+	}
+
+	noSchedule := corev1.Toleration{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+	noExecute := corev1.Toleration{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute}
+	critical := corev1.Toleration{Operator: corev1.TolerationOpExists, Key: "CriticalAddonsOnly"}
+	central := centralDeployment(t, centralInput(t, 1), 0, 1)
+	workloads["ovn-central"] = componentResult{template: &central.Spec.Template}
+	for name, w := range workloads {
+		selector := map[string]string{corev1.LabelOSStable: "linux"}
+		tolerations := []corev1.Toleration{noSchedule, noExecute, critical}
+		switch name {
+		case "kube-ovn-controller", "kube-ovn-monitor":
+			tolerations = []corev1.Toleration{noSchedule, critical}
+		case "ovs-ovn-dpdk":
+			selector[corev1.LabelArchStable] = "amd64"
+			selector["ovn.kubernetes.io/ovs_dp_type"] = "userspace"
+			tolerations = []corev1.Toleration{{Operator: corev1.TolerationOpExists}}
+		}
+		pod := &w.template.Spec
+		if !maps.Equal(pod.NodeSelector, selector) || !reflect.DeepEqual(pod.Tolerations, tolerations) {
+			t.Errorf("%s selector = %v, tolerations = %v", name, pod.NodeSelector, pod.Tolerations)
+		}
 	}
 }
 
@@ -563,12 +599,25 @@ func TestComponentsAgentVariants(t *testing.T) {
 			in := componentInput()
 			in.ServiceIPs = []string{"10.96.0.99"}
 			in.Config = componentConfig{
-				"central":    componentConfig{"replicas": 1},
-				"features":   componentConfig{"enableTproxy": tc.tproxy},
-				"networking": componentConfig{"ipsec": componentConfig{"enabled": tc.ipsec, "keysDirectory": "/data/keys"}},
-				"agent":      componentConfig{"readinessProbe": componentConfig{"periodSeconds": 17}},
+				"central":  componentConfig{"replicas": 1},
+				"features": componentConfig{"enableTproxy": tc.tproxy},
+				"networking": componentConfig{
+					"ipsec": componentConfig{"enabled": tc.ipsec, "keysDirectory": "/data/keys"},
+					"tls":   componentConfig{"secureServing": true},
+				},
+				"agent": componentConfig{"readinessProbe": componentConfig{"periodSeconds": 17}},
 			}
 			w := renderComponents(t, in)
+			for _, name := range []string{"kube-ovn-controller", "kube-ovn-cni", "kube-ovn-monitor"} {
+				c := w[name].template.Spec.Containers[0]
+				componentArgs(t, c.Args, "--secure-serving=true", "--tls-min-version=TLS13", "--tls-max-version=TLS13")
+				if slices.ContainsFunc(c.Args, func(arg string) bool { return strings.HasPrefix(arg, "--tls-curve-preferences") }) {
+					t.Errorf("%s must allow Go to negotiate TLS groups with older kubelets", name)
+				}
+				if c.ReadinessProbe.HTTPGet.Scheme != corev1.URISchemeHTTPS || c.LivenessProbe.HTTPGet.Scheme != corev1.URISchemeHTTPS {
+					t.Errorf("%s must use HTTPS probes", name)
+				}
+			}
 			pod := w["kube-ovn-cni"].template.Spec
 			checkCentralVolume(t, pod, "ovs-ipsec-keys", "/data/keys")
 			has := func(containers []corev1.Container, name string) bool {
@@ -696,6 +745,7 @@ func TestComponentsRejectInvalidInputs(t *testing.T) {
 		{"duplicate addresses", "OVN_DB_IPS", func(in *model.RenderInput) { in.ServiceIPs = []string{"fd00::1", "fd00::01", "fd00::2"} }},
 		{"mixed addresses", "OVN_DB_IPS", func(in *model.RenderInput) { in.ServiceIPs[0] = "fd00::1" }},
 		{"mismatched bindings", "bindings", func(in *model.RenderInput) { in.Bindings = []model.Binding{{}} }},
+		{"mismatched replicas", "central.replicas", func(in *model.RenderInput) { in.Config["central"] = componentConfig{"replicas": 1} }},
 		{"unavailable image", "kubeovn", func(in *model.RenderInput) { in.Images = nil }},
 		{"dpdk missing image", "dpdk", func(in *model.RenderInput) {
 			in.Config["ovsOvn"] = componentConfig{"dpdkHybrid": componentConfig{"enabled": true}}

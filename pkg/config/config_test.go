@@ -63,7 +63,7 @@ func TestFreshDefaults(t *testing.T) {
 	cfg := resolved(t, object{})
 	for path, want := range (object{
 		"namespace": "kube-system", "central.replicas": int64(3), "central.mode": "cluster", "central.nodeSelector": object{"kube-ovn/role": "master"},
-		"central.service.type": "ClusterIP", "central.northd.threads": int64(1), "controller.replicas": int64(1), "monitor.replicas": int64(1),
+		"central.service.type": "ClusterIP", "central.northd.threads": int64(1), "controller.replicas": int64(3), "monitor.replicas": int64(1),
 		"networking.stack": "IPv4", "networking.pods.cidr": object{"v4": "10.16.0.0/16"}, "networking.pods.gateways": object{"v4": "10.16.0.1"},
 		"networking.services.cidr.v4": "10.96.0.0/12", "networking.join.cidr.v4": "100.64.0.0/16",
 		"networking.pods.mtu": int64(0), "networking.networkType": "geneve", "networking.tunnelType": "geneve", "networking.pods.subnetName": "ovn-default",
@@ -86,6 +86,11 @@ func TestFreshDefaults(t *testing.T) {
 	}
 	section(cfg, "central")["replicas"] = int64(1)
 	expectAt(t, resolved(t, object{}), "central.replicas", int64(3))
+}
+
+func TestControllerReplicaDefaults(t *testing.T) {
+	expectAt(t, resolved(t, input("central.replicas", int64(1))), "controller.replicas", int64(1))
+	expectAt(t, resolved(t, input("controller.replicas", int64(1))), "controller.replicas", int64(1))
 }
 
 func TestCentralSelectorPresence(t *testing.T) {
