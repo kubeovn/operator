@@ -146,7 +146,7 @@ Each branch carries its own [`config/kube-ovn/release.json`](config/kube-ovn/rel
 
 After all checks pass, CI combines both native builds into one OCI image index
 and verifies that it contains `linux/amd64` and `linux/arm64`. Only the following
-pushes to `kubeovn/operator` publish to `docker.io/kubeovn/kube-ovn-operator`.
+pushes to `kubeovn/operator` publish to `docker.io/kubeovn/operator`.
 
 | Push | Image tags |
 |---|---|
@@ -167,7 +167,7 @@ To build a local image, run the following commands.
 
 ```sh
 make verify-release
-make image VERSION=v0.1.0 IMAGE=registry.example.com/kubeovn/kube-ovn-operator TAG=v0.1.0
+make image VERSION=v0.1.0 IMAGE=registry.example.com/kubeovn/operator TAG=v0.1.0
 ```
 
 ## Install the management plane

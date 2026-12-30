@@ -12,6 +12,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
 
 const (
@@ -167,6 +169,24 @@ func TestDeliveryCSVParity(t *testing.T) {
 	csvDeployment := csvInstall.Deployments[0].Spec
 	csvPod := csvDeployment.Template.Spec
 	helmPod := deployment.Spec.Template.Spec
+	manifest, err := release.Load(filepath.Join(deliveryRepoRoot, "config", "kube-ovn", "release.json"))
+	deliveryMust(t, err)
+	manager, err := os.ReadFile(filepath.Join(deliveryRepoRoot, "config", "manager", "manager.yaml"))
+	deliveryMust(t, err)
+	wantImage := "docker.io/kubeovn/operator:" + manifest.OperatorVersion
+	managerPod := decodeDeployment(t, string(manager)).Spec.Template.Spec
+	for source, image := range map[string]string{
+		"Helm": findContainer(t, helmPod.Containers, "operator").Image,
+		"OLM":  findContainer(t, managerPod.Containers, "operator").Image,
+	} {
+		if image != wantImage {
+			t.Errorf("%s default image = %q, want %q", source, image, wantImage)
+		}
+	}
+	// Bundle builds may override the default image, but both CSV references must agree.
+	if image := findContainer(t, csvPod.Containers, "operator").Image; image != annotations["containerImage"] {
+		t.Errorf("CSV deployment image %q differs from containerImage %q", image, annotations["containerImage"])
+	}
 	if !reflect.DeepEqual(csvDeployment.Selector, deployment.Spec.Selector) ||
 		!reflect.DeepEqual(csvDeployment.Strategy, deployment.Spec.Strategy) ||
 		csvPod.ServiceAccountName != helmPod.ServiceAccountName ||

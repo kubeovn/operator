@@ -41,7 +41,7 @@ uses two custom namespaces. Adoption imports the existing workload namespace.
 
 Run from the repository root on a Linux Docker host with Kind, kubectl, Helm, Python 3, Make and Go. Kubernetes `1.30` or later is required; the default Kind node image is `kindest/node:v1.34.3`. The host must support privileged Kind nodes and the OVS kernel datapath for network tests. The runner uses a private kubeconfig and creates a cluster with kube-proxy enabled and the default CNI disabled. It waits for Node registration before installing the Operator. Nodes can remain NotReady until Kube-OVN starts.
 
-Build the image with a [qualified release manifest](../../config/kube-ovn/README.md) or use an existing local image by setting `OPERATOR_IMAGE=registry.example.com/kubeovn/kube-ovn-operator:v0.1.0`. Set the same image variables for the build and the test.
+Build the image with a [qualified release manifest](../../config/kube-ovn/README.md) or use an existing local image by setting `OPERATOR_IMAGE=registry.example.com/kubeovn/operator:v0.1.0`. Set the same image variables for the build and the test.
 
 ```sh
 export VERSION=v0.1.0

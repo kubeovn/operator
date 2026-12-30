@@ -2,7 +2,7 @@ GO ?= go
 GOFLAGS ?= -mod=readonly
 GOLANGCI_LINT ?= golangci-lint
 VERSION ?= dev
-IMAGE ?= kubeovn/kube-ovn-operator
+IMAGE ?= kubeovn/operator
 TAG ?= $(VERSION)
 BINARY := bin/kube-ovn-operator
 LDFLAGS ?= -s -w -X main.version=$(VERSION)

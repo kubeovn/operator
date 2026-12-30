@@ -147,7 +147,7 @@ helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
 | Value | Default | Purpose |
 |---|---|---|
 | `operator.namespace` | `kube-ovn-operator` | Operator namespace when Helm uses `default`. Any other Helm release namespace takes precedence. |
-| `operator.image.repository` | `registry.alauda.io/kubeovn/kube-ovn-operator` | Operator image repository. |
+| `operator.image.repository` | `docker.io/kubeovn/operator` | Operator image repository. |
 | `operator.image.tag` | Chart `appVersion` | Operator image tag. |
 | `operator.image.pullPolicy` | `IfNotPresent` | Operator image pull policy. |
 | `operator.imagePullSecrets` | `[]` | Optional image pull secret references. |

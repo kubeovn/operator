@@ -16,7 +16,7 @@ concurrency:
 
 env:
   HELM_VERSION: v3.19.0
-  OPERATOR_IMAGE: kubeovn/kube-ovn-operator:ci
+  OPERATOR_IMAGE: kubeovn/operator:ci
 
 jobs:
   verify:
@@ -137,7 +137,7 @@ jobs:
     env:
       KIND_SUITE: ${{ matrix.flow }}
       E2E_BIN: ${{ github.workspace }}/bin/e2e.test
-      E2E_SOURCE_IMAGE: kubeovn/kube-ovn-operator:ci-source
+      E2E_SOURCE_IMAGE: kubeovn/operator:ci-source
       E2E_NETWORK_IMAGE: ${{ matrix.network_image }}
       E2E_TIMEOUT: 15m
     steps:

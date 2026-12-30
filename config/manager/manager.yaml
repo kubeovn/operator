@@ -38,7 +38,7 @@ spec:
           operator: Exists
       containers:
         - name: operator
-          image: "registry.alauda.io/kubeovn/kube-ovn-operator:0.1.0"
+          image: "docker.io/kubeovn/operator:v0.1.0"
           imagePullPolicy: IfNotPresent
           args:
             - --namespace=$(POD_NAMESPACE)

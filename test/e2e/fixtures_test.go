@@ -122,7 +122,7 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
 		values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "values.json"))
 		image := values["operator"].(map[string]any)["image"].(map[string]any)
-		fixtureEqual(t, "chart values", []any{values["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{true, "localhost:5000/kubeovn/kube-ovn-operator", "dev"})
+		fixtureEqual(t, "chart values", []any{values["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{true, "localhost:5000/kubeovn/operator", "dev"})
 		fixtureEqual(t, "chart cluster.spec", values["cluster"].(map[string]any)["spec"], fixtureDecode[map[string]any](t, raw)["spec"])
 		configMap := values["cluster"].(map[string]any)["spec"].(map[string]any)["config"].(map[string]any)
 		fixtureEqual(t, "chart operand namespace", configMap["namespace"], "network-components")
@@ -134,7 +134,7 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 		fixtureAssertOperatorDefaults(t, state)
 		operator := fixtureDecode[map[string]any](t, fixtureFile(t, state, "operator.json"))
 		image := operator["operator"].(map[string]any)["image"].(map[string]any)
-		fixtureEqual(t, "chart values", []any{operator["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{false, "localhost:5000/kubeovn/kube-ovn-operator", "dev"})
+		fixtureEqual(t, "chart values", []any{operator["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{false, "localhost:5000/kubeovn/operator", "dev"})
 	})
 	t.Run("explicit-default-namespace", func(t *testing.T) {
 		state := t.TempDir()
@@ -164,7 +164,7 @@ func runKindFixture(t *testing.T, state, suite, family string, nodes, replicas i
 		"PATH=" + os.Getenv("PATH"), "KIND_STATE_DIR=" + state, "KIND_SUITE=" + suite,
 		fmt.Sprintf("KIND_NODES=%d", nodes), fmt.Sprintf("CENTRAL_REPLICAS=%d", replicas),
 		"E2E_IP_FAMILY=" + family, "KIND_POD_CIDR=" + profile.pods, "KIND_SERVICE_CIDR=" + profile.services,
-		"OPERATOR_IMAGE=localhost:5000/kubeovn/kube-ovn-operator:dev",
+		"OPERATOR_IMAGE=localhost:5000/kubeovn/operator:dev",
 		"E2E_OPERAND_NAMESPACE=kube-system",
 	}, extra...)
 	if output, err := command.CombinedOutput(); err != nil {
@@ -201,7 +201,7 @@ func fixtureEqual(t *testing.T, name string, got, want any) {
 func fixtureAssertOperatorDefaults(t *testing.T, state string) {
 	t.Helper()
 	want := map[string]any{"image": map[string]any{
-		"repository": "localhost:5000/kubeovn/kube-ovn-operator",
+		"repository": "localhost:5000/kubeovn/operator",
 		"tag":        "dev",
 		"pullPolicy": "IfNotPresent",
 	}}

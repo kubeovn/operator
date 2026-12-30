@@ -5,7 +5,7 @@ operator:
   # A non-default Helm release namespace takes precedence.
   namespace: kube-ovn-operator
   image:
-    repository: registry.alauda.io/kubeovn/kube-ovn-operator
+    repository: docker.io/kubeovn/operator
     tag: ""
     pullPolicy: IfNotPresent
   imagePullSecrets: []

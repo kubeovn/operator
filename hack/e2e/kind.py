@@ -69,7 +69,7 @@ def settings(suite):
     return dict(KIND_SUITE=suite, KIND_NODES=str(nodes), CENTRAL_REPLICAS=str(replicas),
                 E2E_IP_FAMILY=family, KIND_POD_CIDR=pod, KIND_SERVICE_CIDR=service,
                 KIND_NODE_IMAGE=os.getenv("KIND_NODE_IMAGE", "kindest/node:v1.34.3"),
-                OPERATOR_IMAGE=os.getenv("OPERATOR_IMAGE", "kubeovn/kube-ovn-operator:dev"),
+                OPERATOR_IMAGE=os.getenv("OPERATOR_IMAGE", "kubeovn/operator:dev"),
                 E2E_OPERATOR_NAMESPACE=os.getenv("E2E_OPERATOR_NAMESPACE", "kube-ovn-operator"),
                 E2E_OPERAND_NAMESPACE=os.getenv("E2E_OPERAND_NAMESPACE", "kube-system"),
                 E2E_OPERATOR_NAME="kube-ovn-operator",
