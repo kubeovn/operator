@@ -33,6 +33,8 @@ Use `--namespace <name> --create-namespace` to install the Operator and store th
 
 Keep one management release per cluster. Reuse the original release name, release namespace and Operator namespace for upgrades and reinstalls. RBAC and admission policies use the same identity, `system:serviceaccount:<operator namespace>:kube-ovn-operator`.
 
+The Operator ServiceAccount disables automatic token mounting by default. The Operator Pod explicitly sets `automountServiceAccountToken: true` for Kubernetes API access and leader election. Other Pods using this account inherit the disabled default unless they explicitly opt in.
+
 ### Confirm CRDs and admission policies
 
 After the management plane release is submitted, verify both CRDs and the five policy and binding pairs.

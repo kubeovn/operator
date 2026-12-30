@@ -321,6 +321,7 @@ spec:
                 app.kubernetes.io/instance: kube-ovn-operator
                 app.kubernetes.io/name: kube-ovn-operator
             spec:
+              automountServiceAccountToken: true
               containers:
               - args:
                 - --namespace=$(POD_NAMESPACE)

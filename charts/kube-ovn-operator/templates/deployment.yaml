@@ -34,6 +34,7 @@ spec:
         {{- include "kubeovn-operator.podLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "kubeovn-operator.serviceAccountName" . }}
+      automountServiceAccountToken: true
       {{- with .Values.operator.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

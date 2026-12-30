@@ -193,6 +193,10 @@ func TestComponentsFresh(t *testing.T) {
 		}
 	}
 	controller := workloads["kube-ovn-controller"].object.(*appsv1.Deployment)
+	pod := controller.Spec.Template.Spec
+	if pod.ServiceAccountName != "kube-ovn-controller" || pod.AutomountServiceAccountToken == nil || !*pod.AutomountServiceAccountToken {
+		t.Fatal("controller Pod must explicitly request its dedicated ServiceAccount token")
+	}
 	if *controller.Spec.Replicas != 3 || controller.Spec.Strategy.RollingUpdate.MaxUnavailable.String() != "100%" {
 		t.Fatalf("unexpected controller defaults")
 	}

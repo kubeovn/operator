@@ -204,16 +204,9 @@ func TestBaseRendersOnlySupportedBaseResources(t *testing.T) {
 		"kube-ovn-pinger":     8080,
 		"kube-ovn-monitor":    10661,
 	}
-	expectedAccounts := map[string]bool{
-		"ovn":                 false,
-		"kube-ovn-controller": true,
-		"ovn-ovs":             false,
-		"kube-ovn-app":        false,
-		"kube-ovn-cni":        false,
-		"vpc-nat-gw":          false,
-	}
+	expectedAccounts := []string{"kube-ovn-app", "kube-ovn-cni", "kube-ovn-controller", "ovn", "ovn-ovs", "vpc-nat-gw"}
 	services := map[string]bool{}
-	accounts := map[string]bool{}
+	var accounts []string
 	configMaps := map[string]bool{}
 
 	for _, object := range objects {
@@ -225,17 +218,13 @@ func TestBaseRendersOnlySupportedBaseResources(t *testing.T) {
 			if typed.Namespace != input.Namespace {
 				t.Fatalf("ServiceAccount %s namespace = %q", typed.Name, typed.Namespace)
 			}
-			automount, ok := expectedAccounts[typed.Name]
-			if !ok {
-				t.Fatalf("unexpected ServiceAccount %s", typed.Name)
-			}
-			if typed.AutomountServiceAccountToken == nil || *typed.AutomountServiceAccountToken != automount {
-				t.Fatalf("ServiceAccount %s automount = %v, want %t", typed.Name, typed.AutomountServiceAccountToken, automount)
+			if typed.AutomountServiceAccountToken == nil || *typed.AutomountServiceAccountToken {
+				t.Fatalf("ServiceAccount %s must disable automatic token mounting", typed.Name)
 			}
 			if len(typed.ImagePullSecrets) != 0 {
 				t.Fatalf("fresh ServiceAccount %s unexpectedly carries pull secrets: %#v", typed.Name, typed.ImagePullSecrets)
 			}
-			accounts[typed.Name] = true
+			accounts = append(accounts, typed.Name)
 		case *corev1.Service:
 			if typed.Namespace != input.Namespace {
 				t.Fatalf("Service %s namespace = %q", typed.Name, typed.Namespace)
@@ -291,7 +280,8 @@ func TestBaseRendersOnlySupportedBaseResources(t *testing.T) {
 			t.Fatalf("Base rendered unsupported object type %T", object)
 		}
 	}
-	if len(accounts) != len(expectedAccounts) {
+	sort.Strings(accounts)
+	if !reflect.DeepEqual(accounts, expectedAccounts) {
 		t.Fatalf("ServiceAccounts = %v, want %v", accounts, expectedAccounts)
 	}
 	if len(services) != len(supports) {
@@ -604,6 +594,7 @@ func TestBaseMergeClearsManagedPullSecretsAndKeepsExternalDefaults(t *testing.T)
 
 	previousSA := baseTestServiceAccount(t, input, "kube-ovn-controller")
 	previousSA.OwnerReferences = []metav1.OwnerReference{model.Owner(input.UID)}
+	previousSA.AutomountServiceAccountToken = new(true)
 	previousSA.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "managed-pull"}}
 
 	clearInput := input
@@ -620,7 +611,7 @@ func TestBaseMergeClearsManagedPullSecretsAndKeepsExternalDefaults(t *testing.T)
 			Name: "kube-ovn-controller", Namespace: input.Namespace, UID: baseTestObjectUID,
 			ResourceVersion: "9", OwnerReferences: []metav1.OwnerReference{model.Owner(input.UID)},
 		},
-		AutomountServiceAccountToken: desiredSA.AutomountServiceAccountToken,
+		AutomountServiceAccountToken: previousSA.AutomountServiceAccountToken,
 		ImagePullSecrets: []corev1.LocalObjectReference{
 			{Name: "external-default"},
 			{Name: "managed-pull"},
@@ -633,6 +624,9 @@ func TestBaseMergeClearsManagedPullSecretsAndKeepsExternalDefaults(t *testing.T)
 		t.Fatalf("ServiceAccount Apply() changed=%t err=%v", changed, err)
 	}
 	sa := written.(*corev1.ServiceAccount)
+	if sa.AutomountServiceAccountToken == nil || *sa.AutomountServiceAccountToken {
+		t.Fatal("reconciliation must disable token automount on the existing controller ServiceAccount")
+	}
 	refs := make([]string, 0, len(sa.ImagePullSecrets))
 	for _, ref := range sa.ImagePullSecrets {
 		refs = append(refs, ref.Name)

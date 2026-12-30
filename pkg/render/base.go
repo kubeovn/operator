@@ -74,29 +74,18 @@ func baseServiceAccounts(in model.RenderInput) ([]client.Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	accounts := []struct {
-		name      string
-		automount bool
-	}{
-		{name: "ovn", automount: false},
-		{name: "kube-ovn-controller", automount: true},
-		{name: "ovn-ovs", automount: false},
-		{name: "kube-ovn-app", automount: false},
-		{name: "kube-ovn-cni", automount: false},
-		{name: "vpc-nat-gw", automount: false},
-	}
+	accounts := []string{"ovn", "kube-ovn-controller", "ovn-ovs", "kube-ovn-app", "kube-ovn-cni", "vpc-nat-gw"}
 	objects := make([]client.Object, 0, len(accounts))
-	for _, account := range accounts {
-		automount := account.automount
+	for _, name := range accounts {
 		sa := &corev1.ServiceAccount{
 			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      account.name,
+				Name:      name,
 				Namespace: in.Namespace,
 			},
-			AutomountServiceAccountToken: &automount,
+			AutomountServiceAccountToken: new(false),
 		}
-		if in.AccountPullSecrets[account.name] {
+		if in.AccountPullSecrets[name] {
 			sa.ImagePullSecrets = baseLocalObjectReferences(pullSecrets)
 		}
 		objects = append(objects, sa)

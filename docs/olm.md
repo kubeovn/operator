@@ -56,6 +56,8 @@ The OLM manager listens for health probes on the Pod's primary IPv4 or IPv6 addr
 
 Before installing, confirm there is no other management plane for this Operator. An existing primary CNI is acceptable for a management-only OLM installation; it must not be combined with a fresh Kube-OVN primary network. Never run the Helm management Chart and an OLM manager together, even in different namespaces, and never create a second Subscription or CatalogSource manager for the same cluster.
 
+The CSV explicitly sets `automountServiceAccountToken: true` on the manager Pod for Kubernetes API access. OLM Classic creates its ServiceAccount from the CSV permissions, which specify only the account name and RBAC rules. The `automountServiceAccountToken: false` default in the native ServiceAccount manifest does not propagate through these permissions. If your cluster requires that default, set it on the OLM-created ServiceAccount and verify it after upgrades.
+
 ## Apply native admission prerequisites
 
 The standalone release artifact `config/olm/prerequisites.yaml` contains the five VAP/B pairs. They are delivered outside the OLM `registry+v1` bundle because `operator-sdk` `1.42.3` rejects VAP/B objects in a bundle. Apply the matching file before creating the Subscription.

@@ -74,9 +74,7 @@ func TestDefaultManagementPlaneRender(t *testing.T) {
 	if ns.GetAnnotations()["helm.sh/resource-policy"] != "keep" {
 		t.Fatal("uninstall must preserve the Operator namespace")
 	}
-	if sa := findObject(t, objects, "v1", "ServiceAccount", releaseName); sa.GetNamespace() != releaseNS {
-		t.Fatalf("Operator ServiceAccount namespace = %q, want %q", sa.GetNamespace(), releaseNS)
-	}
+	assertOperatorServiceAccount(t, findObject(t, objects, "v1", "ServiceAccount", releaseName))
 
 	for _, name := range []string{
 		"kubeovninstallations.operator.kubeovn.io",
@@ -670,6 +668,16 @@ cluster:
 	}
 }
 
+func assertOperatorServiceAccount(t *testing.T, obj *unstructured.Unstructured) {
+	t.Helper()
+	if obj.GetNamespace() != releaseNS {
+		t.Fatalf("Operator ServiceAccount namespace = %q, want %q", obj.GetNamespace(), releaseNS)
+	}
+	if obj.Object["automountServiceAccountToken"] != false {
+		t.Error("Operator ServiceAccount must disable automatic token mounting by default")
+	}
+}
+
 func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace string) {
 	t.Helper()
 	if dep.Namespace != namespace || dep.Spec.Replicas == nil || *dep.Spec.Replicas != 2 {
@@ -680,6 +688,9 @@ func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace st
 	}
 	assertRollingUpdateLimits(t, dep.Spec.Strategy.RollingUpdate, 0, 1)
 	podSpec := dep.Spec.Template.Spec
+	if podSpec.AutomountServiceAccountToken == nil || !*podSpec.AutomountServiceAccountToken {
+		t.Error("Operator Pod must explicitly request its ServiceAccount token")
+	}
 	if !podSpec.HostNetwork || podSpec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
 		t.Fatalf("Operator must be host-networked before CNI: hostNetwork=%v dns=%s", podSpec.HostNetwork, podSpec.DNSPolicy)
 	}

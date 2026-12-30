@@ -173,8 +173,15 @@ func TestDeliveryCSVParity(t *testing.T) {
 	deliveryMust(t, err)
 	manager, err := os.ReadFile(filepath.Join(deliveryRepoRoot, "config", "manager", "manager.yaml"))
 	deliveryMust(t, err)
+	account, err := os.ReadFile(filepath.Join(deliveryRepoRoot, "config", "rbac", "service_account.yaml"))
+	deliveryMust(t, err)
+	assertOperatorServiceAccount(t, findObject(t, decodeObjects(t, string(account)), "v1", "ServiceAccount", deliveryOperatorSA))
 	wantImage := "docker.io/kubeovn/operator:" + manifest.OperatorVersion
 	managerPod := decodeDeployment(t, string(manager)).Spec.Template.Spec
+	if managerPod.AutomountServiceAccountToken == nil || !*managerPod.AutomountServiceAccountToken ||
+		csvPod.AutomountServiceAccountToken == nil || !*csvPod.AutomountServiceAccountToken {
+		t.Error("manager and generated CSV Pods must explicitly request the ServiceAccount token")
+	}
 	assertOperatorProbes(t, findContainer(t, managerPod.Containers, "operator"), 8081)
 	assertOperatorProbes(t, findContainer(t, csvPod.Containers, "operator"), 8081)
 	for source, image := range map[string]string{
