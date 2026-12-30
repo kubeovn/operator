@@ -43,7 +43,7 @@ import (
 )
 
 const (
-	testNamespace    = "kube-ovn-system"
+	testNamespace    = "kube-ovn-operator"
 	testOperatorName = "kube-ovn-operator"
 	testOperatorSA   = "system:serviceaccount:" + testNamespace + ":" + testOperatorName
 

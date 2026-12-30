@@ -12,4 +12,4 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: kube-ovn-operator
-    namespace: kube-ovn-operator-system
+    namespace: kube-ovn-operator

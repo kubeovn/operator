@@ -59,6 +59,7 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 			rawSpec := root["spec"].(map[string]any)
 			fixtureEqual(t, "Installation", []any{root["apiVersion"], root["kind"], root["metadata"].(map[string]any)["name"], rawSpec["managementState"]}, []any{operatorv1.GroupVersion.String(), "KubeOVNInstallation", operatorv1.InstallationName, "Managed"})
 			configMap := rawSpec["config"].(map[string]any)
+			fixtureEqual(t, "operand namespace", configMap["namespace"], "kube-system")
 			fixtureEqual(t, "central.replicas", configMap["central"].(map[string]any)["replicas"], int64(replicas))
 			fixtureAssertOperatorDefaults(t, state)
 			fixtureEqual(t, "operand global tolerations", configMap["global"].(map[string]any)["tolerations"], []any{map[string]any{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}})
@@ -81,7 +82,7 @@ func TestKindFixturesTopologyAndConfiguration(t *testing.T) {
 func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 	t.Run("chart-values", func(t *testing.T) {
 		state := t.TempDir()
-		runKindFixture(t, state, "chart", "ipv4", 3, 3)
+		runKindFixture(t, state, "chart", "ipv4", 3, 3, "E2E_OPERAND_NAMESPACE=network-components")
 		fixtureAssertOperatorDefaults(t, state)
 		raw := fixtureFile(t, state, "installation.json")
 		fixtureDecode[operatorv1.KubeOVNInstallation](t, raw)
@@ -90,6 +91,7 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 		fixtureEqual(t, "chart values", []any{values["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{true, "localhost:5000/kubeovn/kube-ovn-operator", "dev"})
 		fixtureEqual(t, "chart cluster.spec", values["cluster"].(map[string]any)["spec"], fixtureDecode[map[string]any](t, raw)["spec"])
 		configMap := values["cluster"].(map[string]any)["spec"].(map[string]any)["config"].(map[string]any)
+		fixtureEqual(t, "chart operand namespace", configMap["namespace"], "network-components")
 		fixtureEqual(t, "chart operand global tolerations", configMap["global"].(map[string]any)["tolerations"], []any{map[string]any{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}})
 	})
 	t.Run("management-values", func(t *testing.T) {
@@ -99,6 +101,14 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 		operator := fixtureDecode[map[string]any](t, fixtureFile(t, state, "operator.json"))
 		image := operator["operator"].(map[string]any)["image"].(map[string]any)
 		fixtureEqual(t, "chart values", []any{operator["cluster"].(map[string]any)["create"], image["repository"], image["tag"]}, []any{false, "localhost:5000/kubeovn/kube-ovn-operator", "dev"})
+	})
+	t.Run("explicit-default-namespace", func(t *testing.T) {
+		state := t.TempDir()
+		runKindFixture(t, state, "chart", "ipv4", 1, 1, "E2E_OPERATOR_NAMESPACE=default")
+		for _, name := range []string{"operator.json", "values.json"} {
+			values := fixtureDecode[map[string]any](t, fixtureFile(t, state, name))
+			fixtureEqual(t, name+" operator namespace", values["operator"].(map[string]any)["namespace"], "default")
+		}
 	})
 	t.Run("adoption-paused", func(t *testing.T) {
 		state := t.TempDir()
@@ -121,6 +131,7 @@ func runKindFixture(t *testing.T, state, suite, family string, nodes, replicas i
 		fmt.Sprintf("KIND_NODES=%d", nodes), fmt.Sprintf("CENTRAL_REPLICAS=%d", replicas),
 		"E2E_IP_FAMILY=" + family, "KIND_POD_CIDR=" + profile.pods, "KIND_SERVICE_CIDR=" + profile.services,
 		"OPERATOR_IMAGE=localhost:5000/kubeovn/kube-ovn-operator:dev",
+		"E2E_OPERAND_NAMESPACE=kube-system",
 	}, extra...)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("fixtures.py failed: %v\n%s", err, output)

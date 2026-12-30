@@ -75,7 +75,7 @@ class KindWorkflow(unittest.TestCase):
             self.events.append(Path(params[0]).name)
         elif program == kind.sys.executable:
             config = self.base / name / "installation.json"
-            config.write_text('{"spec":{"config":{"namespace":"kube-ovn"}}}')
+            config.write_text('{"spec":{"config":{"namespace":"kube-system"}}}')
         else:
             self.assertEqual(env["E2E_DISPOSABLE"], "true")
             self.suites.append(env["E2E_SUITE"])
@@ -256,6 +256,15 @@ class KindWorkflow(unittest.TestCase):
                     self.assertNotIn("install", self.suites)
                 if suite in ("single", "replace", "uninstall"):
                     self.assertEqual(self.suites, ["install", suite])
+
+    def test_namespaces(self):
+        profile = kind.settings("install")
+        self.assertEqual(profile["E2E_OPERATOR_NAMESPACE"], "kube-ovn-operator")
+        self.assertEqual(profile["E2E_OPERAND_NAMESPACE"], "kube-system")
+        os.environ.update(E2E_OPERATOR_NAMESPACE="mgmt", E2E_OPERAND_NAMESPACE="data-plane")
+        profile = kind.settings("chart")
+        self.assertEqual(profile["E2E_OPERATOR_NAMESPACE"], "mgmt")
+        self.assertEqual(profile["E2E_OPERAND_NAMESPACE"], "data-plane")
 
     def test_topologies(self):
         for suite, nodes, voters in [("management", 1, 1), ("single", 2, 1), ("install", 3, 3),

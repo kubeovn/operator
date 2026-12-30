@@ -28,7 +28,7 @@ metadata:
                   "kubernetes.io/os": "linux"
                 }
               },
-              "namespace": "kube-ovn",
+              "namespace": "kube-system",
               "networking": {
                 "join": {
                   "cidr": {
@@ -79,6 +79,7 @@ metadata:
     categories: Networking
     containerImage: registry.alauda.io/kubeovn/kube-ovn-operator:0.1.0
     description: Manages the primary Kube-OVN network on Kubernetes.
+    operatorframework.io/suggested-namespace: kube-ovn-operator
     operators.operatorframework.io/builder: operator-sdk-v1.42.3
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
   name: kube-ovn-operator.v0.1.0

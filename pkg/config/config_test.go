@@ -276,7 +276,7 @@ func TestFreshInstallExample(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := resolved(t, lookup(installation, "spec.config").(object))
-	expectAt(t, cfg, "namespace", "kube-ovn")
+	expectAt(t, cfg, "namespace", "kube-system")
 	expectAt(t, cfg, "networking.pods.cidr.v4", "192.0.2.0/24")
 	expectAt(t, cfg, "networking.tls.enabled", true)
 	expectAt(t, cfg, "networking.tls.secureServing", true)

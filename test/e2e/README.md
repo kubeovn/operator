@@ -34,6 +34,11 @@ images. Review the fixture when changing the source release family.
 
 ## Run on Kind
 
+Kind uses `E2E_OPERATOR_NAMESPACE=kube-ovn-operator` for the manager and
+`E2E_OPERAND_NAMESPACE=kube-system` for a fresh network. Set either variable
+before creating the cluster to override its namespace. The CI `chart` flow
+uses two custom namespaces. Adoption imports the existing workload namespace.
+
 Run from the repository root on a Linux Docker host with Kind, kubectl, Helm, Python 3, Make and Go. Kubernetes `1.30` or later is required; the default Kind node image is `kindest/node:v1.34.3`. The host must support privileged Kind nodes and the OVS kernel datapath for network tests. The runner uses a private kubeconfig and creates a cluster with kube-proxy enabled and the default CNI disabled. It waits for Node registration before installing the Operator. Nodes can remain NotReady until Kube-OVN starts.
 
 Build the image with a [qualified release manifest](../../config/kube-ovn/README.md) or use an existing local image by setting `OPERATOR_IMAGE=registry.example.com/kubeovn/kube-ovn-operator:v0.1.0`. Set the same image variables for the build and the test.
@@ -105,7 +110,7 @@ kubectl --context "$E2E_CONTEXT" get nodes -o wide
 E2E_SUITE=smoke make test-e2e
 ```
 
-The context must match the current context in that single file. Set `E2E_OPERATOR_NAMESPACE` and `E2E_OPERATOR_NAME` if the Operator Deployment differs from `kube-ovn-system/kube-ovn-operator`. The installation namespace is also the namespace of the `kube-ovn-operator` ServiceAccount named by the native admission bindings; do not change it without updating those cluster-scoped policies and bindings. Use absolute paths for input files because `go test` runs from the package directory.
+The context must match the current context in that single file. Set `E2E_OPERATOR_NAMESPACE` and `E2E_OPERATOR_NAME` if the Operator Deployment differs from `kube-ovn-operator/kube-ovn-operator`. The native admission policies use the `kube-ovn-operator` ServiceAccount in the Operator namespace. The network workload namespace is independent. Use absolute paths for input files because `go test` runs from the package directory.
 
 ### Select a lifecycle
 

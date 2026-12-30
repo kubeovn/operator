@@ -1563,8 +1563,9 @@ spec:
                         type: array
                     type: object
                   namespace:
-                    description: Target namespace for Kube-OVN components. Immutable
-                      once set on KubeOVNInstallation.
+                    default: kube-system
+                    description: Target namespace for Kube-OVN workloads. Adoption
+                      imports the existing workload namespace. Immutable once set.
                     maxLength: 63
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string

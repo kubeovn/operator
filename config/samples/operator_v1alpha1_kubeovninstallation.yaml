@@ -6,7 +6,7 @@ metadata:
 spec:
   managementState: Managed
   config:
-    namespace: kube-ovn
+    namespace: kube-system
     global:
       nodeSelector:
         kubernetes.io/os: linux

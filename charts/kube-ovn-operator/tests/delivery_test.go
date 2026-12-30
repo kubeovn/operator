@@ -1,6 +1,7 @@
 package chart_test
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 
 const (
 	deliveryRepoRoot        = "../../.."
-	deliveryOLMNamespace    = "kube-ovn-operator-system"
 	deliveryCustomNamespace = "custom-operators"
 	deliveryOperatorSA      = "kube-ovn-operator"
 )
@@ -91,11 +91,11 @@ func deliveryRenderPrerequisites(t *testing.T, args ...string) (string, error) {
 func TestDeliveryOLMAdmissionParity(t *testing.T) {
 	source, err := os.ReadFile(filepath.Join(deliveryRepoRoot, "config", "olm", "prerequisites.yaml"))
 	deliveryMust(t, err)
-	deliveryAssertOLMPolicies(t, deliveryChartPolicies(t, deliveryOLMNamespace), string(source))
+	deliveryAssertOLMPolicies(t, deliveryChartPolicies(t, releaseNS), string(source))
 	scripted, err := deliveryRenderPrerequisites(t, deliveryCustomNamespace)
 	deliveryMust(t, err)
 	deliveryAssertOLMPolicies(t, deliveryChartPolicies(t, deliveryCustomNamespace), scripted)
-	for _, args := range [][]string{{}, {deliveryOLMNamespace, "extra"}, {"Bad_NS"}, {strings.Repeat("a", 64)}} {
+	for _, args := range [][]string{{}, {releaseNS, "extra"}, {"Bad_NS"}, {strings.Repeat("a", 64)}} {
 		output, err := deliveryRenderPrerequisites(t, args...)
 		if err == nil || !strings.Contains(output, "error:") {
 			t.Errorf("render prerequisites accepted %q: err=%v output=%s", args, err, output)
@@ -133,6 +133,17 @@ func TestDeliveryCSVParity(t *testing.T) {
 	csvObjects := decodeObjects(t, string(csvData))
 	if len(csvObjects) != 1 {
 		t.Fatalf("expected one generated CSV, got %d", len(csvObjects))
+	}
+	annotations := csvObjects[0].GetAnnotations()
+	if ns := annotations["operatorframework.io/suggested-namespace"]; ns != releaseNS {
+		t.Errorf("CSV suggested namespace = %q, want %q", ns, releaseNS)
+	}
+	var examples []*unstructured.Unstructured
+	deliveryMust(t, json.Unmarshal([]byte(annotations["alm-examples"]), &examples))
+	installation := findObject(t, examples, "operator.kubeovn.io/v1alpha1", "KubeOVNInstallation", "cluster")
+	ns, _, err := unstructured.NestedString(installation.Object, "spec", "config", "namespace")
+	if err != nil || ns != "kube-system" {
+		t.Errorf("CSV example workload namespace = %q, want kube-system, err=%v", ns, err)
 	}
 	install, found, err := unstructured.NestedMap(csvObjects[0].Object, "spec", "install", "spec")
 	if err != nil || !found {

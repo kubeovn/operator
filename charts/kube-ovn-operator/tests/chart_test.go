@@ -23,7 +23,7 @@ import (
 const (
 	chartDir    = ".."
 	releaseName = "kube-ovn-operator"
-	releaseNS   = "kube-ovn-system"
+	releaseNS   = "kube-ovn-operator"
 )
 
 var expectedArgs = []string{
@@ -68,11 +68,19 @@ func TestManagementCRDs(t *testing.T) {
 }
 
 func TestDefaultManagementPlaneRender(t *testing.T) {
-	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "--include-crds")
+	t.Setenv("HELM_NAMESPACE", "default")
+	out, err := runHelm(t, "template", releaseName, chartDir, "--kube-version", "1.30.0", "--include-crds")
 	if err != nil {
 		t.Fatalf("helm template failed: %v\n%s", err, out)
 	}
 	objects := decodeObjects(t, out)
+	ns := findObject(t, objects, "v1", "Namespace", releaseNS)
+	if ns.GetAnnotations()["helm.sh/resource-policy"] != "keep" {
+		t.Fatal("uninstall must preserve the Operator namespace")
+	}
+	if sa := findObject(t, objects, "v1", "ServiceAccount", releaseName); sa.GetNamespace() != releaseNS {
+		t.Fatalf("Operator ServiceAccount namespace = %q, want %q", sa.GetNamespace(), releaseNS)
+	}
 
 	for _, name := range []string{
 		"kubeovninstallations.operator.kubeovn.io",
@@ -146,6 +154,60 @@ func TestDefaultManagementPlaneRender(t *testing.T) {
 		len(eventsRoleBinding.Subjects) != 1 || eventsRoleBinding.Subjects[0].Kind != "ServiceAccount" ||
 		eventsRoleBinding.Subjects[0].Name != "kube-ovn-operator" || eventsRoleBinding.Subjects[0].Namespace != releaseNS {
 		t.Fatalf("unexpected events RoleBinding: %#v", eventsRoleBinding)
+	}
+}
+
+func TestIndependentNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		name, release, operator, workload string
+		args                              []string
+	}{
+		{"defaults", "default", releaseNS, "kube-system", nil},
+		{
+			"custom release", "network-operators", "network-operators", "network-components",
+			[]string{"--set", "cluster.spec.config.namespace=network-components"},
+		},
+		{"custom Operator", "default", "ops", "kube-system", []string{"--set", "operator.namespace=ops"}},
+		{"explicit default", "default", "default", "kube-system", []string{"--set", "operator.namespace=default"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{
+				"template", releaseName, chartDir, "--namespace", tc.release, "--kube-version", "1.30.0",
+				"--set", "cluster.create=true,cluster.spec.config.central.replicas=1",
+			}
+			out, err := runHelm(t, append(args, tc.args...)...)
+			if err != nil {
+				t.Fatalf("helm template failed: %v\n%s", err, out)
+			}
+			objects := decodeObjects(t, out)
+			for _, obj := range objects {
+				switch obj.GetKind() {
+				case "Namespace":
+					if tc.release == tc.operator || obj.GetName() != tc.operator {
+						t.Errorf("unexpected Namespace %q", obj.GetName())
+					}
+				case "Deployment", "ServiceAccount", "Role", "RoleBinding":
+					if obj.GetNamespace() != tc.operator {
+						t.Errorf("%s namespace = %q, want %q", obj.GetKind(), obj.GetNamespace(), tc.operator)
+					}
+				}
+			}
+			installation := findObject(t, objects, "operator.kubeovn.io/v1alpha1", "KubeOVNInstallation", "cluster")
+			ns, _, err := unstructured.NestedString(installation.Object, "spec", "config", "namespace")
+			if err != nil || ns != tc.workload {
+				t.Errorf("spec.config.namespace = %q, want %q, err=%v", ns, tc.workload, err)
+			}
+			if n := strings.Count(out, "system:serviceaccount:"+tc.operator+":kube-ovn-operator"); n != len(admissionPolicyNames) {
+				t.Errorf("found %d Operator identities in %s, want %d", n, tc.operator, len(admissionPolicyNames))
+			}
+		})
+	}
+}
+
+func TestInvalidOperatorNamespace(t *testing.T) {
+	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", "default", "--kube-version", "1.30.0", "--set", "operator.namespace=Bad_NS")
+	if err == nil || !strings.Contains(out, "operator.namespace must be a valid Kubernetes namespace") {
+		t.Fatalf("invalid Operator namespace should fail clearly, err=%v output=%s", err, out)
 	}
 }
 

@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,7 +30,7 @@ type Options struct {
 
 func defaultOptions(getenv func(string) string) Options {
 	return Options{
-		Namespace:              getenv("POD_NAMESPACE"),
+		Namespace:              cmp.Or(getenv("POD_NAMESPACE"), "kube-ovn-operator"),
 		HealthProbeBindAddress: DefaultHealthProbeBindAddr,
 		LeaderElection:         true,
 		ReleasePath:            DefaultReleasePath,

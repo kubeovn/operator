@@ -6,7 +6,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "kubeovn-operator.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ include "kubeovn-operator.namespace" . | quote }}
   labels:
     {{- include "kubeovn-operator.labels" . | nindent 4 }}
 spec:

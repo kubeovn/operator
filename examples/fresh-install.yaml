@@ -1,7 +1,7 @@
 # Apply after the management Chart and its native admission policies are active.
-# Create namespace kube-ovn first, and replace the sample documented CIDRs,
-# selector, and tunnel interface before use. Inspect status.reconciliation after
-# the Operator observes this request.
+# Replace the sample CIDRs, selector and tunnel interface before use.
+# To use a namespace other than kube-system, create it first and set
+# spec.config.namespace. Inspect status.reconciliation after submission.
 # features.enableAnp is disabled by default. Before enabling it on a fresh or
 # non-adopted Installation, externally preinstall AdminNetworkPolicy and
 # BaselineAdminNetworkPolicy v1alpha1 and ClusterNetworkPolicy v1beta1 CRDs
@@ -14,7 +14,7 @@ metadata:
 spec:
   managementState: Managed
   config:
-    namespace: kube-ovn
+    namespace: kube-system
     global:
       nodeSelector:
         kubernetes.io/os: linux

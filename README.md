@@ -8,7 +8,7 @@ Kube-OVN Operator is licensed under the [Apache License, Version 2.0](LICENSE).
 
 ## Architecture
 
-The Operator management plane provides the Operator Deployment, ServiceAccount, RBAC, two management CRDs and five native ValidatingAdmissionPolicy and binding pairs. Both Helm and OLM Classic use the same Operator image with equivalent CRDs, admission policy and binding names, and guard semantics. RBAC scope is not identical in every mode. Under OLM Classic AllNamespaces, the namespaced event permission applies across target namespaces. The Helm Chart binds that permission only in the release namespace. Kubernetes `1.30` or later provides the required ValidatingAdmissionPolicy API.
+The Operator management plane provides the Operator Deployment, ServiceAccount, RBAC, two management CRDs and five native ValidatingAdmissionPolicy and binding pairs. Both Helm and OLM Classic use the same Operator image with equivalent CRDs, admission policy and binding names, and guard semantics. RBAC scope is not identical in every mode. Under OLM Classic AllNamespaces, the namespaced event permission applies across target namespaces. The Helm Chart binds that permission only in the Operator namespace. Kubernetes `1.30` or later provides the required ValidatingAdmissionPolicy API.
 
 The Helm Chart renders all five policies and bindings itself. SDK `1.42.3` rejects ValidatingAdmissionPolicy and binding objects in an OLM `registry+v1` bundle. OLM releases therefore deliver them separately in `config/olm/prerequisites.yaml`. Apply that artifact before creating an OLM Subscription. See [docs/olm.md](docs/olm.md) for the standalone OLM administrator procedure.
 
@@ -64,7 +64,7 @@ After the first commit, the controller checks the working Central bindings in `s
 Admission is native Kubernetes admission:
 
 - The Helm Chart renders five policies and identically named bindings from `charts/kube-ovn-operator/templates/admission-policy.yaml` with its normal resources.
-- OLM Classic delivers the same five policies and identically named bindings separately in `config/olm/prerequisites.yaml`. Apply `kubectl apply --server-side -f config/olm/prerequisites.yaml` before creating the Subscription. The default namespace is `kube-ovn-operator-system`. For a custom namespace run `make olm-prerequisites-render OLM_NAMESPACE=<namespace>` and apply `dist/olm/prerequisites.yaml`. Only the exact Operator ServiceAccount identities change and the renderer needs no Helm.
+- OLM Classic delivers the same five policies and identically named bindings separately in `config/olm/prerequisites.yaml`. Apply `kubectl apply --server-side -f config/olm/prerequisites.yaml` before creating the Subscription. The default namespace is `kube-ovn-operator`. For a custom namespace run `make olm-prerequisites-render OLM_NAMESPACE=<namespace>` and apply `dist/olm/prerequisites.yaml`. Only the exact Operator ServiceAccount identities change and the renderer needs no Helm.
 - The five policy and binding names are `kube-ovn-operator-installation`, `kube-ovn-operator-member`, `kube-ovn-operator-member-delete`, `kube-ovn-operator-status`, and `kube-ovn-operator-network-warning`. The `member-delete` pair guards Operator-only Member deletion without requiring parent parameters.
 - Policies guard Installation and Member CREATE, UPDATE and DELETE and both `/status` subresources. They match explicit resources only, with no wildcard resources and no ConfigMap rules. CRD CEL rules cover the singleton name, supported Central slots and immutable fields. Domain validation errors remain conditions rather than admission rejections.
 - The Operator identity is the `kube-ovn-operator` ServiceAccount in the actual management namespace, `system:serviceaccount:<operator-namespace>:kube-ovn-operator`.
@@ -131,7 +131,7 @@ make verify-generated
 make test-integration
 helm lint ./charts/kube-ovn-operator
 helm template kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system --include-crds
+  --namespace kube-ovn-operator --include-crds
 ```
 
 `make check` runs formatting verification, `go vet`, `make verify-release`, unit tests, and `make build`, producing `bin/kube-ovn-operator` from `./cmd`. `make test-integration` runs `./test/integration/...` with the `integration` build tag. When `KUBEBUILDER_ASSETS` is unset, the test tries to download envtest `1.34.1`. Set `KUBEBUILDER_ASSETS` to an existing binary directory for offline runs.
@@ -172,6 +172,17 @@ make image VERSION=v0.1.0 IMAGE=registry.example.com/kubeovn/kube-ovn-operator T
 
 ## Install the management plane
 
+Choose the two namespaces independently before installation.
+
+| Resources | Default namespace | Override |
+|---|---|---|
+| Operator Deployment, ServiceAccount and leader Lease | `kube-ovn-operator` | Helm `--namespace` or OLM `OLM_NAMESPACE` with matching admission prerequisites |
+| Kube-OVN network workloads | `kube-system` | `KubeOVNInstallation.spec.config.namespace` or `cluster.spec.config.namespace` for the Helm installation hook |
+
+Use the existing namespaces on upgrades. Adoption imports the live network
+workload namespace from the source release. Its Helm release records can be
+in a different namespace.
+
 Choose exactly one management-plane alternative for this Operator. The Helm Chart and OLM Classic are independent. Never run both Kube-OVN Operator managers in one cluster. Both provide the same Operator image, equivalent CRDs and guard semantics, and five native admission policy and binding pairs. RBAC scope differs as described in [Architecture](#architecture). Kubernetes `1.30` or later is required. API access must remain available before the primary CNI exists, and `kube-proxy` or equivalent must forward ClusterIPs from `hostNetwork` Pods before Kube-OVN is ready.
 
 ### Helm Chart
@@ -180,9 +191,14 @@ The Helm Chart is the default path for primary network bootstrap. The Chart defa
 
 ```sh
 helm install kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system \
+  --namespace kube-ovn-operator \
   --create-namespace
 ```
+
+Using `--namespace` keeps the release records and the Operator together.
+If Helm uses the `default` release namespace, the Chart places the Operator
+in `operator.namespace` (default `kube-ovn-operator`) and keeps the release
+records in `default`. Use the same release namespace for later Helm commands.
 
 The Operator Deployment and a valid `KubeOVNInstallation/cluster` may be created in parallel. The API server stores a valid CR while the manager is Pending. Status may be absent until the Operator starts. After leader election and cache sync, the initial reconcile processes the same UID without resubmission.
 
@@ -233,7 +249,7 @@ OLM Classic is an independent alternative for installing, upgrading, removing an
 
 OLM Classic requires its own CRDs and running controllers, including `olm-operator` and `catalog-operator`, plus catalog, network, API and image-unpacking prerequisites. Reuse an existing OLM installation when present. OLM controllers and unpacked Operator Pods need a working cluster CNI, DNS and API access. Do not assume OLM can start on a CNI-less cluster. OLM startup does not require Helm. The cluster must not run another primary CNI beside Kube-OVN.
 
-Apply the separately delivered release artifact `config/olm/prerequisites.yaml` before creating the Subscription. The default namespace is `kube-ovn-operator-system`.
+Apply the separately delivered release artifact `config/olm/prerequisites.yaml` before creating the Subscription. The default namespace is `kube-ovn-operator`.
 
 ```sh
 kubectl apply --server-side -f config/olm/prerequisites.yaml
@@ -283,7 +299,7 @@ Confirm both CRDs are `Established` and carry the updated definitions before run
 
 ```sh
 helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system --wait
+  --namespace kube-ovn-operator --wait
 ```
 
 Use the same release name and management namespace when upgrading, uninstalling or reinstalling the Chart. The cluster-scoped policy bindings name `system:serviceaccount:<operator-namespace>:kube-ovn-operator`; installing a second management release in another namespace requires deliberately replacing the cluster-scoped policies and bindings rather than running two management planes.
@@ -296,12 +312,11 @@ OLM updates use a new bundle version and catalog upgrade graph with a manual Ins
 
 ## Fresh installation
 
-This network workflow is identical for either management plane. The fresh-install example is [examples/fresh-install.yaml](examples/fresh-install.yaml). Replace its documented sample CIDRs, node selector, and interface before applying it. Create the configured operand namespace first.
+This network workflow is identical for either management plane. Adapt the CIDRs, node selector and interface in [examples/fresh-install.yaml](examples/fresh-install.yaml). The example uses the existing `kube-system` namespace. To use a custom namespace, create it first and set `spec.config.namespace` before submitting the Installation. This field is immutable.
 
 ```sh
-kubectl create namespace kube-ovn
 kubectl create -f examples/fresh-install.yaml
-kubectl rollout status deployment/kube-ovn-operator -n kube-ovn-system
+kubectl rollout status deployment/kube-ovn-operator -n kube-ovn-operator
 kubectl wait --for=condition=Available kubeovninstallation/cluster --timeout=10m
 kubectl get kubeovninstallation cluster -o yaml
 ```
@@ -452,7 +467,7 @@ kubectl get kubeovninstallation cluster -o yaml
 kubectl get kubeovninstallation cluster -o jsonpath='{.status.reconciliation}'
 kubectl get ovncentralmembers
 kubectl get ovncentralmember central-0 -o jsonpath='{.status.replacementCheckpoint}'
-kubectl get pods -n kube-ovn -o wide
+kubectl get pods -n kube-system -l app.kubernetes.io/part-of=kube-ovn -o wide
 ```
 
 Important conditions are `Available`, `Progressing`, `Degraded`, `Upgradeable`, `ReconciliationPaused`, and `CentralTopologyConsistent`. `status.operatorVersion` identifies the running Operator and `status.desiredVersion` identifies its target Kube-OVN version. `status.currentVersion`, `status.appliedRevision` and `status.appliedConfigHash` change only after a verified commit. Use `status.reconciliation` to inspect the authoritative structured record: `installationUID` and `namespace`, `applied`, `bindings`, `inventory`, `cleanup`, `activeSlot`, `moveRef`, `pending` only for an unresolved generic writer intent, and `adoptionPending` only when true. Inspect workflow-specific adoption target and checkpoint fields in `status.reconciliation.adoption`. Use `status.replacementCheckpoint` on each Member to inspect the slot move entries.
@@ -469,11 +484,11 @@ There is no automatic rollback. The Operator repairs supported drift only after 
 
 ## OLM packaging
 
-OLM Classic is a standalone management-plane alternative. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Both alternatives use the same Operator image. The Operator command entrypoint is `cmd/main.go`, built from `./cmd`. The OLM package is `kube-ovn-operator` on the stable channel, version `0.1.0`, default namespace `kube-ovn-operator-system`, ServiceAccount `kube-ovn-operator`, with `minKubeVersion` `1.30.0`. No `KubeOVNInstallation` instance ships alongside the CSV.
+OLM Classic is a standalone management-plane alternative. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Both alternatives use the same Operator image. The Operator command entrypoint is `cmd/main.go`, built from `./cmd`. The OLM package is `kube-ovn-operator` on the stable channel, version `0.1.0`, default namespace `kube-ovn-operator`, ServiceAccount `kube-ovn-operator`, with `minKubeVersion` `1.30.0`. No `KubeOVNInstallation` instance ships alongside the CSV.
 
 SDK release inputs live under `config/manager`, `config/rbac`, `config/crd/bases`, `config/manifests/bases`, `config/samples` and `config/scorecard`. `make bundle` builds the OLM bundle from these inputs with `operator-sdk` `1.42.3`, not from the Helm Chart. `make bundle-validate` validates the bundle. `make bundle-build` builds the bundle image. The generated OLM `bundle/` is independent of the component release manifest `config/kube-ovn/release.json`. The bundle contains the two management CRDs, RBAC, the Operator Deployment with the same hostNetwork, single-replica, `RollingUpdate` limits and default NotReady toleration, and CSV metadata. It contains no operand CRDs, singleton CR instance, ConfigMap, admission webhook or TLS material, or init resources.
 
-SDK `1.42.3` rejects ValidatingAdmissionPolicy and binding objects in a `registry+v1` bundle. Separately deliver `config/olm/prerequisites.yaml` as a release artifact ready for `kubectl apply --server-side -f config/olm/prerequisites.yaml` before the Subscription. The artifact contains the five policy and binding pairs and uses the actual Operator ServiceAccount identity in the deployment namespace. The default namespace is `kube-ovn-operator-system`. For a custom namespace run `make olm-prerequisites-render OLM_NAMESPACE=<namespace>` and apply `dist/olm/prerequisites.yaml`. Only the exact Operator ServiceAccount identities change and the renderer needs no Helm. See [docs/olm.md](docs/olm.md) for the standalone OLM administrator procedure.
+SDK `1.42.3` rejects ValidatingAdmissionPolicy and binding objects in a `registry+v1` bundle. Separately deliver `config/olm/prerequisites.yaml` as a release artifact ready for `kubectl apply --server-side -f config/olm/prerequisites.yaml` before the Subscription. The artifact contains the five policy and binding pairs and uses the actual Operator ServiceAccount identity in the deployment namespace. The default namespace is `kube-ovn-operator`. For a custom namespace run `make olm-prerequisites-render OLM_NAMESPACE=<namespace>` and apply `dist/olm/prerequisites.yaml`. Only the exact Operator ServiceAccount identities change and the renderer needs no Helm. See [docs/olm.md](docs/olm.md) for the standalone OLM administrator procedure.
 
 Submitting a valid `KubeOVNInstallation/cluster` does not require a successful CSV or Operator readiness. Once the two management CRDs are Established and the five native admission policies and bindings are effective, create the Installation in parallel with the Operator. The API server stores the CR while the manager is Pending. Status may be absent until startup. The same UID is reconciled after leader election and cache sync. CSV success remains later health verification.
 

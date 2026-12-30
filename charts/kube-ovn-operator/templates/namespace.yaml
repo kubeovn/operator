@@ -1,0 +1,10 @@
+{{- $namespace := include "kubeovn-operator.namespace" . -}}
+{{- /* Helm's --create-namespace only covers the release namespace. */ -}}
+{{- if and (ne $namespace .Release.Namespace) (not (lookup "v1" "Namespace" "" $namespace)) }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+{{- end }}

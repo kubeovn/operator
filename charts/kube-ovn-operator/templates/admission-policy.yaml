@@ -1,5 +1,5 @@
 {{- $operatorServiceAccount := include "kubeovn-operator.serviceAccountName" . -}}
-{{- $operatorUsername := printf "system:serviceaccount:%s:%s" .Release.Namespace $operatorServiceAccount -}}
+{{- $operatorUsername := printf "system:serviceaccount:%s:%s" (include "kubeovn-operator.namespace" .) $operatorServiceAccount -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

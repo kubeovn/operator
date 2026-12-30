@@ -2,7 +2,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: kube-ovn-operator-events
-  namespace: kube-ovn-operator-system
+  namespace: kube-ovn-operator
   labels:
     app.kubernetes.io/name: kube-ovn-operator
     app.kubernetes.io/instance: kube-ovn-operator

@@ -2,6 +2,8 @@
 # Create KubeOVNInstallation/cluster separately or set cluster.create to true.
 
 operator:
+  # A non-default Helm release namespace takes precedence.
+  namespace: kube-ovn-operator
   image:
     repository: registry.alauda.io/kubeovn/kube-ovn-operator
     tag: ""
@@ -30,4 +32,6 @@ cluster:
   # Existing CRs are never replaced and the hook CR is not removed on uninstall.
   # This never templates Kube-OVN operand workloads.
   create: false
+  # Fresh installs default spec.config.namespace to kube-system.
+  # Keep config absent for Adopt so the existing workload namespace is imported.
   spec: {}

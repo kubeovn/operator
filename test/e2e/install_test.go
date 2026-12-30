@@ -47,10 +47,8 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 	ginkgo.It("creates the requested Installation and converges to Available", func(ctx ginkgo.SpecContext) {
 		requested := requestedInstallation()
 		gomega.Expect(requested.Name).To(gomega.Equal(operatorv1.InstallationName))
-		gomega.Expect(requested.Spec.Config).NotTo(gomega.BeNil(), "a fresh Installation requires spec.config")
-		gomega.Expect(requested.Spec.Config.Namespace).NotTo(gomega.BeNil(), "spec.config.namespace is required for fresh installation")
-		namespace := strings.TrimSpace(*requested.Spec.Config.Namespace)
-		gomega.Expect(namespace).NotTo(gomega.BeEmpty())
+		namespace, err := installationNamespace(requested)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		if requested.Spec.Adoption != nil && requested.Spec.Adoption.Mode != nil {
 			gomega.Expect(*requested.Spec.Adoption.Mode).To(gomega.Equal(operatorv1.AdoptionModeDisabled))
 		}
@@ -59,7 +57,7 @@ var _ = ginkgo.Describe("Kube-OVN fresh installation", ginkgo.Label("install"), 
 		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: namespace}, ns)).To(gomega.Succeed(), "fresh installation requires pre-created operand namespace %q", namespace)
 
 		existing := &operatorv1.KubeOVNInstallation{}
-		err := f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, existing)
+		err = f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, existing)
 		gomega.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "fresh installation requires no existing KubeOVNInstallation/cluster")
 
 		fresh := requested.DeepCopy()

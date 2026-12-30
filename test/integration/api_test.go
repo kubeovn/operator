@@ -24,6 +24,25 @@ func TestInstallationAndMemberAPI(t *testing.T) {
 	err := env.admin.Create(ctx, wrong, client.DryRunAll)
 	requireAPIRejected(t, err, "NonSingletonInstallation")
 
+	t.Run("workload namespace defaults only for fresh installations", func(t *testing.T) {
+		for _, tc := range []struct {
+			request *unstructured.Unstructured
+			want    string
+		}{
+			{freshInstallation(model.Name, map[string]any{}, nil), "kube-system"},
+			{freshInstallation(model.Name, testConfig("network-components"), nil), "network-components"},
+			{adoptInstallation(), ""},
+		} {
+			if err := env.admin.Create(ctx, tc.request, client.DryRunAll); err != nil {
+				t.Fatal(err)
+			}
+			got, found, err := unstructured.NestedString(tc.request.Object, "spec", "config", "namespace")
+			if err != nil || found != (tc.want != "") || got != tc.want {
+				t.Fatalf("workload namespace = %q, found=%v err=%v, want %q", got, found, err, tc.want)
+			}
+		}
+	})
+
 	t.Run("config guards match runtime validation", func(t *testing.T) {
 		for _, tc := range []struct {
 			path  string

@@ -128,7 +128,8 @@ spec:
                   properties:
                     namespace:
                       type: string
-                      description: Target namespace for Kube-OVN components. Immutable once set on KubeOVNInstallation.
+                      description: Target namespace for Kube-OVN workloads. Adoption imports the existing workload namespace. Immutable once set.
+                      default: kube-system
                       maxLength: 63
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       x-kubernetes-validations:

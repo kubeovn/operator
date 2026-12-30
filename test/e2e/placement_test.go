@@ -73,16 +73,14 @@ var _ = ginkgo.Describe("Kube-OVN Central placement", ginkgo.Label("placement"),
 		request := requestedInstallation()
 		gomega.Expect(request.Name).To(gomega.Equal(operatorv1.InstallationName))
 		gomega.Expect(request.Spec.Adoption == nil || request.Spec.Adoption.Mode == nil || *request.Spec.Adoption.Mode == operatorv1.AdoptionModeDisabled).To(gomega.BeTrue(), "placement requires a fresh Managed request, not adoption")
-		gomega.Expect(request.Spec.Config).NotTo(gomega.BeNil(), "placement requires spec.config")
-		gomega.Expect(request.Spec.Config.Namespace).NotTo(gomega.BeNil(), "placement requires spec.config.namespace")
-		namespace := strings.TrimSpace(*request.Spec.Config.Namespace)
-		gomega.Expect(namespace).NotTo(gomega.BeEmpty())
+		namespace, err := installationNamespace(request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		operandNS := &corev1.Namespace{}
 		gomega.Expect(f.Client.Get(ctx, client.ObjectKey{Name: namespace}, operandNS)).To(gomega.Succeed(), "placement requires pre-created operand namespace %q", namespace)
 
 		existing := &operatorv1.KubeOVNInstallation{}
-		err := f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, existing)
+		err = f.Client.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, existing)
 		gomega.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "placement requires no existing KubeOVNInstallation/%s", operatorv1.InstallationName)
 
 		nodes := &corev1.NodeList{}
@@ -353,7 +351,7 @@ func placementE2ECaptureBindings(ctx context.Context) (placementE2EBindingState,
 	if current.Status.AppliedRevision == nil || current.Status.Central == nil || current.Status.Central.TopologyRevision == nil {
 		return placementE2EBindingState{}, errors.New("Installation has not published a committed Central topology")
 	}
-	namespace, err := placementE2EInstallationNamespace(current)
+	namespace, err := installationNamespace(current)
 	if err != nil {
 		return placementE2EBindingState{}, err
 	}
@@ -410,11 +408,4 @@ func placementE2ECaptureBindings(ctx context.Context) (placementE2EBindingState,
 		})
 	}
 	return state, nil
-}
-
-func placementE2EInstallationNamespace(current *operatorv1.KubeOVNInstallation) (string, error) {
-	if current.Spec.Config == nil || current.Spec.Config.Namespace == nil || strings.TrimSpace(*current.Spec.Config.Namespace) == "" {
-		return "", errors.New("Installation spec.config.namespace is empty")
-	}
-	return strings.TrimSpace(*current.Spec.Config.Namespace), nil
 }

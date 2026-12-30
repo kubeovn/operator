@@ -11,6 +11,10 @@ import (
 
 func TestParseRunOptionsDefaults(t *testing.T) {
 	var stderr bytes.Buffer
+	defaults, err := parseRunOptions(nil, &stderr, func(string) string { return "" })
+	if err != nil || defaults.Namespace != "kube-ovn-operator" {
+		t.Fatalf("default namespace = %q, err = %v", defaults.Namespace, err)
+	}
 	opts, err := parseRunOptions(nil, &stderr, func(key string) string {
 		if key == "POD_NAMESPACE" {
 			return "operator-system"
@@ -56,7 +60,7 @@ func TestParseRunOptionsRejectsInvalidInput(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "missing namespace", args: []string{"--release=/release.json"}},
+		{name: "empty namespace", args: []string{"--namespace="}},
 		{name: "empty health address", args: []string{"--namespace=ops", "--health-probe-bind-address="}},
 		{name: "empty release", args: []string{"--namespace=ops", "--release="}},
 		{name: "positional argument", args: []string{"--namespace=ops", "extra"}},

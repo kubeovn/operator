@@ -15,7 +15,7 @@ spec:
   variables:
     - name: isOperator
       expression: >-
-        request.userInfo.username == "system:serviceaccount:kube-ovn-operator-system:kube-ovn-operator"
+        request.userInfo.username == "system:serviceaccount:kube-ovn-operator:kube-ovn-operator"
     - name: oldFinalizers
       expression: >-
         oldObject != null && has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []
@@ -142,7 +142,7 @@ spec:
   variables:
     - name: isOperator
       expression: >-
-        request.userInfo.username == "system:serviceaccount:kube-ovn-operator-system:kube-ovn-operator"
+        request.userInfo.username == "system:serviceaccount:kube-ovn-operator:kube-ovn-operator"
     - name: oldFinalizers
       expression: >-
         oldObject != null && has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []
@@ -213,7 +213,7 @@ spec:
       message: "InvalidCentralMember: OVNCentralMember must use a supported Central position (central-0, central-1 or central-2)"
       reason: Forbidden
     - expression: >-
-        request.userInfo.username == "system:serviceaccount:kube-ovn-operator-system:kube-ovn-operator"
+        request.userInfo.username == "system:serviceaccount:kube-ovn-operator:kube-ovn-operator"
       message: "MemberManagedByOperator: OVNCentralMember records can only be deleted by the Kube-OVN Operator"
       reason: Forbidden
 ---
@@ -234,12 +234,12 @@ spec:
   validations:
     - expression: >-
         request.resource.resource != 'kubeovninstallations' ||
-        request.userInfo.username == "system:serviceaccount:kube-ovn-operator-system:kube-ovn-operator"
+        request.userInfo.username == "system:serviceaccount:kube-ovn-operator:kube-ovn-operator"
       message: "InvalidAdmissionRequest: KubeOVNInstallation status may only be updated by the Kube-OVN Operator"
       reason: Forbidden
     - expression: >-
         request.resource.resource != 'ovncentralmembers' ||
-        request.userInfo.username == "system:serviceaccount:kube-ovn-operator-system:kube-ovn-operator"
+        request.userInfo.username == "system:serviceaccount:kube-ovn-operator:kube-ovn-operator"
       message: "MemberManagedByOperator: OVNCentralMember status may only be updated by the Kube-OVN Operator"
       reason: Forbidden
 ---

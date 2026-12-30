@@ -6,6 +6,10 @@ release=config/kube-ovn/release.json
 target=$(jq -er .version "$release")
 images=("docker.io/kubeovn/kube-ovn:$target")
 case "${KIND_SUITE:?}" in
+  chart)
+    # Exercise custom namespaces independently of the default install flow.
+    export E2E_OPERATOR_NAMESPACE=network-operators E2E_OPERAND_NAMESPACE=network-components
+    ;;
   adopt*)
     source=$(jq -er .minimumAdoptVersion "$release")
     images+=("docker.io/kubeovn/kube-ovn:$source")

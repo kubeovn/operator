@@ -33,6 +33,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
@@ -47,7 +48,7 @@ const (
 	envOperatorNamespace = "E2E_OPERATOR_NAMESPACE"
 	envOperatorName      = "E2E_OPERATOR_NAME"
 
-	defaultOperatorNamespace = "kube-ovn-system"
+	defaultOperatorNamespace = "kube-ovn-operator"
 	defaultOperatorName      = "kube-ovn-operator"
 	defaultE2ESuite          = "smoke"
 	defaultE2ETimeout        = 10 * time.Minute
@@ -201,14 +202,23 @@ func installation(ctx context.Context) *operatorv1.KubeOVNInstallation {
 	return current
 }
 
-// operandNamespace returns spec.config.namespace from the singleton Installation.
+// A fresh manifest may omit the namespace before API defaulting.
+func installationNamespace(in *operatorv1.KubeOVNInstallation) (string, error) {
+	if in.Spec.Config == nil {
+		return "", errors.New("Installation spec.config is missing")
+	}
+	namespace := strings.TrimSpace(ptr.Deref(in.Spec.Config.Namespace, metav1.NamespaceSystem))
+	if namespace == "" {
+		return "", errors.New("Installation spec.config.namespace is empty")
+	}
+	return namespace, nil
+}
+
 func operandNamespace(ctx context.Context) string {
 	ginkgo.GinkgoHelper()
-	current := installation(ctx)
-	if current.Spec.Config == nil || current.Spec.Config.Namespace == nil || strings.TrimSpace(*current.Spec.Config.Namespace) == "" {
-		ginkgo.Fail("KubeOVNInstallation/cluster does not define spec.config.namespace")
-	}
-	return *current.Spec.Config.Namespace
+	namespace, err := installationNamespace(installation(ctx))
+	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	return namespace
 }
 
 // patchInstallation applies a JSON merge patch to KubeOVNInstallation/cluster.

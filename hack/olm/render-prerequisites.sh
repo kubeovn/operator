@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly default_namespace="kube-ovn-operator-system"
+readonly default_namespace="kube-ovn-operator"
 readonly operator_service_account="kube-ovn-operator"
 
 if [[ $# -ne 1 ]]; then

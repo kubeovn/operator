@@ -37,10 +37,12 @@ If OLM is absent or unhealthy, stop and have the cluster administrator install o
 
 ## Namespace and manager resources
 
-Choose one namespace for the OperatorGroup, CatalogSource, Subscription, CSV, ServiceAccount and Deployment, and use that same namespace for every command below. The default is `kube-ovn-operator-system`; for a custom namespace, change `OLM_NAMESPACE` once and keep it for the entire installation, upgrade and cleanup.
+The CSV suggests `kube-ovn-operator` for the Operator. Choose one namespace for the OperatorGroup, CatalogSource, Subscription, CSV, ServiceAccount and Deployment. For a custom namespace, change `OLM_NAMESPACE` once and render the matching admission prerequisites. Keep that namespace for upgrades and cleanup.
+
+The network components default to `kube-system`. To use another namespace, create it first and set `spec.config.namespace` on the fresh `KubeOVNInstallation`. Adoption preserves the existing workload namespace and requires omitting `spec.config`.
 
 ```sh
-export OLM_NAMESPACE=kube-ovn-operator-system
+export OLM_NAMESPACE=kube-ovn-operator
 kubectl create namespace "$OLM_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
 ```
 
@@ -54,7 +56,7 @@ Before installing, confirm there is no other management plane for this Operator.
 
 The standalone release artifact `config/olm/prerequisites.yaml` contains the five VAP/B pairs. They are delivered outside the OLM `registry+v1` bundle because `operator-sdk` `1.42.3` rejects VAP/B objects in a bundle. Apply the matching file before creating the Subscription.
 
-Default namespace (`OLM_NAMESPACE=kube-ovn-operator-system`):
+Default namespace (`OLM_NAMESPACE=kube-ovn-operator`):
 
 ```sh
 kubectl apply --server-side -f config/olm/prerequisites.yaml
@@ -372,7 +374,7 @@ Selective removal leaves the two management CRDs, the five VAP/B pairs, operand 
 | Package / channel | `kube-ovn-operator` / `stable` (default `stable`) |
 | Version / minimum Kubernetes | `0.1.0` / `1.30.0` |
 | Install mode | `AllNamespaces` only |
-| Default namespace / ServiceAccount | `kube-ovn-operator-system` / `kube-ovn-operator` |
+| Default namespace / ServiceAccount | `kube-ovn-operator` / `kube-ovn-operator` |
 | Operator SDK | `1.42.3` |
 | Default Operator image | `registry.alauda.io/kubeovn/kube-ovn-operator:0.1.0` (override at bundle build) |
 
@@ -404,7 +406,7 @@ docker push "$BUNDLE_IMG"
 Use this only on a clean, disposable developer test cluster; it is not the catalog administrator path. The cluster still needs working pod networking, DNS and API, and Kubernetes `1.30` or newer. If no OLM exists on that disposable cluster, `operator-sdk olm install` can bootstrap OLM Classic as an optional test-only step. Apply prerequisites before installing the bundle, then run the SDK test path:
 
 ```sh
-export OLM_NAMESPACE=kube-ovn-operator-system
+export OLM_NAMESPACE=kube-ovn-operator
 # After applying config/olm/prerequisites.yaml (or the custom render):
 operator-sdk run bundle "$BUNDLE_IMG" \
   --namespace "$OLM_NAMESPACE" \

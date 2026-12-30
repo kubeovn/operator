@@ -30,6 +30,18 @@ app.kubernetes.io/component: operator
 kube-ovn-operator
 {{- end -}}
 
+{{- define "kubeovn-operator.namespace" -}}
+{{- if eq .Release.Namespace "default" -}}
+{{- $ns := .Values.operator.namespace -}}
+{{- if or (not (kindIs "string" $ns)) (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) -}}
+{{- fail "operator.namespace must be a valid Kubernetes namespace" -}}
+{{- end -}}
+{{- $ns -}}
+{{- else -}}
+{{- .Release.Namespace -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "kubeovn-operator.image" -}}
 {{- $tag := default .Chart.AppVersion .Values.operator.image.tag -}}
 {{- printf "%s:%s" .Values.operator.image.repository $tag -}}

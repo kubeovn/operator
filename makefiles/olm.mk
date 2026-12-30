@@ -5,7 +5,7 @@ OPERATOR_SDK_VERSION := 1.42.3
 BUNDLE_VERSION ?= 0.1.0
 BUNDLE_IMG ?= $(IMAGE)-bundle:v$(BUNDLE_VERSION)
 BUNDLE_DIR ?= bundle
-OLM_NAMESPACE ?= kube-ovn-operator-system
+OLM_NAMESPACE ?= kube-ovn-operator
 OLM_PREREQUISITES ?= dist/olm/prerequisites.yaml
 KUBECTL ?= kubectl
 

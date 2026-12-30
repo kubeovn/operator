@@ -35,6 +35,9 @@ def main():
     # kube-proxy and management Pods start before the primary CNI exists.
     tolerations = [{"key": "node.kubernetes.io/not-ready", "operator": "Exists"}]
     operator = {"image": {"repository": repo, "tag": tag, "pullPolicy": "IfNotPresent"}}
+    # In the default release namespace Helm uses the Chart's namespace value.
+    if env.get("E2E_OPERATOR_NAMESPACE") == "default":
+        operator["namespace"] = "default"
     write("operator.json", {"operator": operator, "cluster": {"create": False}})
 
     spec = {"managementState": "Managed"}
@@ -44,7 +47,7 @@ def main():
         spec["upgrade"] = {"paused": True}
     else:
         spec["config"] = {
-            "namespace": "kube-ovn",
+            "namespace": env["E2E_OPERAND_NAMESPACE"],
             "global": {"tolerations": tolerations},
             "central": {"replicas": int(env["CENTRAL_REPLICAS"]), "nodeSelector": selector},
             "agent": {"tunnelInterface": {"default": "eth0"}},

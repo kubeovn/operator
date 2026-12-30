@@ -19,7 +19,7 @@ The default configuration installs both management CRDs, RBAC, the native admiss
 
 ```sh
 helm install kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system \
+  --namespace kube-ovn-operator \
   --create-namespace
 ```
 
@@ -27,7 +27,9 @@ The Operator Deployment and `KubeOVNInstallation/cluster` can be created in para
 
 On fresh installs the standard post-install hook runs after ordinary resource submission, not after Pod readiness. If chosen, `--wait` (or implicit readiness waiting such as Helm 3 `--atomic` or Helm 4 `--rollback-on-failure`) delays the post-install hook until Deployment readiness. Upgrades may keep `--wait`.
 
-The Operator ServiceAccount is always `kube-ovn-operator` in the actual release namespace. Keep one management release per cluster and always use the same release name and namespace for install, upgrade, uninstall and reinstall. The admission policy bindings refer to `system:serviceaccount:<operator namespace>:kube-ovn-operator`. Installing a second management release in another namespace would target a different ServiceAccount and conflict on the cluster-scoped policy and binding names.
+Use `--namespace <name> --create-namespace` to install the Operator and store the Helm release in a custom namespace. If Helm uses the `default` namespace, the Chart uses `operator.namespace` for the Operator and Helm stores its release in `default`. The Chart creates the separate Operator namespace only when missing and retains it on uninstall. Set `operator.namespace=default` to place the Operator in `default` as well.
+
+Keep one management release per cluster. Reuse the original release name, release namespace and Operator namespace for upgrades and reinstalls. RBAC and admission policies use the same identity, `system:serviceaccount:<operator namespace>:kube-ovn-operator`.
 
 ### Confirm CRDs and admission policies
 
@@ -55,30 +57,29 @@ The two management CRDs are installed first from `crds/` and excluded from regul
 
 ## Submit the Installation
 
-The default path uses `cluster.create: false`. Prepare the operand namespace, adapt `examples/fresh-install.yaml`, and submit it once. Use `examples/adopt-helm.yaml` for an existing Helm cluster with its adoption prerequisites.
+The default path uses `cluster.create: false`. Adapt `examples/fresh-install.yaml` and submit it once. Network components default to `kube-system` regardless of the Operator namespace. For a custom namespace, create it first and set `spec.config.namespace` before submitting the Installation. Adoption uses the existing workload namespace and requires `spec.config` to be absent.
 
 ```sh
-kubectl create namespace kube-ovn
 kubectl create -f examples/fresh-install.yaml
 ```
 
 Then check the Operator rollout and wait for the same Installation to become Available.
 
 ```sh
-kubectl rollout status deployment/kube-ovn-operator -n kube-ovn-system
+kubectl rollout status deployment/kube-ovn-operator -n kube-ovn-operator
 kubectl wait --for=condition=Available kubeovninstallation/cluster --timeout=10m
 ```
 
 ### Optional one-shot hook
 
-On a clean cluster, set `cluster.create: true` with the complete `cluster.spec` to create `KubeOVNInstallation/cluster` once during Helm install. Prepare the operand namespace before helm install. The Chart validates the external shape of `spec.config` and `spec.adoption` before rendering and submits the CR directly as a one-shot `post-install` hook outside Helm release ownership.
+On a clean cluster, set `cluster.create: true` with the complete `cluster.spec` to create `KubeOVNInstallation/cluster` once during Helm install. Create any custom network namespace before installing. The Chart validates the external shape of `spec.config` and `spec.adoption` before rendering and submits the CR directly as a one-shot `post-install` hook outside Helm release ownership.
 
 ```yaml
 cluster:
   create: true
   spec:
     config:
-      namespace: kube-ovn
+      namespace: kube-system
       central:
         replicas: 3
         nodeSelector:
@@ -86,9 +87,8 @@ cluster:
 ```
 
 ```sh
-kubectl create namespace kube-ovn
 helm install kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system \
+  --namespace kube-ovn-operator \
   --create-namespace \
   -f values.yaml
 ```
@@ -138,7 +138,7 @@ Confirm both CRDs are Established and show the updated schema before upgrading t
 
 ```sh
 helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system \
+  --namespace kube-ovn-operator \
   --wait
 ```
 
@@ -146,6 +146,7 @@ helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
 
 | Value | Default | Purpose |
 |---|---|---|
+| `operator.namespace` | `kube-ovn-operator` | Operator namespace when Helm uses `default`. Any other Helm release namespace takes precedence. |
 | `operator.image.repository` | `registry.alauda.io/kubeovn/kube-ovn-operator` | Operator image repository. |
 | `operator.image.tag` | Chart `appVersion` | Operator image tag. |
 | `operator.image.pullPolicy` | `IfNotPresent` | Operator image pull policy. |
@@ -157,6 +158,7 @@ helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
 | `operator.strategy.rollingUpdate` | `maxSurge: 0`, `maxUnavailable: 1` | Native rolling limits that scale down the old ReplicaSet without waiting for a Ready surge Pod on a single eligible node. Overrides remain available for multi-node eligibility and are omitted for `Recreate`. |
 | `cluster.create` | `false` | Render the one-time `post-install` Installation hook when no `KubeOVNInstallation/cluster` exists. |
 | `cluster.spec` | `{}` | `KubeOVNInstallation.spec` used only when `cluster.create` is true. |
+| `cluster.spec.config.namespace` | `kube-system` | Namespace of the network components on fresh installation. Immutable once set. Omit the entire `config` block on adoption. |
 
 The Operator Deployment runs one `hostNetwork: true` replica because it must reach the API before the primary CNI is available. Port `8081` serves `/healthz` and `/readyz`. The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) allow scaling down the old ReplicaSet without waiting for a Ready surge Pod, avoiding a single-eligible-node host-port deadlock. While the old Pod terminates, the replacement Pod can briefly be `Pending` while retrying to schedule on port `8081`. Only `Recreate` enforces waiting for old Pods to terminate on a template rollout. Reconciliation pauses briefly during rotation while server-side CEL and native admission policies remain active. Explicit `operator.strategy.rollingUpdate` overrides remain available for multi-node eligibility, `Recreate` renders no `rollingUpdate`, and operand rollout strategies and replicas are unchanged.
 
@@ -176,7 +178,7 @@ The Chart does not install a validation webhook server, CA, TLS Secret, Service,
 
 ## RBAC
 
-The Operator ServiceAccount and ClusterRole cover management CRs and status, operand ConfigMaps, Secrets (including OVN TLS), ServiceAccounts, Services, Deployments and DaemonSets, Pod/Node observation and required patches, `pods/exec` for Raft maintenance, ReplicaSets, EndpointSlices, the support-network CRDs and RBAC bindings, leader-election Leases, read-only `kubeovn.io` VPCs and Subnets, and `get` restricted by `resourceNames` to the five required `ValidatingAdmissionPolicies` and `ValidatingAdmissionPolicyBindings` for readiness. A namespaced Role and RoleBinding named `<release fullname>-events` (for the default release, `kube-ovn-operator-events`) in the release namespace grant only `create` and `patch` on core `events` for event recording by the fixed `kube-ovn-operator` ServiceAccount. It has no init Job or operator-state ConfigMap permissions.
+The Operator ServiceAccount and ClusterRole cover management CRs and status, operand ConfigMaps, Secrets (including OVN TLS), ServiceAccounts, Services, Deployments and DaemonSets, Pod/Node observation and required patches, `pods/exec` for Raft maintenance, ReplicaSets, EndpointSlices, the support-network CRDs and RBAC bindings, leader-election Leases, read-only `kubeovn.io` VPCs and Subnets, and `get` restricted by `resourceNames` to the five required `ValidatingAdmissionPolicies` and `ValidatingAdmissionPolicyBindings` for readiness. A namespaced Role and RoleBinding named `<release fullname>-events` (for the default release, `kube-ovn-operator-events`) in the Operator namespace grant only `create` and `patch` on core `events` for event recording by the fixed `kube-ovn-operator` ServiceAccount. It has no init Job or operator-state ConfigMap permissions.
 
 ## Chart uninstall lifecycle
 
@@ -191,11 +193,11 @@ Reinstalling the management Chart in the same namespace preserves cluster-scoped
 ```sh
 helm lint ./charts/kube-ovn-operator --kube-version 1.30.0
 helm template kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system \
+  --namespace kube-ovn-operator \
   --kube-version 1.30.0 \
   --include-crds
 helm template kube-ovn-operator ./charts/kube-ovn-operator \
-  --namespace kube-ovn-system \
+  --namespace kube-ovn-operator \
   --kube-version 1.29.0 # expected to fail
 go test -mod=readonly ./charts/kube-ovn-operator/tests
 ```

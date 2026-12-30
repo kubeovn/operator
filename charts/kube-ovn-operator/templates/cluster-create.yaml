@@ -16,6 +16,10 @@
 {{- else }}
 {{- if not (hasKey $spec "config") }}{{ fail "spec.config is required for a fresh or committed installation" }}{{ end }}
 {{- if not (kindIs "map" $spec.config) }}{{ fail "spec.config must be an object" }}{{ end }}
+{{- if not (hasKey $spec.config "namespace") }}
+{{- $spec = deepCopy $spec }}
+{{- $_ := set $spec.config "namespace" "kube-system" }}
+{{- end }}
 {{- end }}
 {{- $existing := lookup "operator.kubeovn.io/v1alpha1" "KubeOVNInstallation" "" "cluster" }}
 {{- if not $existing }}

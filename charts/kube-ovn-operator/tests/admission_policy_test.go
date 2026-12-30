@@ -37,7 +37,7 @@ func TestAdmissionPolicyResources(t *testing.T) {
 		release   string
 		namespace string
 	}{
-		{name: "default management namespace", release: "kube-ovn-operator", namespace: "kube-ovn-system"},
+		{name: "default management namespace", release: releaseName, namespace: releaseNS},
 		{name: "custom deployment namespace", release: "operator", namespace: "custom-operators"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,7 +90,7 @@ func TestAdmissionPolicyResources(t *testing.T) {
 }
 
 func TestAdmissionPolicyOLMPrerequisitesParity(t *testing.T) {
-	chartObjects := admissionPolicyDecodeObjects(t, admissionPolicyTemplate(t, "kube-ovn-operator", "kube-ovn-operator-system"))
+	chartObjects := admissionPolicyDecodeObjects(t, admissionPolicyTemplate(t, releaseName, releaseNS))
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "olm", "prerequisites.yaml"))
 	if err != nil {
 		t.Fatalf("read OLM prerequisites: %v", err)
