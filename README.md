@@ -150,7 +150,8 @@ pushes to `kubeovn/operator` publish to `docker.io/kubeovn/operator`.
 
 | Push | Image tags |
 |---|---|
-| `main` or `release-*` branch | Full commit SHA and the branch name. Only the current branch head updates the branch tag. |
+| `main` branch | Full commit SHA. The current branch head also updates `dev-latest`. |
+| `release-*` branch | Full commit SHA. The current branch head also updates the tag matching the branch name. |
 | Git tag such as `v0.1.0` | The Git tag must match `operatorVersion` in the release manifest. The separate `version` field selects Kube-OVN. |
 
 Set the Actions secrets `DOCKER_USERNAME` and `DOCKER_PASSWORD` to a Docker Hub

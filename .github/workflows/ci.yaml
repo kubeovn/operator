@@ -237,11 +237,15 @@ jobs:
           repository="docker.io/${OPERATOR_IMAGE%:*}"
           tags=("$GITHUB_REF_NAME")
           if [[ "$GITHUB_REF_TYPE" == branch ]]; then
-            # Re-running an older commit must not roll a branch tag back.
+            # Only the current branch head may advance its floating tag.
             head=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF" | cut -f1)
             tags=("$GITHUB_SHA")
             if [[ "$head" == "$GITHUB_SHA" ]]; then
-              tags+=("$GITHUB_REF_NAME")
+              if [[ "$GITHUB_REF_NAME" == main ]]; then
+                tags+=(dev-latest)
+              else
+                tags+=("$GITHUB_REF_NAME")
+              fi
             fi
           fi
           printf '%s' "${DOCKER_PASSWORD:?Set DOCKER_PASSWORD to a Docker Hub access token}" |
