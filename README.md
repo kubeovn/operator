@@ -113,16 +113,15 @@ The integration harness installs the exact CRDs and rendered admission policies 
 ## Build and test
 
 [GitHub Actions](.github/workflows/ci.yaml) runs on pull requests, pushes to `main`,
-`release-*` and `feature/**` branches, and manual dispatch. It checks Go
+`release-*` and `feature/**` branches, `v*` tags, and manual dispatch. It checks Go
 formatting, lint, unit tests, the Helm Chart and Kind fixtures, and runs
 the API and controller integration tests in envtest. Native Linux amd64
 and arm64 runners each build and start the Operator image. Download either
 image artifact and run `docker load -i operator.tar` to use it locally.
 The [full Kind matrix](test/e2e/README.md#github-actions) runs every Ginkgo
 case on amd64. Each lifecycle gets a fresh cluster and the same Operator
-artifact. The final check compares the JUnit results with the discovered
-test names and fails if any case lacks a passing result. CI publishes no
-images to a registry.
+artifact. The coverage check compares the JUnit results with the discovered
+test names and fails if any case lacks a passing result.
 
 Prerequisites for the local gates are Go `1.27.5`, Helm for the Chart fixture and lint, Docker for image builds, and `golangci-lint` for `make lint`. OLM bundle generation and validation additionally require `operator-sdk` `1.42.3`. Chart users need no OLM or SDK. OLM catalog administrators need no Helm, Chart source or `operator-sdk` client. Integration tests require etcd, kube-apiserver, and kubectl from envtest. End-to-end targets require Kubernetes `1.30` or later.
 
@@ -144,6 +143,27 @@ A passing suite covers only its fixture and build. The [scenario matrix](test/e2
 ## Kube-OVN release manifest and Operator image
 
 Each branch carries its own [`config/kube-ovn/release.json`](config/kube-ovn/release.json). Both Helm and OLM use the Operator image built with that manifest. See the [Kube-OVN release guide](config/kube-ovn/README.md) for field definitions, component image tags, adoption and upgrade rules, and the optional OVN schema check.
+
+After all checks pass, CI combines both native builds into one OCI image index
+and verifies that it contains `linux/amd64` and `linux/arm64`. Only the following
+pushes to `kubeovn/operator` publish to `docker.io/kubeovn/kube-ovn-operator`.
+
+| Push | Image tags |
+|---|---|
+| `main` or `release-*` branch | Full commit SHA and the branch name. Only the current branch head updates the branch tag. |
+| Git tag such as `v0.1.0` | The Git tag must match `operatorVersion` in the release manifest. The separate `version` field selects Kube-OVN. |
+
+Set the Actions secrets `DOCKER_USERNAME` and `DOCKER_PASSWORD` to a Docker Hub
+username and an access token with write access to the repository. Use a published
+SHA or release tag for repeatable installs. Set `operator.image.repository` and
+`operator.image.tag` in Helm, or set `IMAGE` and `TAG` when running `make bundle`.
+
+GitHub retains the `operator-amd64` and `operator-arm64` artifacts for three days
+by default. Set the Actions variable `OPERATOR_ARTIFACT_RETENTION_DAYS` to
+change this period within the repository limit. Artifact expiration leaves
+Docker Hub tags intact. The workflow never deletes published tags.
+
+To build a local image, run the following commands.
 
 ```sh
 make verify-release
