@@ -72,7 +72,9 @@ def main():
     write("installation.json", {"apiVersion": "operator.kubeovn.io/v1alpha1",
                                 "kind": "KubeOVNInstallation", "metadata": {"name": "cluster"},
                                 "spec": spec})
-    write("values.json", {"operator": operator, "cluster": {"create": True, "spec": spec}})
+    # Helm needs null to remove the Chart defaults. The Adopt CR omits config.
+    helm_spec = dict(spec, config=None) if "adoption" in spec else spec
+    write("values.json", {"operator": operator, "cluster": {"create": True, "spec": helm_spec}})
 
 
 if __name__ == "__main__":

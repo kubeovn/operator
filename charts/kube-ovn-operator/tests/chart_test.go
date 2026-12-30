@@ -18,8 +18,11 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
+
+	"github.com/kubeovn/kube-ovn-operator/pkg/config"
 )
 
 const (
@@ -376,30 +379,109 @@ func TestClusterCreateEmptyCentralSelector(t *testing.T) {
 	}
 }
 
-func TestClusterCreatePostInstallHook(t *testing.T) {
-	spec := map[string]any{
-		"managementState": "Managed",
-		"config": map[string]any{
-			"namespace": "kube-ovn",
-			"central": map[string]any{
-				"replicas": int64(3),
-				"nodeSelector": map[string]any{
-					"kube-ovn/role": "master",
-				},
-			},
-		},
+func TestClusterCreateStaticDefaults(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(chartDir, "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	var values map[string]any
+	if err := k8syaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	spec, found, err := unstructured.NestedMap(values, "cluster", "spec")
+	if err != nil || !found {
+		t.Fatalf("missing cluster.spec in values.yaml: %v", err)
+	}
+
+	// The Chart shows both address families even though IPv4 is selected initially.
+	defaults, err := config.Resolve(map[string]any{"networking": map[string]any{"stack": "Dual"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(defaults, "IPv4", "networking", "stack"); err != nil {
+		t.Fatal(err)
+	}
+	// Leave inherited scheduling, replica counts and native rollout strategies unset.
+	for _, path := range []string{
+		"central.nodeSelector", "controller.replicas", "controller.strategy", "monitor.strategy",
+		"agent.updateStrategy", "ovsOvn.updateStrategy", "pinger.updateStrategy",
+	} {
+		unstructured.RemoveNestedField(defaults, strings.Split(path, ".")...)
+	}
+	want := map[string]any{
+		"managementState":               "Managed",
+		"rolloutProgressTimeoutSeconds": int64(600),
+		"adoption":                      map[string]any{"mode": "Disabled"},
+		"upgrade":                       map[string]any{"paused": false, "allowDowngrade": false},
+		"config":                        defaults,
+	}
+	if delta := diff.Diff(want, spec); delta != "" {
+		t.Errorf("cluster.spec in values.yaml differs from the static defaults (-want +got):\n%s", delta)
+	}
+}
+
+func TestClusterCreateDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, overrides string
+	}{
+		{"defaults", ""},
+		{"single node", `{"central":{"replicas":1,"nodeSelector":{}}}`},
+		{"inherited selector", `{"global":{"nodeSelector":{"pool":"network"}}}`},
+		{"IPv6", `{"networking":{"stack":"IPv6"}}`},
+		{"dual stack", `{"networking":{"stack":"Dual"}}`},
+		{"custom strategies", `{"controller":{"strategy":{"type":"Recreate"}},"ovsOvn":{"updateStrategy":{"type":"OnDelete"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{
+				"template", releaseName, chartDir, "--kube-version", "1.30.0",
+				"--set", "cluster.create=true", "--show-only", "templates/cluster-create.yaml",
+			}
+			overrides := map[string]any{}
+			if tc.overrides != "" {
+				args = append(args, "--set-json", "cluster.spec.config="+tc.overrides)
+				if err := k8syaml.Unmarshal([]byte(tc.overrides), &overrides); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := runHelm(t, args...)
+			if err != nil {
+				t.Fatalf("helm template: %v\n%s", err, out)
+			}
+			var installation map[string]any
+			if err := k8syaml.Unmarshal([]byte(out), &installation); err != nil {
+				t.Fatal(err)
+			}
+			raw, found, err := unstructured.NestedMap(installation, "spec", "config")
+			if err != nil || !found {
+				t.Fatalf("missing fresh configuration: %v", err)
+			}
+			want, err := config.Resolve(overrides)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := config.Resolve(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if delta := diff.Diff(want, got); delta != "" {
+				t.Errorf("resolved Chart config differs from Operator defaults with overrides (-want +got):\n%s", delta)
+			}
+		})
+	}
+}
+
+func TestClusterCreatePostInstallHook(t *testing.T) {
 	valuesPath := writeValues(t, `
 cluster:
   create: true
   spec:
-    managementState: Managed
+    managementState: Unmanaged
     config:
       namespace: kube-ovn
       central:
-        replicas: 3
+        replicas: 1
         nodeSelector:
-          kube-ovn/role: master
+          pool: central
 `)
 	out, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", valuesPath)
 	if err != nil {
@@ -431,9 +513,11 @@ cluster:
 	if deletePolicy == "" || strings.Contains(deletePolicy, "before-hook-creation") || strings.Contains(deletePolicy, "hook-succeeded") {
 		t.Fatalf("hook Installation delete policy must avoid default pre-creation deletion and success deletion: %q", deletePolicy)
 	}
-	gotSpec, found, err := unstructured.NestedMap(hookObject.Object, "spec")
-	if err != nil || !found || !reflect.DeepEqual(gotSpec, normalizeJSON(t, spec)) {
-		t.Fatalf("cluster.spec was not rendered faithfully: got=%#v found=%v err=%v", gotSpec, found, err)
+	state, _, _ := unstructured.NestedString(hookObject.Object, "spec", "managementState")
+	namespace, _, _ := unstructured.NestedString(hookObject.Object, "spec", "config", "namespace")
+	selector, _, _ := unstructured.NestedStringMap(hookObject.Object, "spec", "config", "central", "nodeSelector")
+	if state != "Unmanaged" || namespace != "kube-ovn" || !reflect.DeepEqual(selector, map[string]string{"pool": "central"}) {
+		t.Fatalf("cluster.spec overrides lost: state=%q namespace=%q selector=%v", state, namespace, selector)
 	}
 
 	noHooks, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", valuesPath, "--no-hooks")
@@ -450,6 +534,7 @@ cluster:
 cluster:
   create: true
   spec:
+    config: null
     adoption:
       mode: Adopt
       releaseName: kube-ovn
@@ -473,6 +558,28 @@ cluster:
 	}
 }
 
+func TestClusterCreateSkippedOnUpgrade(t *testing.T) {
+	for _, tc := range []struct{ name, values string }{
+		{"fresh", "cluster.create=true"},
+		// Reusing Adopt values can restore the config key removed at install time.
+		{"adopt", "cluster.create=true,cluster.spec.adoption.mode=Adopt,cluster.spec.adoption.releaseName=kube-ovn,cluster.spec.adoption.releaseNamespace=kube-system"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runHelm(t, "template", releaseName, chartDir, "--kube-version", "1.30.0", "--is-upgrade", "--set", tc.values)
+			if err != nil {
+				t.Fatalf("helm template --is-upgrade: %v\n%s", err, out)
+			}
+			objects := decodeObjects(t, out)
+			findObject(t, objects, "apps/v1", "Deployment", releaseName)
+			for _, object := range objects {
+				if object.GetKind() == "KubeOVNInstallation" {
+					t.Fatal("upgrade rendered the one-time Installation hook")
+				}
+			}
+		})
+	}
+}
+
 func TestClusterCreateValidation(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -480,8 +587,8 @@ func TestClusterCreateValidation(t *testing.T) {
 		want   string
 	}{
 		{
-			name:   "empty spec",
-			values: "cluster:\n  create: true\n",
+			name:   "removed spec",
+			values: "cluster:\n  create: true\n  spec: null\n",
 			want:   "cluster.spec is required when cluster.create is true",
 		},
 		{
@@ -491,13 +598,18 @@ func TestClusterCreateValidation(t *testing.T) {
 		},
 		{
 			name:   "fresh without config",
-			values: "cluster:\n  create: true\n  spec:\n    managementState: Managed\n",
+			values: "cluster:\n  create: true\n  spec:\n    config: null\n",
 			want:   "spec.config is required for a fresh or committed installation",
 		},
 		{
 			name:   "fresh with non-object config",
 			values: "cluster:\n  create: true\n  spec:\n    config: invalid\n",
 			want:   "spec.config must be an object",
+		},
+		{
+			name:   "adopt inherits fresh defaults unless explicitly removed",
+			values: "cluster:\n  create: true\n  spec:\n    adoption: {mode: Adopt, releaseName: kube-ovn, releaseNamespace: kube-system}\n",
+			want:   "cluster.spec.config=null",
 		},
 		{
 			name: "adopt with config",
@@ -519,6 +631,7 @@ cluster:
 cluster:
   create: true
   spec:
+    config: null
     adoption:
       mode: Adopt
       releaseNamespace: kube-system
@@ -961,19 +1074,6 @@ func findContainer(t *testing.T, containers []corev1.Container, name string) cor
 	}
 	t.Fatalf("container %q not found", name)
 	return corev1.Container{}
-}
-
-func normalizeJSON(t *testing.T, value any) map[string]any {
-	t.Helper()
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var normalized map[string]any
-	if err := json.Unmarshal(encoded, &normalized); err != nil {
-		t.Fatal(err)
-	}
-	return normalized
 }
 
 func decodeObjects(t *testing.T, document string) []*unstructured.Unstructured {

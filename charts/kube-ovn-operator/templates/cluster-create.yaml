@@ -1,4 +1,4 @@
-{{- if .Values.cluster.create }}
+{{- if and .Release.IsInstall .Values.cluster.create }}
 {{- $spec := .Values.cluster.spec }}
 {{- if not $spec }}{{ fail "cluster.spec is required when cluster.create is true" }}{{ end }}
 {{- if not (kindIs "map" $spec) }}{{ fail "cluster.spec must be an object when cluster.create is true" }}{{ end }}
@@ -10,7 +10,7 @@
 {{- $mode := default "Disabled" $rawMode }}
 {{- if not (has $mode (list "Disabled" "Adopt")) }}{{ fail (printf "unsupported spec.adoption.mode %q" $mode) }}{{ end }}
 {{- if eq $mode "Adopt" }}
-{{- if hasKey $spec "config" }}{{ fail "ConfigImportRequired: Adopt CREATE must omit spec.config, including an empty object" }}{{ end }}
+{{- if hasKey $spec "config" }}{{ fail "ConfigImportRequired: remove cluster.spec.config for Adopt. Set cluster.spec.config=null in Helm overrides to delete the fresh installation defaults" }}{{ end }}
 {{- $_ := required "adoption requires spec.adoption.releaseName and releaseNamespace" $adoption.releaseName }}
 {{- $_ := required "adoption requires spec.adoption.releaseName and releaseNamespace" $adoption.releaseNamespace }}
 {{- else }}

@@ -162,6 +162,9 @@ func TestKindFixturesChartManagementAndAdoption(t *testing.T) {
 		spec := fixtureDecode[map[string]any](t, raw)["spec"].(map[string]any)
 		_, hasConfig := spec["config"]
 		fixtureEqual(t, "adoption", []any{hasConfig, spec["adoption"], spec["upgrade"]}, []any{false, map[string]any{"mode": "Adopt", "releaseName": "legacy-ovn", "releaseNamespace": "legacy-system"}, map[string]any{"paused": true}})
+		values := fixtureDecode[map[string]any](t, fixtureFile(t, state, "values.json"))
+		spec["config"] = nil
+		fixtureEqual(t, "Helm adoption clears the default config", values["cluster"].(map[string]any)["spec"], spec)
 	})
 }
 

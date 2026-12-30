@@ -1,5 +1,5 @@
-# The Chart installs only the Kube-OVN Operator management plane.
-# Create KubeOVNInstallation/cluster separately or set cluster.create to true.
+# By default the Chart installs only the Kube-OVN Operator management plane.
+# Set cluster.create to true on first install to also create the network request.
 
 operator:
   # A non-default Helm release namespace takes precedence.
@@ -49,8 +49,227 @@ cluster:
   # Existing CRs are never replaced and the hook CR is not removed on uninstall.
   # This never templates Kube-OVN operand workloads.
   create: false
-  # Fresh installs default spec.config.namespace to kube-system.
-  # The controller defaults to the Central replica count (3 or 1), monitor to 1.
-  # Omit component selectors and tolerations to use Kube-OVN's native defaults.
-  # Keep config absent for Adopt so the existing workload namespace is imported.
-  spec: {}
+  spec:
+    managementState: Managed
+    rolloutProgressTimeoutSeconds: 600
+    adoption:
+      # For Adopt, set both release fields and remove the entire config block below.
+      # In a Helm override file (-f), set cluster.spec.config to null to remove it.
+      mode: Disabled
+      # releaseName: kube-ovn
+      # releaseNamespace: kube-system
+    upgrade:
+      # Set paused to true to review the imported configuration before takeover.
+      paused: false
+      allowDowngrade: false
+
+    # Fresh installs only. For Adopt, delete from here to the end of this block.
+    # With -f, use config: null. Omitting config or setting {} keeps these defaults.
+    config:
+      namespace: kube-system
+      image:
+        registry: docker.io
+        repositories:
+          kubeovn: kubeovn/kube-ovn
+          natGw: kubeovn/vpc-nat-gateway
+        pullPolicy: IfNotPresent
+        # pullSecrets: []
+
+      networking:
+        # Choose IPv4, IPv6 or Dual. Only the selected address families are used.
+        # Check the ranges against your cluster before installing.
+        stack: IPv4
+        networkType: geneve
+        tunnelType: geneve
+        defaultVpcName: ovn-cluster
+        pods:
+          cidr:
+            v4: 10.16.0.0/16
+            v6: "fd00:10:16::/112"
+          gateways:
+            v4: 10.16.0.1
+            v6: "fd00:10:16::1"
+          subnetName: ovn-default
+          mtu: 0
+          nicType: veth-pair
+          excludeIps: ""
+          enableGatewayChecks: true
+          enableLogicalGateways: false
+        services:
+          cidr:
+            v4: 10.96.0.0/12
+            v6: "fd00:10:96::/112"
+        join:
+          cidr:
+            v4: 100.64.0.0/16
+            v6: "fd00:100:64::/112"
+          subnetName: join
+        tls:
+          enabled: false
+          secureServing: false
+          minVersion: TLS13
+          maxVersion: TLS13
+          renewalCheckInterval: 8760h
+        ipsec:
+          enabled: false
+          keysDirectory: /etc/origin/ovs_ipsec_keys
+        vlan:
+          exchangeLinkName: false
+          providerName: provider
+          interfaceName: ""
+          name: ovn-vlan
+          id: 100
+        externalGateway:
+          eipSnatEnabled: true
+          configNamespace: ""
+        nodeLocalDnsIp: ""
+        skipConntrackDstCidrs: ""
+        enableEcmp: false
+        enableMetrics: true
+        enableCompact: false
+
+      # Omitted scheduling settings preserve per-component defaults.
+      # global:
+      #   nodeSelector: {kubernetes.io/os: linux}
+      central:
+        mode: cluster
+        replicas: 3
+        # Inherits global.nodeSelector, then falls back to the label below.
+        # Use nodeSelector: {} on nodes without a role label.
+        # nodeSelector: {kube-ovn/role: master}
+        priorityClassName: system-cluster-critical
+        service:
+          type: ClusterIP
+        northd:
+          threads: 1
+          probeIntervalMs: 5000
+        databaseInactivityProbeIntervalMs: 180000
+        leaderCheckIntervalSeconds: 5
+      controller:
+        # Follows central.replicas unless explicitly set.
+        # replicas: 3
+        # Omit the strategy to use the native rollout limits shown below.
+        # strategy:
+        #   type: RollingUpdate
+        #   rollingUpdate: {maxUnavailable: "100%", maxSurge: "0%"}
+        priorityClassName: system-cluster-critical
+        workerNum: 3
+        gcInterval: 360s
+        inspectInterval: 20s
+        ovnTimeout: 60s
+        leaderElection:
+          leaseDuration: 30s
+          renewDeadline: 20s
+          retryPeriod: 6s
+        ovsdb:
+          connectionTimeout: 3s
+          maxRetries: 60
+          inactivityTimeout: 10s
+        logicalSwitch:
+          dnatModifyDestinationMac: true
+          conntrackSkipDestinationLportIps: false
+      ovsOvn:
+        # updateStrategy:
+        #   type: RollingUpdate
+        #   rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+        hostPaths:
+          ovn: /etc/origin/ovn
+          ovs: /etc/origin/openvswitch
+        priorityClassName: system-node-critical
+        probeIntervals:
+          southboundMs: 10000
+          openFlowSeconds: 180
+        disableModulesManagement: false
+        dpdkHybrid:
+          enabled: false
+          hugepageSizeType: hugepages-2Mi
+          hugepages: 1Gi
+      agent:
+        # updateStrategy:
+        #   type: RollingUpdate
+        #   rollingUpdate: {maxUnavailable: 1, maxSurge: 0}
+        priorityClassName: system-node-critical
+        encapChecksum: true
+        tunnelInterface:
+          default: ""
+          dpdk: br-phy
+        mirroring:
+          enabled: false
+          interface: mirror0
+        tunnelOffload:
+          disableGeneveTx: false
+          disableVxlanTx: false
+      cni:
+        nonPrimaryCNI: false
+        installCNIPlugins: true
+        binaryDirectory: /opt/cni/bin
+        configFile:
+          hostDirectory: /etc/cni/net.d
+          mountDirectory: /etc/cni/net.d
+          sourceFile: /kube-ovn/01-kube-ovn.conflist
+          priority: "01"
+        tooling:
+          hostDirectory: /usr/local/bin
+          mount: false
+
+      features:
+        enableBindLocalIp: true
+        enableExternalVpcs: false
+        enableHardwareOffload: false
+        enableLoadbalancerService: false
+        enableU2OInterconnections: false
+        enableTproxy: false
+        enableRecompute: false
+        enableOvnInterconnections: false
+        # Install the required policy APIs before enabling ANP.
+        enableAnp: false
+        enableDnsNameResolver: false
+        kubeVirt:
+          keepVmIps: true
+          optimizeLiveMigration: true
+      loadBalancer:
+        enabled: true
+        preferLocal: false
+      networkPolicies:
+        enabled: true
+        enforcement: standard
+      natGw:
+        enabled: true
+      monitor:
+        replicas: 1
+        # strategy:
+        #   type: RollingUpdate
+        #   rollingUpdate: {maxUnavailable: 1, maxSurge: 1}
+        priorityClassName: system-cluster-critical
+        pollInterval: 30s
+        ovsTimeout: 2s
+      pinger:
+        # updateStrategy:
+        #   type: RollingUpdate
+        #   rollingUpdate: {maxUnavailable: 1, maxSurge: 0}
+        priorityClassName: system-node-critical
+        interval: 5s
+        ovsPollInterval: 15s
+        ovsTimeout: 2s
+        # Targets follow the active IP families.
+        targets:
+          externalAddress:
+            v4: 1.1.1.1
+            v6: "2606:4700:4700::1111"
+          externalDomain:
+            v4: kube-ovn.io.
+            v6: google.com.
+      aclSampling:
+        enabled: false
+        setID: 142
+        localGroupID: 142
+        appIDNew: 102
+        appIDEstablished: 103
+        collectorIDAllow: 1
+        collectorIDDefaultDeny: 2
+        allowProbabilityPercent: 1
+        defaultDenyProbabilityPercent: 100
+      logging:
+        directory: /var/log
+      kubelet:
+        directory: /var/lib/kubelet

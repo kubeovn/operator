@@ -76,18 +76,13 @@ kubectl wait --for=condition=Available kubeovninstallation/cluster --timeout=10m
 
 ### Optional one-shot hook
 
-On a clean cluster, set `cluster.create: true` with the complete `cluster.spec` to create `KubeOVNInstallation/cluster` once during Helm install. Create any custom network namespace before installing. The Chart validates the external shape of `spec.config` and `spec.adoption` before rendering and submits the CR directly as a one-shot `post-install` hook outside Helm release ownership.
+On a clean cluster, set `cluster.create: true` to create `KubeOVNInstallation/cluster` once during Helm install. The Chart submits the CR as a `post-install` hook outside Helm release ownership. The [Chart values](values.yaml) include the fresh installation defaults. Review the Pod, Service and join ranges, Central placement and tunnel interface before installing. Create any custom workload namespace first.
+
+For three nodes labeled `kube-ovn/role=master` with the default network ranges, the following override is sufficient.
 
 ```yaml
 cluster:
   create: true
-  spec:
-    config:
-      namespace: kube-system
-      central:
-        replicas: 3
-        nodeSelector:
-          kube-ovn/role: master
 ```
 
 ```sh
@@ -115,21 +110,42 @@ cluster:
 
 For Central on Nodes without the master label, use `cluster.spec.config.central.nodeSelector: {}`. Omitting the field or setting it to `null` inherits `global.nodeSelector`, falling back to `kube-ovn/role=master`. On empty hostPath storage the upstream image starts standalone databases for `replicas: 1` and three-member Raft groups for `replicas: 3`. Existing one-member Raft groups retain their format during adoption.
 
-Template validation rejects an empty `cluster.spec`, an unsupported `spec.adoption.mode`, a fresh Installation without a `spec.config` object, and an `Adopt` Installation that includes `spec.config` or lacks `adoption.releaseName` and `adoption.releaseNamespace`.
+In a values file passed with `-f`, omitting `cluster.spec` or setting `spec: {}` under `cluster` keeps the fresh installation defaults. Setting `spec: null` removes those defaults and fails validation on install when `cluster.create` is true.
 
-Adoption values use only the adoption coordinates and omit `spec.config`.
+The hook accepts two adoption modes. `Disabled` requires a `spec.config` object. `Adopt` requires both `spec.adoption.releaseName` and `spec.adoption.releaseNamespace` and rejects any `spec.config` field.
+
+#### Adopt an existing Helm release
+
+**Remove the entire `cluster.spec.config` block for adoption.** The Operator imports the configuration from the existing release. If editing the Chart's own `values.yaml`, delete that block. If supplying a separate file with `-f`, set `config: null` as shown below, or pass `--set cluster.spec.config=null`. Helm merges overrides with the Chart defaults, so leaving out the key or setting `config: {}` keeps the fresh configuration and fails validation.
 
 ```yaml
 cluster:
   create: true
   spec:
+    config: null
     adoption:
       mode: Adopt
       releaseName: kube-ovn
       releaseNamespace: kube-system
+    upgrade:
+      paused: true
 ```
 
-The hook has annotations `helm.sh/hook: post-install`, `helm.sh/resource-policy: keep`, and an explicit `helm.sh/hook-delete-policy` that avoids Helm's default `before-hook-creation` deletion. The template uses `lookup` to check for an existing `KubeOVNInstallation/cluster`. If one already exists, the hook is not rendered, the existing CR is left unchanged, and no create or replace is attempted. It is never rendered for `post-upgrade`, so management Chart upgrades never create or edit the Installation. Helm uninstall does not delete it, and the Chart never templates operand resources.
+Replace the release name and namespace with the source Helm release. The example pauses takeover for review. The rendered Installation must omit `spec.config` entirely. When submitting a CR directly, omit this field from the start.
+
+Save the override as `adopt-values.yaml` and verify that the rendered `spec` contains `adoption` and no `config` key. Some Helm versions merge defaults twice during `helm lint` and log `ConfigImportRequired` even when `config: null` takes effect during installation.
+
+```sh
+helm template kube-ovn-operator ./charts/kube-ovn-operator \
+  --kube-version 1.30.0 -f adopt-values.yaml \
+  --show-only templates/cluster-create.yaml
+```
+
+#### Hook lifecycle
+
+The Chart validates `cluster.spec` and evaluates the hook only on install with `cluster.create: true`. It uses `lookup` to skip creation if `KubeOVNInstallation/cluster` already exists. Upgrades ignore `cluster.spec` and never create or edit the Installation.
+
+The hook has annotations `helm.sh/hook: post-install`, `helm.sh/resource-policy: keep`, and an explicit `helm.sh/hook-delete-policy` that avoids Helm's default `before-hook-creation` deletion. Helm uninstall does not delete the Installation, and the Chart never templates operand resources.
 
 ### Upgrade and update CRDs explicitly
 
@@ -177,7 +193,8 @@ helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
 | `operator.strategy.type` | `RollingUpdate` | Native Deployment strategy, `RollingUpdate` or `Recreate`. |
 | `operator.strategy.rollingUpdate` | `maxSurge: 0`, `maxUnavailable: 1` | Native rolling limits that scale down the old ReplicaSet without waiting for a Ready surge Pod on a single eligible node. Overrides remain available for multi-node eligibility and are omitted for `Recreate`. |
 | `cluster.create` | `false` | Render the one-time `post-install` Installation hook when no `KubeOVNInstallation/cluster` exists. |
-| `cluster.spec` | `{}` | `KubeOVNInstallation.spec` used only when `cluster.create` is true. |
+| `cluster.spec` | [Fresh installation defaults](values.yaml) | Initial `KubeOVNInstallation.spec` used only on install when `cluster.create` is true. |
+| `cluster.spec.adoption.mode` | `Disabled` | For `Adopt`, supply the source release name and namespace and [remove the fresh configuration](#adopt-an-existing-helm-release). |
 | `cluster.spec.config.namespace` | `kube-system` | Namespace of the network components on fresh installation. Immutable once set. Omit the entire `config` block on adoption. |
 | `cluster.spec.config.central.replicas` | `3` | Number of Central members, either `1` or `3`. |
 | `cluster.spec.config.controller.replicas` | Central member count | Number of Kube-OVN controller Pods. |
@@ -189,7 +206,7 @@ The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) allow sc
 
 The Operator tolerates `node.kubernetes.io/not-ready`, `node.kubernetes.io/network-unavailable`, `node-role.kubernetes.io/control-plane`, `node-role.kubernetes.io/master` and `CriticalAddonsOnly` with effect `NoSchedule`. Tolerations allow scheduling on control-plane nodes without requiring them.
 
-The Operator resolves network component defaults when it processes the Installation. On fresh installs, the standard Kube-OVN workloads select Linux nodes. The controller and monitor tolerate `NoSchedule` and `CriticalAddonsOnly`. Central, OVS, CNI and pinger also tolerate `NoExecute`. Omit `cluster.spec.config.global.tolerations` to preserve those differences. Explicit component settings and values imported during adoption take precedence.
+The Operator selects CIDRs, gateways and pinger targets for the active address families and derives the controller replica count from Central. It uses the native workload rollout strategies when omitted. On fresh installs, the standard Kube-OVN workloads select Linux nodes. The controller and monitor tolerate `NoSchedule` and `CriticalAddonsOnly`. Central, OVS, CNI and pinger also tolerate `NoExecute`. Omit `cluster.spec.config.global.tolerations` to preserve those differences. Explicit component settings and values imported during adoption take precedence.
 
 Changing only `operator.strategy` does not change the Deployment Pod template. The Deployment controller applies the requested native strategy when a Pod template change rolls out. Other `operator` values also leave the existing `KubeOVNInstallation` spec untouched.
 

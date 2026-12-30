@@ -250,7 +250,9 @@ The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) scale do
 
 Network components use their own `spec.config.*.nodeSelector`, `tolerations`, resources and rollout settings. On fresh installs the Kube-OVN controller defaults to one replica per Central member (three by default). The monitor defaults to one replica. Explicit replica counts and counts imported during adoption take precedence.
 
-Set `cluster.create: true` and place the desired Installation `spec` under `cluster.spec` to create the singleton once during a fresh Helm install. The Chart validates the external shape of `spec.config` or `spec.adoption` before rendering. It renders the `KubeOVNInstallation/cluster` object directly as a one-shot `post-install` hook. There is no init Job, init command, config map, or other install artifact. The hook object is outside Helm release ownership. It is kept on Chart removal and is not recreated on upgrade. It does not overwrite an existing Installation because the template skips rendering when the singleton already exists. A retry never overwrites an existing request with different intent. Changing management Chart values never edits an existing Installation CR. The normal path is still to set `cluster.create: false` and submit the Installation CR explicitly.
+Set `cluster.create: true` to create the singleton once during Helm install. Review the [fresh installation defaults](charts/kube-ovn-operator/values.yaml) and override the fields under `cluster.spec` that differ for your cluster. **For [Helm adoption](charts/kube-ovn-operator/README.md#adopt-an-existing-helm-release), remove the entire `cluster.spec.config` block.** Use `config: null` in a Helm override file to clear the Chart defaults. Omit `spec.config` entirely in a directly submitted Adopt CR.
+
+The Chart validates the request and renders `KubeOVNInstallation/cluster` as a one-shot `post-install` hook. The hook skips an existing Installation. Helm upgrades and uninstall leave the Installation unchanged. To manage the request separately, keep `cluster.create: false` and submit the CR explicitly.
 
 ### OLM Classic
 

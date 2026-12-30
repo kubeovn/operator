@@ -111,6 +111,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator management chart", ginkgo.Label("char
 		heldUID := currentInstallation.UID
 		heldSpec := currentInstallation.Spec.DeepCopy()
 		gomega.Expect(currentInstallation.Status).To(gomega.BeZero(), "held Installation must not publish any status before the Operator runs")
+		gomega.Expect(currentInstallation.Spec.Config).NotTo(gomega.BeNil(), "the fresh Installation hook must supply spec.config")
 		chartE2EExpectSpecContains(currentInstallation.Spec, values.Cluster.Spec)
 		chartE2EExpectDirectInstallationHook(ctx, operatorNamespace, fullname, currentInstallation, true)
 		chartE2EExpectExactlyOneInstallation(ctx)
@@ -264,9 +265,6 @@ func chartE2ELoadValues(path string) chartE2EValues {
 	gomega.Expect(yaml.Unmarshal(data, &values)).To(gomega.Succeed(), "decode E2E_CHART_VALUES %s", path)
 
 	gomega.Expect(values.Cluster.Create).To(gomega.BeTrue(), "E2E_CHART_VALUES must set cluster.create: true for the management-chart E2E flow")
-	gomega.Expect(values.Cluster.Spec).NotTo(gomega.BeEmpty(), "E2E_CHART_VALUES must provide cluster.spec when cluster.create is true")
-	config, ok := values.Cluster.Spec["config"].(map[string]any)
-	gomega.Expect(ok && config != nil).To(gomega.BeTrue(), "a fresh installation requires cluster.spec.config in E2E_CHART_VALUES")
 	if adoption, ok := values.Cluster.Spec["adoption"].(map[string]any); ok {
 		mode, _ := adoption["mode"].(string)
 		gomega.Expect(mode == "" || mode == string(operatorv1.AdoptionModeDisabled)).To(gomega.BeTrue(), "the management-chart fresh-install flow requires adoption.mode Disabled or omitted, got %q", mode)
