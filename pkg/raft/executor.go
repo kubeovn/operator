@@ -3,15 +3,22 @@ package raft
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	transportspdy "k8s.io/client-go/transport/spdy"
+	"k8s.io/streaming/pkg/httpstream/spdy"
 )
 
 // podExecutor keeps remote command execution replaceable in unit tests. The
@@ -55,15 +62,71 @@ func (e *spdyExecutor) exec(ctx context.Context, pod *corev1.Pod, container stri
 		Stderr:    true,
 	}
 	request.VersionedParams(options, scheme.ParameterCodec)
-	executor, err := remotecommand.NewSPDYExecutor(e.config, "POST", request.URL())
+	executor, err := e.commandExecutor(ctx, request.URL())
 	if err != nil {
 		return "", "", fmt.Errorf("create Pod exec for %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
 	var stdout, stderr bytes.Buffer
 	if err := executor.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: &stdout, Stderr: &stderr}); err != nil {
+		if ctx.Err() != nil {
+			// The stream goroutine can still be unwinding after cancellation.
+			return "", "", commandError(pod, container, command, ctx.Err(), "")
+		}
 		return stdout.String(), stderr.String(), commandError(pod, container, command, err, stderr.String())
 	}
 	return stdout.String(), stderr.String(), nil
+}
+
+// client-go waits for the SPDY upgrade response before StreamWithContext
+// starts watching cancellation. A frozen kubelet can leave that read blocked
+// indefinitely. Tie the dedicated API connection to the command context.
+func (e *spdyExecutor) commandExecutor(ctx context.Context, target *url.URL) (remotecommand.Executor, error) {
+	proxy := e.config.Proxy
+	if proxy == nil {
+		proxy = http.ProxyFromEnvironment
+	}
+	proxyURL, err := proxy(&http.Request{Method: http.MethodPost, URL: target})
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL != nil {
+		// A custom SPDY upgrade transport bypasses proxy negotiation.
+		return remotecommand.NewSPDYExecutor(e.config, http.MethodPost, target)
+	}
+	tlsConfig, err := rest.TLSConfigFor(e.config)
+	if err != nil {
+		return nil, err
+	}
+	if tlsConfig == nil {
+		// The streaming dialer needs an explicit config to verify public roots.
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	dial := e.config.Dial
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	upgrader, err := spdy.NewRoundTripperWithConfig(spdy.RoundTripperConfig{
+		PingPeriod: 5 * time.Second,
+		UpgradeTransport: &http.Transport{
+			TLSClientConfig: tlsConfig,
+			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dial(dialCtx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				context.AfterFunc(ctx, func() { _ = conn.Close() })
+				return conn, nil
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	transport, err := rest.HTTPWrappersForConfig(e.config, upgrader)
+	if err != nil {
+		return nil, err
+	}
+	return remotecommand.NewSPDYExecutorForTransports(transport, transportspdy.NewUpgraderForStreaming(upgrader), http.MethodPost, target)
 }
 
 func commandError(pod *corev1.Pod, container string, command []string, err error, stderr string) error {
