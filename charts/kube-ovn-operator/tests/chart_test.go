@@ -3,7 +3,9 @@ package chart_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,12 +27,6 @@ const (
 	releaseName = "kube-ovn-operator"
 	releaseNS   = "kube-ovn-operator"
 )
-
-var expectedArgs = []string{
-	"--namespace=$(POD_NAMESPACE)",
-	"--health-probe-bind-address=:8081",
-	"--leader-elect=true",
-}
 
 func TestManagementCRDs(t *testing.T) {
 	expected := map[string]string{
@@ -271,6 +267,8 @@ operator:
 func TestOperatorOverridesAndNativeStrategy(t *testing.T) {
 	baseValues := `
 operator:
+  healthProbe:
+    port: 18081
   image:
     repository: example.test/custom/operator
     tag: v9.9.9
@@ -341,14 +339,21 @@ operator:
 	if container.Resources.Requests.Cpu().String() != "100m" || container.Resources.Limits.Memory().String() != "256Mi" {
 		t.Fatalf("resource override not applied: %#v", container.Resources)
 	}
-	if !reflect.DeepEqual(container.Args, expectedArgs) {
-		t.Fatalf("fixed Operator args changed: %#v", container.Args)
-	}
+	assertOperatorProbes(t, container, 18081)
 
 	badPath := writeValues(t, "operator:\n  strategy:\n    type: Canary\n")
 	badOut, err := runHelm(t, "template", releaseName, chartDir, "--namespace", releaseNS, "--kube-version", "1.30.0", "-f", badPath)
 	if err == nil || !strings.Contains(badOut, "operator.strategy.type must be RollingUpdate or Recreate") {
 		t.Fatalf("invalid strategy should fail clearly, err=%v output=%s", err, badOut)
+	}
+}
+
+func TestInvalidHealthProbePort(t *testing.T) {
+	for _, port := range []string{"0", "-1", "65536", "1.5", "http"} {
+		out, err := runHelm(t, "template", releaseName, chartDir, "--kube-version", "1.30.0", "--set", "operator.healthProbe.port="+port)
+		if err == nil || !strings.Contains(out, "operator.healthProbe.port") {
+			t.Errorf("expected invalid port %q to fail, err=%v output=%s", port, err, out)
+		}
 	}
 }
 
@@ -690,32 +695,7 @@ func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace st
 		t.Fatalf("unexpected Operator pod labels: %#v", dep.Spec.Template.Labels)
 	}
 	container := findContainer(t, podSpec.Containers, "operator")
-	if !reflect.DeepEqual(container.Args, expectedArgs) {
-		t.Fatalf("unexpected Operator args: %#v", container.Args)
-	}
-	for _, arg := range container.Args {
-		if strings.Contains(arg, "webhook") {
-			t.Fatalf("Operator still receives webhook flag %q", arg)
-		}
-	}
-	foundNamespace := false
-	for _, env := range container.Env {
-		if env.Name == "POD_NAMESPACE" && env.ValueFrom != nil && env.ValueFrom.FieldRef != nil && env.ValueFrom.FieldRef.FieldPath == "metadata.namespace" {
-			foundNamespace = true
-		}
-	}
-	if !foundNamespace {
-		t.Fatal("POD_NAMESPACE must come from metadata.namespace")
-	}
-	if container.LivenessProbe == nil || container.LivenessProbe.HTTPGet == nil || container.LivenessProbe.HTTPGet.Path != "/healthz" {
-		t.Fatalf("unexpected liveness probe: %#v", container.LivenessProbe)
-	}
-	if container.ReadinessProbe == nil || container.ReadinessProbe.HTTPGet == nil || container.ReadinessProbe.HTTPGet.Path != "/readyz" {
-		t.Fatalf("unexpected readiness probe: %#v", container.ReadinessProbe)
-	}
-	if len(container.Ports) != 1 || container.Ports[0].Name != "health" || container.Ports[0].ContainerPort != 8081 || container.Ports[0].Protocol != corev1.ProtocolTCP {
-		t.Fatalf("expected only the health port, got %#v", container.Ports)
-	}
+	assertOperatorProbes(t, container, 8081)
 	if len(container.VolumeMounts) != 0 {
 		t.Fatalf("Operator must not mount admission TLS certificates: %#v", container.VolumeMounts)
 	}
@@ -723,6 +703,43 @@ func assertOperatorDeployment(t *testing.T, dep *appsv1.Deployment, namespace st
 		container.SecurityContext.ReadOnlyRootFilesystem == nil || !*container.SecurityContext.ReadOnlyRootFilesystem ||
 		container.SecurityContext.AllowPrivilegeEscalation == nil || *container.SecurityContext.AllowPrivilegeEscalation {
 		t.Fatalf("unexpected container security context: %#v", container.SecurityContext)
+	}
+}
+
+func assertOperatorProbes(t *testing.T, container corev1.Container, port int32) {
+	t.Helper()
+	expectedArgs := []string{
+		"--namespace=$(POD_NAMESPACE)",
+		fmt.Sprintf("--health-probe-bind-address=[$(POD_IP)]:%d", port),
+		"--leader-elect=true",
+	}
+	if !reflect.DeepEqual(container.Args, expectedArgs) {
+		t.Fatalf("unexpected Operator args: %#v", container.Args)
+	}
+	fields := map[string]string{}
+	for _, env := range container.Env {
+		if env.ValueFrom != nil && env.ValueFrom.FieldRef != nil {
+			fields[env.Name] = env.ValueFrom.FieldRef.FieldPath
+		}
+	}
+	if fields["POD_NAMESPACE"] != "metadata.namespace" || fields["POD_IP"] != "status.podIP" {
+		t.Fatalf("unexpected Downward API fields: %v", fields)
+	}
+	// Kubelet expands POD_IP before the Go listener parses the address.
+	for _, ip := range []string{"192.0.2.1", "2001:db8::1"} {
+		address := strings.ReplaceAll(strings.TrimPrefix(container.Args[1], "--health-probe-bind-address="), "$(POD_IP)", ip)
+		addr, err := net.ResolveTCPAddr("tcp", address)
+		if err != nil || addr.IP.String() != ip || addr.Port != int(port) {
+			t.Fatalf("unexpected health listener for %s: %v, err=%v", ip, addr, err)
+		}
+	}
+	if len(container.Ports) != 1 || container.Ports[0].Name != "health" || container.Ports[0].ContainerPort != port || container.Ports[0].Protocol != corev1.ProtocolTCP {
+		t.Fatalf("expected only the health port, got %#v", container.Ports)
+	}
+	for path, probe := range map[string]*corev1.Probe{"/healthz": container.LivenessProbe, "/readyz": container.ReadinessProbe} {
+		if probe == nil || probe.HTTPGet == nil || probe.HTTPGet.Host != "" || probe.HTTPGet.Path != path || probe.HTTPGet.Port != intstr.FromString("health") {
+			t.Fatalf("expected %s on the Pod IP and named health port, got %#v", path, probe)
+		}
 	}
 }
 

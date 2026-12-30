@@ -9,6 +9,9 @@ operator:
     tag: ""
     pullPolicy: IfNotPresent
   imagePullSecrets: []
+  # The kubelet probes the primary Pod IP on this TCP port.
+  healthProbe:
+    port: 8081
   nodeSelector: {}
   resources: {}
   # Lets the host-network Operator schedule while Nodes are NotReady before a
@@ -20,8 +23,7 @@ operator:
   strategy:
     type: RollingUpdate
     # Scale down the old ReplicaSet without waiting for a Ready surge Pod on a
-    # single eligible node. The replacement can be briefly Pending on port 8081
-    # (healthz/readyz) while the old host-network Pod terminates.
+    # single eligible node. The old Pod holds the health port until it exits.
     rollingUpdate:
       maxSurge: 0
       maxUnavailable: 1

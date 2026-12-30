@@ -151,6 +151,7 @@ helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
 | `operator.image.tag` | Chart `appVersion` | Operator image tag. |
 | `operator.image.pullPolicy` | `IfNotPresent` | Operator image pull policy. |
 | `operator.imagePullSecrets` | `[]` | Optional image pull secret references. |
+| `operator.healthProbe.port` | `8081` | TCP port for `/healthz` and `/readyz` on the primary Pod IP. |
 | `operator.nodeSelector` | `{}` | Node labels selecting Operator Pods. |
 | `operator.resources` | `{}` | Operator container requests and limits. |
 | `operator.tolerations` | one `Exists` toleration for `node.kubernetes.io/not-ready` with effect `NoSchedule` | Lets the host-network Operator schedule on a fresh all-NotReady cluster before a primary CNI exists. Replace the list to override it or set `[]` to clear it. No control-plane or `NoExecute` toleration is added by default. |
@@ -160,7 +161,9 @@ helm upgrade kube-ovn-operator ./charts/kube-ovn-operator \
 | `cluster.spec` | `{}` | `KubeOVNInstallation.spec` used only when `cluster.create` is true. |
 | `cluster.spec.config.namespace` | `kube-system` | Namespace of the network components on fresh installation. Immutable once set. Omit the entire `config` block on adoption. |
 
-The Operator Deployment runs one `hostNetwork: true` replica because it must reach the API before the primary CNI is available. Port `8081` serves `/healthz` and `/readyz`. The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) allow scaling down the old ReplicaSet without waiting for a Ready surge Pod, avoiding a single-eligible-node host-port deadlock. While the old Pod terminates, the replacement Pod can briefly be `Pending` while retrying to schedule on port `8081`. Only `Recreate` enforces waiting for old Pods to terminate on a template rollout. Reconciliation pauses briefly during rotation while server-side CEL and native admission policies remain active. Explicit `operator.strategy.rollingUpdate` overrides remain available for multi-node eligibility, `Recreate` renders no `rollingUpdate`, and operand rollout strategies and replicas are unchanged.
+The Operator runs one `hostNetwork: true` replica to reach the API before the primary CNI is available. The health server binds only to `status.podIP`, the primary IPv4 or IPv6 address the kubelet probes. With host networking this is normally the node's primary IP. Choose a free port on eligible nodes with `--set operator.healthProbe.port=18081`. Both probes use the named `health` port.
+
+The default `RollingUpdate` limits (`maxSurge: 0`, `maxUnavailable: 1`) allow scaling down the old ReplicaSet without waiting for a Ready surge Pod. On a single eligible node the replacement Pod may briefly remain `Pending` until the old Pod releases the health port. Only `Recreate` waits for old Pods to terminate before starting replacements. Reconciliation pauses briefly during rotation while server-side CEL and native admission policies remain active. Explicit `operator.strategy.rollingUpdate` overrides remain available for multi-node eligibility. Operand rollout strategies and replicas are unchanged.
 
 The default `operator.tolerations` value contains one explicit `Exists` toleration for `node.kubernetes.io/not-ready` with effect `NoSchedule` so the host-network Operator can start before Nodes become Ready on a cluster with no primary CNI yet. It adds no wildcard, control-plane, or `NoExecute` toleration. Replace the list to override it or set it to `[]` to clear it. Scheduling on Nodes with a dedicated control-plane taint is separate. If you select or allow such Nodes, add the corresponding `node-role.kubernetes.io/control-plane` toleration explicitly.
 

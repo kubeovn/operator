@@ -2,6 +2,10 @@
 {{- if not (or (eq $strategyType "RollingUpdate") (eq $strategyType "Recreate")) -}}
 {{- fail (printf "operator.strategy.type must be RollingUpdate or Recreate, got %q" $strategyType) -}}
 {{- end -}}
+{{- $healthPort := .Values.operator.healthProbe.port | toString -}}
+{{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $healthPort)) (gt (int $healthPort) 65535) -}}
+{{- fail "operator.healthProbe.port must be an integer from 1 to 65535" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -51,16 +55,20 @@ spec:
           imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
           args:
             - --namespace=$(POD_NAMESPACE)
-            - --health-probe-bind-address=:8081
+            - --health-probe-bind-address=[$(POD_IP)]:{{ $healthPort }}
             - --leader-elect=true
           env:
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: health
-              containerPort: 8081
+              containerPort: {{ $healthPort }}
               protocol: TCP
           livenessProbe:
             httpGet:

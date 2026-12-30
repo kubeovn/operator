@@ -175,6 +175,8 @@ func TestDeliveryCSVParity(t *testing.T) {
 	deliveryMust(t, err)
 	wantImage := "docker.io/kubeovn/operator:" + manifest.OperatorVersion
 	managerPod := decodeDeployment(t, string(manager)).Spec.Template.Spec
+	assertOperatorProbes(t, findContainer(t, managerPod.Containers, "operator"), 8081)
+	assertOperatorProbes(t, findContainer(t, csvPod.Containers, "operator"), 8081)
 	for source, image := range map[string]string{
 		"Helm": findContainer(t, helmPod.Containers, "operator").Image,
 		"OLM":  findContainer(t, managerPod.Containers, "operator").Image,
