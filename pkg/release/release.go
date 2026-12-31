@@ -184,6 +184,7 @@ func normalize(bundle model.Bundle, source string) (model.Bundle, error) {
 	out := model.Bundle{
 		OperatorVersion:     strings.TrimSpace(bundle.OperatorVersion),
 		Version:             strings.TrimSpace(bundle.Version),
+		UpgradeFrom:         strings.TrimSpace(bundle.UpgradeFrom),
 		MinimumAdoptVersion: strings.TrimSpace(bundle.MinimumAdoptVersion),
 	}
 	if out.OperatorVersion == "" || hasControlOrSpace(out.OperatorVersion) {
@@ -198,42 +199,38 @@ func normalize(bundle model.Bundle, source string) (model.Bundle, error) {
 		return model.Bundle{}, profileError("version", out.Version, "invalid app.kubernetes.io/version label: "+strings.Join(issues, ", "))
 	}
 	var err error
-	if out.Architectures, err = cleanValues("architectures", bundle.Architectures, true); err != nil {
+	if out.Architectures, err = cleanArchitectures(bundle.Architectures); err != nil {
 		return model.Bundle{}, err
 	}
 	if len(out.Architectures) == 0 {
 		return model.Bundle{}, profileError("architectures", "", "at least one supported architecture is required")
 	}
-	if out.UpgradeFrom, err = cleanValues("upgradeFrom", bundle.UpgradeFrom, false); err != nil {
-		return model.Bundle{}, err
-	}
-	if err := validateAdoption(out, source); err != nil {
+	if err := validateVersionBounds(out, source); err != nil {
 		return model.Bundle{}, err
 	}
 	return out, nil
 }
 
-func validateAdoption(bundle model.Bundle, source string) error {
-	minimum, target := bundle.MinimumAdoptVersion, bundle.Version
-	if minimum == "" {
-		if source != "" {
-			return profileError("source.version", source, "adoption is disabled because minimumAdoptVersion is unset")
-		}
-		return nil
+func validateVersionBounds(bundle model.Bundle, source string) error {
+	if source != "" && bundle.MinimumAdoptVersion == "" {
+		return profileError("source.version", source, "adoption is disabled because minimumAdoptVersion is unset")
 	}
-	if hasControlOrSpace(minimum) {
-		return profileError("minimumAdoptVersion", minimum, "must not contain whitespace or control characters")
-	}
-	minimumVersion, err := utilversion.ParseSemantic(minimum)
-	if err != nil || minimumVersion.PreRelease() != "" {
-		return profileError("minimumAdoptVersion", minimum, "must be a stable semantic version")
-	}
-	targetVersion, err := utilversion.ParseSemantic(target)
+	targetVersion, err := utilversion.ParseSemantic(bundle.Version)
 	if err != nil {
-		return profileError("version", target, "must be a semantic version when minimumAdoptVersion is set")
+		if bundle.MinimumAdoptVersion == "" && bundle.UpgradeFrom == "" {
+			return nil
+		}
+		return profileError("version", bundle.Version, "must be a semantic version when upgradeFrom or minimumAdoptVersion is set")
 	}
-	if targetVersion.LessThan(minimumVersion) {
-		return profileError("minimumAdoptVersion", minimum, fmt.Sprintf("must not be newer than version=%q", target))
+	if !strings.HasPrefix(bundle.Version, "v") {
+		return profileError("version", bundle.Version, "semantic version tags must start with v")
+	}
+	if _, err := parseMinimum("upgradeFrom", bundle.UpgradeFrom, model.ComponentVersion(bundle.Version)); err != nil {
+		return err
+	}
+	minimumVersion, err := parseMinimum("minimumAdoptVersion", bundle.MinimumAdoptVersion, targetVersion)
+	if err != nil {
+		return err
 	}
 	if source == "" {
 		return nil
@@ -243,15 +240,29 @@ func validateAdoption(bundle model.Bundle, source string) error {
 		return profileError("source.version", source, "must be a stable semantic version")
 	}
 	if sourceVersion.LessThan(minimumVersion) {
-		return profileError("source.version", source, fmt.Sprintf("older than minimumAdoptVersion=%q", minimum))
+		return profileError("source.version", source, fmt.Sprintf("older than minimumAdoptVersion=%q", bundle.MinimumAdoptVersion))
 	}
 	if targetVersion.LessThan(sourceVersion) {
-		return profileError("source.version", source, fmt.Sprintf("component downgrade to %q is not allowed", target))
+		return profileError("source.version", source, fmt.Sprintf("component downgrade to %q is not allowed", bundle.Version))
 	}
 	return nil
 }
 
-func cleanValues(path string, values []string, lower bool) ([]string, error) {
+func parseMinimum(field, value string, target *utilversion.Version) (*utilversion.Version, error) {
+	if value == "" {
+		return nil, nil
+	}
+	minimum, err := utilversion.ParseSemantic(value)
+	if err != nil || !strings.HasPrefix(value, "v") || minimum.PreRelease() != "" || minimum.BuildMetadata() != "" {
+		return nil, profileError(field, value, "must be a stable semantic version in vMAJOR.MINOR.PATCH format")
+	}
+	if target.LessThan(minimum) {
+		return nil, profileError(field, value, fmt.Sprintf("must not be newer than version=%q", target))
+	}
+	return minimum, nil
+}
+
+func cleanArchitectures(values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -259,15 +270,12 @@ func cleanValues(path string, values []string, lower bool) ([]string, error) {
 	for _, raw := range values {
 		value := strings.TrimSpace(raw)
 		if value == "" {
-			return nil, profileError(path, "", "entries must not be empty")
+			return nil, profileError("architectures", "", "entries must not be empty")
 		}
 		if hasControlOrSpace(value) {
-			return nil, profileError(path, value, "must not contain whitespace or control characters")
+			return nil, profileError("architectures", value, "must not contain whitespace or control characters")
 		}
-		if lower {
-			value = strings.ToLower(value)
-		}
-		cleaned = append(cleaned, value)
+		cleaned = append(cleaned, strings.ToLower(value))
 	}
 	slices.Sort(cleaned)
 	cleaned = slices.Compact(cleaned)
@@ -447,13 +455,16 @@ func ValidateTransition(previous string, target model.Bundle, allowDowngrade boo
 	if previous == target.Version {
 		return nil
 	}
-	from, err := utilversion.ParseSemantic(previous)
-	if err != nil {
-		return profileError("previous.version", previous, "source version is not semantic")
+	from := model.ComponentVersion(previous)
+	if from == nil {
+		return profileError("previous.version", previous, "source must be a semantic version starting with v")
 	}
-	to, err := utilversion.ParseSemantic(target.Version)
-	if err != nil {
-		return profileError("version", target.Version, "target version is not semantic")
+	to := model.ComponentVersion(target.Version)
+	if to == nil {
+		return profileError("version", target.Version, "target must be a semantic version starting with v")
+	}
+	if from.EqualTo(to) {
+		return nil
 	}
 	if to.LessThan(from) {
 		if !allowDowngrade {
@@ -461,8 +472,15 @@ func ValidateTransition(previous string, target model.Bundle, allowDowngrade boo
 		}
 		return nil
 	}
-	if !slices.Contains(target.UpgradeFrom, previous) {
-		return profileError("upgradeFrom", previous, "transition from the committed release is not qualified")
+	minimum, err := parseMinimum("upgradeFrom", target.UpgradeFrom, to)
+	if err != nil {
+		return err
+	}
+	if minimum == nil {
+		return profileError("previous.version", previous, "forward upgrades are disabled because upgradeFrom is unset")
+	}
+	if from.LessThan(minimum) {
+		return profileError("previous.version", previous, fmt.Sprintf("older than upgradeFrom=%q", target.UpgradeFrom))
 	}
 	return nil
 }

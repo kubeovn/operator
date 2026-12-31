@@ -3,7 +3,7 @@
 set -euo pipefail
 
 release=config/kube-ovn/release.json
-target=$(jq -er .version "$release")
+target=$(jq -er '.version | gsub("^\\s+|\\s+$"; "")' "$release")
 images=("docker.io/kubeovn/kube-ovn:$target")
 case "${KIND_SUITE:?}" in
   chart)
@@ -11,14 +11,16 @@ case "${KIND_SUITE:?}" in
     export E2E_OPERATOR_NAMESPACE=network-operators E2E_OPERAND_NAMESPACE=network-components
     ;;
   adopt*)
-    source=$(jq -er .minimumAdoptVersion "$release")
+    source=$(python3 hack/e2e/ci.py helm-source)
     images+=("docker.io/kubeovn/kube-ovn:$source")
     export E2E_HELM_CHART="$PWD/dist/upstream/charts/kube-ovn"
     export E2E_HELM_VALUES="$PWD/hack/e2e/adopt-values.yaml"
     ;;
   upgrade)
-    source=$(jq -er '.upgradeFrom[0]' "$release")
-    images+=("docker.io/kubeovn/kube-ovn:$source")
+    source=$(jq -er '(.upgradeFrom // "") | gsub("^\\s+|\\s+$"; "")' "$release")
+    if [[ -n "$source" && "$source" != "${target%%-*}" ]]; then
+      images+=("docker.io/kubeovn/kube-ovn:$source")
+    fi
     export E2E_TARGET_VERSION="$target" E2E_UPGRADE_IMAGE="${OPERATOR_IMAGE:?}"
     export OPERATOR_IMAGE="${E2E_SOURCE_IMAGE:?}"
     ;;

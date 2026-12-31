@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"maps"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +67,70 @@ func TestReportProjectsObservedUpgradeVersionWarningWithCurrentFault(t *testing.
 	message = str(p.Status, "upgrade", "message")
 	if !strings.Contains(message, res.Message) || strings.Count(message, "Mixed component versions are running:") != 1 {
 		t.Fatalf("repeated upgrade status message = %q", message)
+	}
+}
+
+func TestTagRolloutDoesNotPersistProgressInUpgradeHistory(t *testing.T) {
+	for _, phase := range []string{"Idle", "Completed"} {
+		t.Run(phase, func(t *testing.T) {
+			p := versionReportPass(false)
+			history := map[string]any{"phase": phase}
+			if phase == "Completed" {
+				history["completedTime"] = p.Now.Format(time.RFC3339)
+			}
+			p.Status["upgrade"] = maps.Clone(history)
+			warning := strings.Replace(controllerVersionWarning, "v1.19.0", "v1.18.0-1a", 1)
+			res := model.Result{Reason: "WaitingForWorkloads", Message: "waiting for Central slot central-0 to become ready"}
+			p.MixedVersionWarning = ptr.To(warning)
+			report(p, res, nil)
+			if got := str(p.Status, "upgrade", "message"); got != warning {
+				t.Fatalf("mixed tags should only add the version warning: %q", got)
+			}
+
+			// A pass without a new observation must carry the warning forward.
+			p.Installation.Object["status"] = p.Status
+			p.Status = map[string]any{"upgrade": maps.Clone(history)}
+			p.MixedVersionWarning = nil
+			report(p, res, nil)
+			if got := str(p.Status, "upgrade", "message"); got != warning {
+				t.Fatalf("persisted warning = %q", got)
+			}
+
+			p.MixedVersionWarning = ptr.To("")
+			report(p, model.Result{Done: true}, nil)
+			if !reflect.DeepEqual(p.Status["upgrade"], history) {
+				t.Fatalf("converged tag rollout changed upgrade history: %+v", p.Status["upgrade"])
+			}
+		})
+	}
+}
+
+func TestIdleUpgradeClearsStaleRolloutMessage(t *testing.T) {
+	p := versionReportPass(false)
+	p.Status["upgrade"] = map[string]any{"phase": "Idle", "message": "waiting for Central"}
+	p.MixedVersionWarning = ptr.To("")
+	report(p, model.Result{Done: true}, nil)
+	if got := str(p.Status, "upgrade", "message"); got != "" {
+		t.Fatalf("stale rollout message = %q", got)
+	}
+}
+
+func TestBootstrapVersionWarningClearsOnFirstCommit(t *testing.T) {
+	p := versionReportPass(false)
+	p.State.Applied = nil
+	delete(p.Status, "upgrade")
+	p.MixedVersionWarning = ptr.To(controllerVersionWarning)
+	report(p, model.Result{Reason: "WaitingForWorkloads", Message: "waiting for Central"}, nil)
+	if got := str(p.Status, "upgrade", "message"); got != controllerVersionWarning {
+		t.Errorf("bootstrap warning = %q, want only the mixed-version warning", got)
+	}
+
+	p.State.Applied = &model.Snapshot{Revision: 1}
+	projectSnapshot(p)
+	p.MixedVersionWarning = ptr.To("")
+	report(p, model.Result{Done: true}, nil)
+	if got := p.Status["upgrade"]; !reflect.DeepEqual(got, map[string]any{"phase": "Idle"}) {
+		t.Fatalf("first commit retained bootstrap progress: %+v", got)
 	}
 }
 

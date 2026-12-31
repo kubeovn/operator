@@ -20,15 +20,28 @@ All fields are required except `minimumAdoptVersion` and `upgradeFrom`.
 | Field | Meaning |
 | --- | --- |
 | `operatorVersion` | Operator version published in `status.operatorVersion`. Keep it aligned with the build's `VERSION`. |
-| `version` | Target Kube-OVN version and image tag, including the leading `v`. It must fit the `app.kubernetes.io/version` label (at most 63 characters). Published in `status.desiredVersion`. |
+| `version` | Target Kube-OVN image tag, published in `status.desiredVersion`. Semantic versions must start with `v`. The tag must fit the `app.kubernetes.io/version` label (at most 63 characters). |
 | `architectures` | Nonempty list of supported node architectures. Every node must match an entry. |
 | `minimumAdoptVersion` | Optional. Lowest stable Helm-managed Kube-OVN version eligible for adoption. The upper bound is `version`, inclusive. Omit this field to disable adoption. |
-| `upgradeFrom` | Optional. Exact applied Kube-OVN versions eligible for a managed upgrade to a higher `version`. Omitting the list disables forward upgrades. |
+| `upgradeFrom` | Optional. Minimum Kube-OVN version eligible for a managed upgrade, inclusive. Set a single stable semantic version string no higher than `version`. Omit this field to disable forward upgrades. |
 
-For example, with `minimumAdoptVersion` set to `v1.16.23` and `version` set
-to `v1.18.0`, a Helm installation at `v1.16.23` meets the adoption version
-check. An installation already managed by the Operator at `v1.16.23` needs
-that exact version in `upgradeFrom` to upgrade.
+Both minimums use stable tags in `vMAJOR.MINOR.PATCH` format. If either is
+set, `version` must be a semantic version. With both omitted, a development
+tag such as `dev` supports installation and same-tag reconciliation.
+The full Kind CI matrix requires a published `minimumAdoptVersion` for
+the Helm adoption flows. If it is missing, those flows fail while the
+other flows can still run.
+
+Managed upgrades, downgrades and the `upgradeFrom` boundary compare only
+`MAJOR.MINOR.PATCH`. A change from `v1.18.0-1a` to `v1.18.0-2` or back
+updates the full image tag and applied snapshot through normal reconciliation.
+Helm adoption still requires a stable source and checks the full target version.
+
+With `version` set to `v1.18.0` and `upgradeFrom` set to `v1.17.5`, the
+Operator can upgrade a managed installation from `v1.17.5-rc.1`, `v1.17.5`
+or `v1.17.6` directly to `v1.18.0`. A managed installation at `v1.16.23` falls
+below the upgrade minimum. A Helm installation at that same version passes
+the separate adoption version check when `minimumAdoptVersion` is `v1.16.23`.
 
 A lower target requires [explicit downgrade permission](../../README.md#authorize-a-kube-ovn-downgrade)
 on the Installation. This check is independent of `upgradeFrom` and does
@@ -36,8 +49,8 @@ not change the Helm adoption range.
 
 At the same Kube-OVN version, the Operator reconciles configuration edits,
 updates to its resource templates and drift in managed resources. The
-Operator updates only the resources whose managed fields differ. No
-`upgradeFrom` entry is needed. See [upgrade and pause behavior](../../README.md#reconcile-configuration-and-component-versions).
+Operator updates only the resources whose managed fields differ, regardless
+of `upgradeFrom`. See [upgrade and pause behavior](../../README.md#reconcile-configuration-and-component-versions).
 
 ## Component image tags
 
@@ -70,7 +83,7 @@ when starting a container. Use immutable tags for reproducible deployments.
    provided by those images. For example, the v1.18 Central template uses
    separate containers and startup scripts that v1.17.5 does not ship.
    Use the source branch's Operator as the upgrade baseline. Review the
-   adoption range and each managed upgrade source independently.
+   adoption and managed upgrade minimums independently.
 3. Run the checks below and the applicable [E2E scenarios](../../test/e2e/scenarios.md)
    with the intended images before publishing. Commit the manifest with the
    corresponding code and build the Operator image from that revision.
@@ -99,8 +112,9 @@ go run -mod=readonly ./cmd/verify-release -verify-schema \
 
 Use a checkout of the target Kube-OVN version. For cross-version checks,
 provide `<version>/ovn-nb.ovsschema` and `<version>/ovn-sb.ovsschema` under
-`ovn-schemas/` for the target, the adoption minimum and every upgrade source.
-The check skips duplicate versions and needs no schemas when all versions
-match. A model mismatch can cause a transient wait during a mixed-version
-rollout. Testing the lower bound alone cannot establish compatibility across
-the full adoption range.
+`ovn-schemas/` for the target and the minimum versions declared in
+`minimumAdoptVersion` and `upgradeFrom`. The check skips duplicate sources
+and compares `upgradeFrom` to the target by `MAJOR.MINOR.PATCH`. It needs
+no schemas if neither minimum requires a cross-version check. It does not
+check intermediate versions. A model mismatch can cause a transient wait
+during a mixed-version rollout.

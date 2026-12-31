@@ -2310,10 +2310,8 @@ spec:
                               items:
                                 type: string
                             upgradeFrom:
-                              type: array
-                              description: Exact previously managed Kube-OVN versions admitted for a forward upgrade. Same-version reconciliation and explicitly allowed downgrades do not require an entry.
-                              items:
-                                type: string
+                              type: string
+                              description: Minimum managed Kube-OVN version for a forward upgrade, inclusive. If unset, forward upgrades are disabled. Same-version reconciliation and authorized downgrades are unaffected.
                             minimumAdoptVersion:
                               type: string
                               description: Oldest stable Helm source version admitted for adoption.

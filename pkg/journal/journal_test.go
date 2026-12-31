@@ -306,6 +306,11 @@ func TestStatusPersistenceRoundTripAndNoOp(t *testing.T) {
 			t.Errorf("applied missing %q: %#v", field, applied)
 		}
 	}
+	for _, path := range [][]string{{"release", "upgradeFrom"}, {"applied", "bundle", "upgradeFrom"}} {
+		if got, _, err := unstructured.NestedString(reconciliation, path...); err != nil || got != "v1.16.22" {
+			t.Fatalf("checkpoint %v = %q, %v, want v1.16.22", path, got, err)
+		}
+	}
 	pending, ok := reconciliation["pending"].(map[string]any)
 	if !ok {
 		t.Fatalf("reconciliation pending = %#v", reconciliation["pending"])
@@ -1588,7 +1593,7 @@ func populateStatusTestState(t *testing.T, state *model.State) {
 		OperatorVersion:     "1.0.0",
 		Version:             "1.16.23",
 		Architectures:       []string{"amd64", "arm64"},
-		UpgradeFrom:         []string{"v1.16.22"},
+		UpgradeFrom:         "v1.16.22",
 		MinimumAdoptVersion: "v1.16.23",
 	}
 	state.LastAdoption = map[string]any{

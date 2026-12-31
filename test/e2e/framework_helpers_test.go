@@ -3,21 +3,124 @@
 package e2e
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	operatorv1 "github.com/kubeovn/kube-ovn-operator/pkg/apis/operator/v1alpha1"
+	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 )
+
+func TestCentralRefreshRolesAfterElection(t *testing.T) {
+	g := gomega.NewWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(operatorv1.AddToScheme(scheme)).To(gomega.Succeed())
+	in := &operatorv1.KubeOVNInstallation{}
+	in.Name, in.UID = operatorv1.InstallationName, "installation"
+	in.Status.Central = &operatorv1.CentralStatus{NorthboundLeader: ptr.To("pod-a"), SouthboundLeader: ptr.To("pod-b")}
+	slots := make([]centralE2ESlot, 3)
+	live := make([]model.Observation, 3)
+	members := make([]*operatorv1.OVNCentralMember, len(slots))
+	for i, name := range []string{"pod-a", "pod-b", "pod-c"} {
+		slots[i].Pod.Name = name
+		member := &slots[i].Member
+		member.Name, member.UID = centralE2ESlotName(i), types.UID(name)
+		member.Spec.InstallationRef.UID = in.UID
+		member.Status.Northbound = &operatorv1.DatabaseStatus{Role: operatorv1.DatabaseRoleFollower}
+		member.Status.Southbound = &operatorv1.DatabaseStatus{Role: operatorv1.DatabaseRoleFollower}
+		members[i] = member.DeepCopy()
+		live[i].NB.Role, live[i].SB.Role = "Follower", "Follower"
+	}
+	live[0].NB.Role, live[1].SB.Role = "Leader", "Leader"
+	check := func() error {
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(in, members[0], members[1], members[2]).Build()
+		return centralE2ERefreshRoles(t.Context(), reader, slots, live)
+	}
+	g.Expect(check()).To(gomega.MatchError(gomega.ContainSubstring("NB/SB roles")))
+	members[0].Status.Northbound.Role = operatorv1.DatabaseRoleLeader
+	members[1].Status.Southbound.Role = operatorv1.DatabaseRoleLeader
+	in.Status.Central.SouthboundLeader = ptr.To("pod-a")
+	g.Expect(check()).To(gomega.MatchError(gomega.ContainSubstring("NB/SB leaders")))
+	in.Status.Central.SouthboundLeader = ptr.To("pod-b")
+	g.Expect(check()).To(gomega.Succeed())
+	g.Expect(slots[0].Member.Status.Northbound.Role).To(gomega.Equal(operatorv1.DatabaseRoleLeader))
+
+	live[2].NB.Role = "Leader"
+	members[2].Status.Northbound.Role = operatorv1.DatabaseRoleLeader
+	g.Expect(check()).To(gomega.MatchError(gomega.ContainSubstring("NB/SB leaders")))
+
+	// Both surviving voters must agree with the published election result.
+	slots, live = slots[:2], live[:2]
+	in.Status.Central.SouthboundLeader = nil
+	g.Expect(check()).To(gomega.MatchError(gomega.ContainSubstring("published")))
+	in.Status.Central.SouthboundLeader = ptr.To("pod-a")
+	g.Expect(check()).To(gomega.MatchError(gomega.ContainSubstring("NB/SB leaders")))
+	in.Status.Central.SouthboundLeader = ptr.To("pod-b")
+	members[0].Status.Northbound.Role = operatorv1.DatabaseRoleFollower
+	g.Expect(check()).To(gomega.MatchError(gomega.ContainSubstring("NB/SB roles")))
+	members[0].Status.Northbound.Role = operatorv1.DatabaseRoleLeader
+	g.Expect(check()).To(gomega.Succeed())
+
+	slots, live = slots[:1], live[:1]
+	in.Status.Central.SouthboundLeader = nil
+	g.Expect(check()).To(gomega.MatchError(gomega.ContainSubstring("published")))
+	in.Status.Central.SouthboundLeader = ptr.To("pod-a")
+	members[0].Status.Southbound.Role = operatorv1.DatabaseRoleLeader
+	live[0].SB.Role = "Leader"
+	g.Expect(check()).To(gomega.Succeed())
+	live[0].Standalone = true
+	in.Status.Central = nil
+	g.Expect(check()).To(gomega.Succeed())
+}
+
+func TestWaitForDefaultServiceAccount(t *testing.T) {
+	resource := corev1.Resource("serviceaccounts")
+	for _, tc := range []struct {
+		name      string
+		firstErr  error
+		wantCalls int
+	}{
+		{"pending creation", apierrors.NewNotFound(resource, "default"), 2},
+		{"access denied", apierrors.NewForbidden(resource, "default", nil), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			calls := 0
+			reader := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					g.Expect(key).To(gomega.Equal(client.ObjectKey{Namespace: "probe", Name: "default"}))
+					g.Expect(obj).To(gomega.BeAssignableToTypeOf(&corev1.ServiceAccount{}))
+					calls++
+					if calls == 1 {
+						return tc.firstErr
+					}
+					return nil
+				},
+			}).Build()
+			err := waitForDefaultServiceAccount(t.Context(), reader, "probe", time.Millisecond, time.Second)
+			g.Expect(calls).To(gomega.Equal(tc.wantCalls))
+			if tc.wantCalls == 1 {
+				g.Expect(err).To(gomega.MatchError(tc.firstErr))
+			} else {
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+		})
+	}
+}
 
 func TestChartOperatorReplicas(t *testing.T) {
 	g := gomega.NewWithT(t)

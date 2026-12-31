@@ -3,10 +3,13 @@
 package e2e
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -14,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -24,7 +28,7 @@ import (
 func TestUpgradeE2EDowngradeRejectionFixture(t *testing.T) {
 	gomega.RegisterTestingT(t)
 	in := &operatorv1.KubeOVNInstallation{}
-	check := func() { upgradeE2ERequireDowngradeDisabled(in) }
+	check := func() { upgradeE2ERequireSafeRollback(in, true) }
 	check()
 	in.Spec.Upgrade = &operatorv1.UpgradeSpec{}
 	check()
@@ -34,6 +38,77 @@ func TestUpgradeE2EDowngradeRejectionFixture(t *testing.T) {
 	allow = true
 	if gomega.InterceptGomegaFailure(check) == nil {
 		t.Fatal("downgrade rejection fixture permits a real downgrade")
+	}
+	upgradeE2ERequireSafeRollback(in, false)
+}
+
+func TestUpgradeE2EVersionChange(t *testing.T) {
+	for _, tc := range []struct {
+		source, target  string
+		upgrade, reject bool
+	}{
+		{"v1.18.0-1a", "v1.18.0-2", false, false},
+		{"v1.18.0-2", "v1.18.0-1a", false, false},
+		{"v1.18.0", "v1.18.0-rc.1", false, false},
+		{"v1.17.5-rc.1", "v1.17.10", true, false},
+		{"v1.18.0-rc.1", "v1.17.10", false, true},
+		{"dev", "dev", false, false},
+		{"dev-a", "dev-b", false, true},
+	} {
+		upgrade, err := upgradeE2EVersionChange(tc.source, tc.target)
+		if upgrade != tc.upgrade || (err != nil) != tc.reject {
+			t.Errorf("%s -> %s: upgrade=%t, err=%v", tc.source, tc.target, upgrade, err)
+		}
+	}
+}
+
+func TestUpgradeE2EOperatorSwitchPreservesRelease(t *testing.T) {
+	gomega.RegisterTestingT(t)
+	baseline := &operatorv1.KubeOVNInstallation{}
+	baseline.UID = "installation"
+	baseline.Status = operatorv1.KubeOVNInstallationStatus{
+		OperatorVersion:   ptr.To("target"),
+		CurrentVersion:    ptr.To("v1.18.0"),
+		DesiredVersion:    ptr.To("v1.18.0"),
+		AppliedRevision:   ptr.To[int64](7),
+		AppliedConfigHash: ptr.To("config"),
+		Upgrade:           &operatorv1.UpgradeStatus{AttemptID: ptr.To("original")},
+		Components: []operatorv1.ComponentStatus{
+			{Name: "controller", Version: ptr.To("v1.18.0"), Desired: 1, Ready: 1, Updated: 1},
+		},
+		Conditions: []metav1.Condition{
+			{Type: "Available", Status: metav1.ConditionTrue},
+			{Type: "Progressing", Status: metav1.ConditionFalse},
+			{Type: "Degraded", Status: metav1.ConditionFalse},
+		},
+	}
+	for _, version := range []string{"source", "target"} {
+		current := baseline.DeepCopy()
+		current.Status.OperatorVersion = ptr.To(version)
+		upgradeE2ERequireSameRelease(current, baseline, version, "v1.18.0")
+	}
+	tagged := baseline.DeepCopy()
+	tagged.Status.CurrentVersion = ptr.To("v1.18.0-rc.1")
+	tagged.Status.DesiredVersion = tagged.Status.CurrentVersion
+	tagged.Status.Components[0].Version = tagged.Status.CurrentVersion
+	tagged.Status.AppliedRevision = ptr.To[int64](8)
+	upgradeE2ERequireSameRelease(tagged, baseline, "target", "v1.18.0-rc.1")
+	restored := baseline.DeepCopy()
+	restored.Status.AppliedRevision = ptr.To[int64](9)
+	upgradeE2ERequireSameRelease(restored, tagged, "target", "v1.18.0")
+	for name, change := range map[string]func(*operatorv1.KubeOVNInstallationStatus){
+		"old leader":      func(s *operatorv1.KubeOVNInstallationStatus) { s.OperatorVersion = ptr.To("target") },
+		"current version": func(s *operatorv1.KubeOVNInstallationStatus) { s.CurrentVersion = ptr.To("v1.17.5") },
+		"desired version": func(s *operatorv1.KubeOVNInstallationStatus) { s.DesiredVersion = ptr.To("v1.17.5") },
+		"revision":        func(s *operatorv1.KubeOVNInstallationStatus) { s.AppliedRevision = ptr.To[int64](8) },
+		"upgrade history": func(s *operatorv1.KubeOVNInstallationStatus) { s.Upgrade.AttemptID = ptr.To("replayed") },
+	} {
+		current := baseline.DeepCopy()
+		current.Status.OperatorVersion = ptr.To("source")
+		change(&current.Status)
+		if gomega.InterceptGomegaFailure(func() { upgradeE2ERequireSameRelease(current, baseline, "source", "v1.18.0") }) == nil {
+			t.Errorf("accepted changed %s", name)
+		}
 	}
 }
 
@@ -240,6 +315,14 @@ func TestUpgradeE2EPingerAllocationRollout(t *testing.T) {
 	if err := upgradeE2ECompareRolloutNetwork(want, network, before, reconfigured); err != nil {
 		t.Fatalf("same-version template rollout: %v", err)
 	}
+	network.ips["old.operands"] = want.ips["old.operands"]
+	if err := upgradeE2ECompareRolloutNetwork(want, network, before, reconfigured); !errors.Is(err, errUpgradeE2ERolloutPending) {
+		t.Fatalf("expected to wait for the retired Pinger allocation, got %v", err)
+	}
+	delete(network.ips, "node-worker")
+	if err := upgradeE2ECompareRolloutNetwork(want, network, before, reconfigured); err == nil || errors.Is(err, errUpgradeE2ERolloutPending) {
+		t.Fatalf("stale Pinger allocation masked a lost node IP: %v", err)
+	}
 	if err := upgradeE2ECompareNetwork(want, got); err == nil {
 		t.Fatal("outside a rollout the original Pod allocation must still be required")
 	}
@@ -363,8 +446,69 @@ func TestUpgradeE2EConvergedWorkloadTags(t *testing.T) {
 	}
 }
 
+func TestUpgradeE2EWaitRollout(t *testing.T) {
+	oldPoll, oldTimeout := poll, timeout
+	t.Cleanup(func() { poll, timeout = oldPoll, oldTimeout })
+	poll, timeout = time.Millisecond, time.Second
+	attempts := 0
+	err := upgradeE2EWaitRollout(t.Context(), func(context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return fmt.Errorf("%w: extra Pod", errUpgradeE2ERolloutPending)
+		}
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("converged after %d attempts: %v", attempts, err)
+	}
+	apiErr := errors.New("list failed")
+	attempts = 0
+	err = upgradeE2EWaitRollout(t.Context(), func(context.Context) error {
+		attempts++
+		return apiErr
+	})
+	if !errors.Is(err, apiErr) || attempts != 1 {
+		t.Fatalf("API failure returned %v after %d attempts", err, attempts)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = upgradeE2EWaitRollout(ctx, func(context.Context) error {
+		cancel()
+		return errUpgradeE2ERolloutPending
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	timeout = 10 * time.Millisecond
+	err = upgradeE2EWaitRollout(t.Context(), func(context.Context) error {
+		return fmt.Errorf("%w: retired IP", errUpgradeE2ERolloutPending)
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "retired IP") {
+		t.Fatalf("expected timeout identifying the pending allocation, got %v", err)
+	}
+}
+
+func TestUpgradeE2EForwardDaemonSetRollout(t *testing.T) {
+	snapshot := func(tag string, pods ...string) upgradeE2EWorkloadSnapshot {
+		return upgradeE2EWorkloadSnapshot{daemonSets: map[string]upgradeE2EWorkload{
+			rolloutPingerName: {images: map[string]string{"pinger": "kube-ovn:" + tag}, desired: 1, podUIDs: pods},
+		}}
+	}
+	before := snapshot("v1.17.5", "old")
+	for _, pods := range [][]string{{"old", "new"}, {"old"}} {
+		err := upgradeE2ECheckDaemonSetRollout(before, snapshot("v1.18.0", pods...))
+		if !errors.Is(err, errUpgradeE2ERolloutPending) {
+			t.Fatalf("expected to wait for Pinger Pods %v, got %v", pods, err)
+		}
+	}
+	for _, after := range []upgradeE2EWorkloadSnapshot{before, snapshot("v1.18.0", "new")} {
+		if err := upgradeE2ECheckDaemonSetRollout(before, after); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestUpgradeE2EOperatorOnlyTemplateChanges(t *testing.T) {
-	gomega.RegisterTestingT(t)
 	snapshot := func() upgradeE2EWorkloadSnapshot {
 		return upgradeE2EWorkloadSnapshot{
 			deployments: map[string]upgradeE2EWorkload{"controller": {
@@ -377,12 +521,14 @@ func TestUpgradeE2EOperatorOnlyTemplateChanges(t *testing.T) {
 	}
 	before, after := snapshot(), snapshot()
 	var changes []string
-	check := func() { upgradeE2EExpectTemplateChanges(before, after, changes) }
-	check()
+	check := func() error { return upgradeE2ECompareTemplateChanges(before, after, changes) }
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
 	reject := func(msg string) {
 		t.Helper()
-		if gomega.InterceptGomegaFailure(check) == nil {
-			t.Errorf("accepted %s", msg)
+		if err := check(); err == nil || errors.Is(err, errUpgradeE2ERolloutPending) {
+			t.Errorf("expected immediate failure for %s, got %v", msg, err)
 		}
 	}
 	current := after.deployments["controller"]
@@ -395,11 +541,34 @@ func TestUpgradeE2EOperatorOnlyTemplateChanges(t *testing.T) {
 	changes = []string{"controller"}
 	current.generation++
 	after.deployments["controller"] = current
-	reject("a stale Pod during an expected rollout")
-	current.podUIDs[0] = "new"
-	check()
+	if err := check(); !errors.Is(err, errUpgradeE2ERolloutPending) {
+		t.Fatalf("expected to wait for a stale Deployment Pod, got %v", err)
+	}
 	after.daemonSets["ovs-ovn"].podUIDs[0] = "new-ds"
-	reject("an unrelated DaemonSet restart")
+	reject("an unrelated DaemonSet restart during a Deployment rollout")
+	after.daemonSets["ovs-ovn"].podUIDs[0] = "stable"
+	current.podUIDs[0] = "new"
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	changes = []string{"ovs-ovn", "controller"}
+	ds := after.daemonSets["ovs-ovn"]
+	ds.generation++
+	ds.template.Spec.HostNetwork = true
+	ds.podUIDs = []string{"new-ds", "stable"}
+	after.daemonSets["ovs-ovn"] = ds
+	if err := check(); !errors.Is(err, errUpgradeE2ERolloutPending) {
+		t.Fatalf("expected to wait for a surging DaemonSet, got %v", err)
+	}
+	ds.podUIDs[1] = "extra"
+	if err := check(); !errors.Is(err, errUpgradeE2ERolloutPending) {
+		t.Fatalf("expected to wait for the desired Pod count, got %v", err)
+	}
+	ds.podUIDs = ds.podUIDs[:1]
+	after.daemonSets["ovs-ovn"] = ds
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
 	after = snapshot()
 	reject("an expected rollout that did not occur")
 	changes = []string{"unknown"}

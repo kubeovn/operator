@@ -30,6 +30,7 @@ func TestAdoptionRechecksRequestAfterPin(t *testing.T) {
 	// Withdraw the version change so that a valid takeover can proceed
 	// without another OVS write. Ownership of the first pin must survive.
 	r.bundle.Version = r.bundle.MinimumAdoptVersion
+	r.bundle.UpgradeFrom = ""
 	reconcileRequest := func(request map[string]any) *writer {
 		t.Helper()
 		install := installationFor(t, r.client)

@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -24,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -102,19 +104,23 @@ var _ = ginkgo.Describe("Kube-OVN Operator upgrades and configuration reconcilia
 		gomega.Expect(expected.operator.image).NotTo(gomega.Equal(expected.targetImage),
 			"%s must identify a different Operator image from the converged fixture", upgradeE2EImageEnv)
 
-		versionChanged, err := upgradeE2EVersionChange(upgradeE2EDerefString(expected.installation.Status.CurrentVersion), expected.targetVersion)
+		source := upgradeE2EDerefString(baseline.Status.CurrentVersion)
+		versionChanged, err := upgradeE2EVersionChange(source, expected.targetVersion)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		expected.versionChanged = versionChanged
-		if versionChanged {
-			upgradeE2ERequireDowngradeDisabled(baseline)
-		}
+		upgradeE2ERequireSafeRollback(baseline, versionChanged)
 		if changes := frameworkEnvOrDefault("E2E_EXPECTED_TEMPLATE_CHANGES", ""); changes != "" {
-			gomega.Expect(versionChanged).To(gomega.BeFalse(), "E2E_EXPECTED_TEMPLATE_CHANGES requires the same Kube-OVN version")
+			gomega.Expect(source).To(gomega.Equal(expected.targetVersion), "E2E_EXPECTED_TEMPLATE_CHANGES requires the same Kube-OVN tag")
 			for raw := range strings.SplitSeq(changes, ",") {
 				name := strings.TrimSpace(raw)
 				gomega.Expect(baseline.Status.Components).To(gomega.ContainElement(gomega.HaveField("Name", name)), "unknown workload %q in E2E_EXPECTED_TEMPLATE_CHANGES", name)
 				gomega.Expect(expected.templateChanges).NotTo(gomega.ContainElement(name), "duplicate workload %q in E2E_EXPECTED_TEMPLATE_CHANGES", name)
 				expected.templateChanges = append(expected.templateChanges, name)
+			}
+		} else if !versionChanged && source != expected.targetVersion {
+			// Changing the suffix rolls every managed image even with upgrades paused.
+			for _, component := range baseline.Status.Components {
+				expected.templateChanges = append(expected.templateChanges, component.Name)
 			}
 		}
 		// Keep the same non-operand Pods and Service through every transition.
@@ -279,27 +285,28 @@ var _ = ginkgo.Describe("Kube-OVN Operator upgrades and configuration reconcilia
 				g.Expect(upgradeE2ECompareWorkloadIdentity(baselineWorkloads, currentWorkloads)).To(gomega.Succeed())
 			}).WithContext(ctx).WithTimeout(upgradeE2EQuietWindow()).WithPolling(poll).Should(gomega.Succeed())
 		} else {
-			// The old leader can already have reported Ready for the paused
-			// generation. Wait for the new leader to publish its own version.
+			// The old leader can already have reported Ready for the paused generation.
+			var targetOperator string
 			gomega.Eventually(func(g gomega.Gomega) {
 				current, err := upgradeE2EFetchInstallation(ctx)
 				g.Expect(err).NotTo(gomega.HaveOccurred())
-				version := upgradeE2EDerefString(current.Status.OperatorVersion)
-				g.Expect(version).NotTo(gomega.BeEmpty())
-				g.Expect(version).NotTo(gomega.Equal(baselineOperatorVersion), "the target Operator must publish a different operatorVersion")
+				targetOperator = upgradeE2EDerefString(current.Status.OperatorVersion)
+				g.Expect(targetOperator).NotTo(gomega.BeEmpty())
+				g.Expect(upgradeE2EDerefString(current.Status.DesiredVersion)).To(gomega.Equal(expected.targetVersion))
+				if baselineVersion == expected.targetVersion {
+					g.Expect(targetOperator).NotTo(gomega.Equal(baselineOperatorVersion), "the target Operator must publish a different operatorVersion")
+				}
 			}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 			ginkgo.By("verifying the new Operator repairs drift without a version upgrade")
 			upgradeE2ERemoveSubnetShortName(ctx)
 			upgradeE2EFinalizeSubnetShortName(ctx)
 			observed := waitReady(ctx)
-			upgradeE2ERequireCompleteTarget(observed, baselineVersion)
-			gomega.Expect(observed.Status.Upgrade).To(gomega.Equal(baseline.Status.Upgrade))
-			gomega.Expect(upgradeE2EDerefInt64(observed.Status.AppliedRevision)).To(gomega.Equal(baselineRevision))
-			gomega.Expect(upgradeE2EDerefString(observed.Status.AppliedConfigHash)).To(gomega.Equal(baselineConfigHash))
-			workloads := upgradeE2EMustFetchWorkloads(ctx, namespace, baseline.UID)
-			upgradeE2EAssertConvergedWorkloads(workloads, baselineVersion, observed.Status.Reconciliation)
-			upgradeE2EExpectTemplateChanges(baselineWorkloads, workloads, expected.templateChanges)
-			gomega.Expect(upgradeE2ECompareRolloutNetwork(baselineNetwork, upgradeE2EMustFetchNetwork(ctx), baselineWorkloads, workloads)).To(gomega.Succeed())
+			upgradeE2ERequireSameRelease(observed, baseline, targetOperator, expected.targetVersion)
+			// A suffix change already committed a revision before the configuration edit.
+			baselineRevision = upgradeE2EDerefInt64(observed.Status.AppliedRevision)
+			workloads := upgradeE2EWaitTemplateRollout(ctx, namespace, baseline.UID, baselineWorkloads, expected.templateChanges)
+			upgradeE2EAssertConvergedWorkloads(workloads, expected.targetVersion, observed.Status.Reconciliation)
+			upgradeE2EWaitRolloutNetwork(ctx, baselineNetwork, baselineWorkloads, workloads)
 		}
 
 		ginkgo.By("submitting the latest configuration while version upgrades are paused")
@@ -318,7 +325,7 @@ var _ = ginkgo.Describe("Kube-OVN Operator upgrades and configuration reconcilia
 		} else {
 			updated := waitReady(ctx)
 			gomega.Expect(updated.Status.Upgrade).To(gomega.Equal(baseline.Status.Upgrade))
-			gomega.Expect(upgradeE2EDerefString(updated.Status.CurrentVersion)).To(gomega.Equal(baselineVersion))
+			gomega.Expect(upgradeE2EDerefString(updated.Status.CurrentVersion)).To(gomega.Equal(expected.targetVersion))
 			gomega.Expect(upgradeE2EDerefInt64(updated.Status.AppliedRevision)).To(gomega.BeNumerically(">", baselineRevision))
 			gomega.Expect(upgradeE2EDerefString(updated.Status.AppliedConfigHash)).NotTo(gomega.Equal(baselineConfigHash))
 			upgradeE2ERequireControllerAnnotation(ctx, namespace, upgradeE2EAnnotationKey, marker)
@@ -332,21 +339,26 @@ var _ = ginkgo.Describe("Kube-OVN Operator upgrades and configuration reconcilia
 		gomega.Expect(upgradeE2EDerefString(final.Status.AppliedConfigHash)).NotTo(gomega.Equal(baselineConfigHash))
 		upgradeE2ERequireControllerAnnotation(ctx, namespace, upgradeE2EAnnotationKey, marker)
 
-		finalWorkloads := upgradeE2EMustFetchWorkloads(ctx, namespace, baseline.UID)
+		finalWorkloads := upgradeE2EWaitWorkloads(ctx, namespace, baseline.UID, func(after upgradeE2EWorkloadSnapshot) error {
+			return upgradeE2ECheckDaemonSetRollout(baselineWorkloads, after)
+		})
+		reconciliation, _ := frameworkAssertReconciliationReady(ctx, final)
 		if expected.versionChanged {
 			upgradeE2ERequireCompletedUpgrade(final)
 			gomega.Expect(upgradeE2EDerefString(final.Status.Upgrade.FromVersion)).To(gomega.Equal(baselineVersion))
 			gomega.Expect(upgradeE2EDerefString(final.Status.Upgrade.ToVersion)).To(gomega.Equal(expected.targetVersion))
+			minimum, err := utilversion.ParseSemantic(reconciliation.Applied.Bundle.UpgradeFrom)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "the applied bundle must record the minimum upgrade version")
+			source, err := utilversion.ParseSemantic(baselineVersion)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(slices.Compare(source.Components(), minimum.Components())).To(gomega.BeNumerically(">=", 0), "upgraded from %s below the minimum %s", source, minimum)
 		} else {
 			gomega.Expect(final.Status.Upgrade).To(gomega.Equal(baseline.Status.Upgrade))
 		}
-		frameworkAssertReconciliationReady(ctx, final)
 		upgradeE2EAssertConvergedWorkloads(finalWorkloads, expected.targetVersion, final.Status.Reconciliation)
 		upgradeE2EFinalizeSubnetShortName(ctx)
 
-		finalNetwork := upgradeE2EMustFetchNetwork(ctx)
-		gomega.Expect(upgradeE2ECompareRolloutNetwork(baselineNetwork, finalNetwork, baselineWorkloads, finalWorkloads)).
-			To(gomega.Succeed(), "upgrade must preserve Subnets and allocations for surviving endpoints")
+		upgradeE2EWaitRolloutNetwork(ctx, baselineNetwork, baselineWorkloads, finalWorkloads)
 		verifyNetwork(ctx, final)
 
 		finalRevision := upgradeE2EDerefInt64(final.Status.AppliedRevision)
@@ -412,37 +424,59 @@ var _ = ginkgo.Describe("Kube-OVN Operator upgrades and configuration reconcilia
 		}).WithContext(ctx).WithTimeout(upgradeE2EQuietWindow()).WithPolling(poll).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("rejects a component downgrade from an earlier Operator bundle by default", func(ctx ginkgo.SpecContext) {
-		if !expected.versionChanged {
-			ginkgo.Skip("downgrade rejection is only reachable when E2E_TARGET_VERSION differs from the installed version")
-		}
-
+	ginkgo.It("keeps the committed component version when switching back to the earlier Operator", func(ctx ginkgo.SpecContext) {
 		baseline := waitReady(ctx).DeepCopy()
 		namespace := operandNamespace(ctx)
+		upgradeE2ERequireManagedUnpaused(baseline)
 		upgradeE2ERequireCompleteTarget(baseline, expected.targetVersion)
 		baselineWorkloads := upgradeE2EMustFetchWorkloads(ctx, namespace, baseline.UID)
 		baselineNetwork := upgradeE2EMustFetchNetwork(ctx)
 		baselineRevision := upgradeE2EDerefInt64(baseline.Status.AppliedRevision)
 
 		sourceVersion := upgradeE2EDerefString(expected.installation.Status.CurrentVersion)
-		gomega.Expect(sourceVersion).NotTo(gomega.BeEmpty())
+		sourceOperator := upgradeE2EDerefString(expected.installation.Status.OperatorVersion)
+		targetOperator := upgradeE2EDerefString(baseline.Status.OperatorVersion)
+		checkReady := func(ctx context.Context, operatorVersion, tag string) {
+			// A Deployment rollout can finish while Ready still belongs to the old leader.
+			gomega.Eventually(func(g gomega.Gomega) {
+				current, err := upgradeE2EFetchInstallation(ctx)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(upgradeE2EDerefString(current.Status.OperatorVersion)).To(gomega.Equal(operatorVersion))
+				g.Expect(upgradeE2EDerefString(current.Status.DesiredVersion)).To(gomega.Equal(tag))
+			}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
+			current := waitReady(ctx)
+			upgradeE2ERequireManagedUnpaused(current)
+			upgradeE2ERequireSameRelease(current, baseline, operatorVersion, tag)
+			workloads := upgradeE2EWaitTemplateRollout(ctx, namespace, baseline.UID, baselineWorkloads, expected.templateChanges)
+			upgradeE2EAssertConvergedWorkloads(workloads, tag, current.Status.Reconciliation)
+			network := upgradeE2EWaitRolloutNetwork(ctx, baselineNetwork, baselineWorkloads, workloads)
+			verifyNetwork(ctx, current)
+			// Compare the next rollout against the Pods and allocations it replaces.
+			baseline, baselineWorkloads, baselineNetwork = current, workloads, network
+		}
 
-		// Recheck the live policy before the negative test can trigger a real downgrade.
-		upgradeE2ERequireDowngradeDisabled(installation(ctx))
+		upgradeE2ERequireSafeRollback(installation(ctx), expected.versionChanged)
 		ginkgo.DeferCleanup(func(ginkgo.SpecContext) {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
+			ginkgo.By("restoring the target Operator and checking the committed release")
 			upgradeE2ESetOperatorImage(cleanupCtx, expected.targetImage)
 			upgradeE2EEnsurePaused(cleanupCtx, false)
-			waitReady(cleanupCtx)
+			checkReady(cleanupCtx, targetOperator, expected.targetVersion)
 		})
 
-		ginkgo.By("starting the earlier Operator image against the committed newer release")
+		ginkgo.By("starting the earlier Operator against the committed release")
 		upgradeE2ESetOperatorImage(ctx, expected.operator.image)
+		if !expected.versionChanged {
+			checkReady(ctx, sourceOperator, sourceVersion)
+			return
+		}
 
+		ginkgo.By("checking that the earlier Operator refuses to downgrade the components")
 		gomega.Eventually(func(g gomega.Gomega) {
 			current, getErr := upgradeE2EFetchInstallation(ctx)
 			g.Expect(getErr).NotTo(gomega.HaveOccurred())
+			g.Expect(upgradeE2EDerefString(current.Status.OperatorVersion)).To(gomega.Equal(sourceOperator))
 			g.Expect(current.Status.DesiredVersion).NotTo(gomega.BeNil())
 			g.Expect(*current.Status.DesiredVersion).To(gomega.Equal(sourceVersion))
 			g.Expect(upgradeE2EDerefString(current.Status.CurrentVersion)).To(gomega.Equal(expected.targetVersion))
@@ -462,9 +496,23 @@ var _ = ginkgo.Describe("Kube-OVN Operator upgrades and configuration reconcilia
 	})
 })
 
-func upgradeE2ERequireDowngradeDisabled(in *operatorv1.KubeOVNInstallation) {
+func upgradeE2ERequireSameRelease(current, baseline *operatorv1.KubeOVNInstallation, operatorVersion, tag string) {
 	ginkgo.GinkgoHelper()
-	if policy := in.Spec.Upgrade; policy != nil && policy.AllowDowngrade != nil {
+	upgradeE2ERequireCompleteTarget(current, tag)
+	gomega.Expect(current.UID).To(gomega.Equal(baseline.UID))
+	gomega.Expect(upgradeE2EDerefString(current.Status.OperatorVersion)).To(gomega.Equal(operatorVersion))
+	revision := upgradeE2EDerefInt64(baseline.Status.AppliedRevision)
+	if tag != upgradeE2EDerefString(baseline.Status.CurrentVersion) {
+		revision++
+	}
+	gomega.Expect(upgradeE2EDerefInt64(current.Status.AppliedRevision)).To(gomega.Equal(revision))
+	gomega.Expect(current.Status.AppliedConfigHash).To(gomega.Equal(baseline.Status.AppliedConfigHash))
+	gomega.Expect(current.Status.Upgrade).To(gomega.Equal(baseline.Status.Upgrade))
+}
+
+func upgradeE2ERequireSafeRollback(in *operatorv1.KubeOVNInstallation, versionChanged bool) {
+	ginkgo.GinkgoHelper()
+	if policy := in.Spec.Upgrade; versionChanged && policy != nil && policy.AllowDowngrade != nil {
 		gomega.Expect(*policy.AllowDowngrade).To(gomega.BeFalse(), "the downgrade rejection test requires spec.upgrade.allowDowngrade to be false or unset")
 	}
 }
@@ -497,10 +545,11 @@ func upgradeE2EVersionChange(source, target string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("parse %s %q: %w", upgradeE2ETargetVersionEnv, target, err)
 	}
-	if !from.LessThan(to) {
-		return false, fmt.Errorf("target component version %q must be greater than installed version %q", target, source)
+	direction := slices.Compare(to.Components(), from.Components())
+	if direction < 0 {
+		return false, fmt.Errorf("target component version %q is below installed version %q", target, source)
 	}
-	return true, nil
+	return direction > 0, nil
 }
 
 func upgradeE2EPausedValue(in *operatorv1.KubeOVNInstallation) bool {
@@ -1002,22 +1051,79 @@ func upgradeE2EOVSCPU(snapshot upgradeE2EWorkloadSnapshot, name string) int64 {
 
 func upgradeE2EWaitOVSRollout(ctx context.Context, namespace string, uid types.UID, before upgradeE2EWorkloadSnapshot, affected []string) upgradeE2EWorkloadSnapshot {
 	ginkgo.GinkgoHelper()
-	var after upgradeE2EWorkloadSnapshot
-	// With maxSurge the last old Pod can still be present when every Node
-	// first reports a ready replacement. Wait for the extra Pod to leave.
-	gomega.Eventually(func(g gomega.Gomega) {
-		var err error
-		after, err = upgradeE2EFetchWorkloads(ctx, namespace, uid)
-		g.Expect(err).NotTo(gomega.HaveOccurred())
-		for _, name := range affected {
-			ds, ok := after.daemonSets[name]
-			g.Expect(ok).To(gomega.BeTrue(), "missing DaemonSet %s", name)
-			g.Expect(ds.podUIDs).To(gomega.HaveLen(int(ds.desired)), "%s active Pods", name)
-		}
-	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
-	upgradeE2EExpectTemplateChanges(before, after, affected)
+	after := upgradeE2EWaitTemplateRollout(ctx, namespace, uid, before, affected)
 	upgradeE2EExpectWorkloadImages(before, after)
 	return after
+}
+
+var errUpgradeE2ERolloutPending = errors.New("rollout pending")
+
+// Only retry asynchronous Pod and IP cleanup. API failures and changes to
+// unrelated workloads or allocations must fail even if the next sample recovers.
+func upgradeE2EWaitRollout(ctx context.Context, check func(context.Context) error) error {
+	var pending error
+	err := wait.PollUntilContextTimeout(ctx, poll, timeout, true, func(ctx context.Context) (bool, error) {
+		err := check(ctx)
+		if errors.Is(err, errUpgradeE2ERolloutPending) {
+			pending = err
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if wait.Interrupted(err) && pending != nil {
+		return fmt.Errorf("%w: %w", err, pending)
+	}
+	return err
+}
+
+func upgradeE2EWaitTemplateRollout(ctx context.Context, namespace string, uid types.UID, before upgradeE2EWorkloadSnapshot, affected []string) upgradeE2EWorkloadSnapshot {
+	ginkgo.GinkgoHelper()
+	return upgradeE2EWaitWorkloads(ctx, namespace, uid, func(after upgradeE2EWorkloadSnapshot) error {
+		return upgradeE2ECompareTemplateChanges(before, after, affected)
+	})
+}
+
+func upgradeE2EWaitWorkloads(ctx context.Context, namespace string, uid types.UID, check func(upgradeE2EWorkloadSnapshot) error) upgradeE2EWorkloadSnapshot {
+	ginkgo.GinkgoHelper()
+	var after upgradeE2EWorkloadSnapshot
+	err := upgradeE2EWaitRollout(ctx, func(ctx context.Context) error {
+		var err error
+		after, err = upgradeE2EFetchWorkloads(ctx, namespace, uid)
+		if err != nil {
+			return err
+		}
+		return check(after)
+	})
+	gomega.Expect(err).To(gomega.Succeed())
+	return after
+}
+
+// A forward upgrade may change the set of workloads. Wait for the existing
+// DaemonSets that changed images before sampling one Pinger Pod per node.
+func upgradeE2ECheckDaemonSetRollout(before, after upgradeE2EWorkloadSnapshot) error {
+	for name, current := range after.daemonSets {
+		previous, ok := before.daemonSets[name]
+		if !ok || maps.Equal(previous.images, current.images) {
+			continue
+		}
+		if err := upgradeE2ECheckReplacedPods(name, previous, current); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// With maxSurge a Ready workload may still have old Pods.
+func upgradeE2ECheckReplacedPods(name string, previous, current upgradeE2EWorkload) error {
+	if len(current.podUIDs) != int(current.desired) {
+		return fmt.Errorf("%w: %s has %d active Pods, want %d", errUpgradeE2ERolloutPending, name, len(current.podUIDs), current.desired)
+	}
+	for _, uid := range previous.podUIDs {
+		if slices.Contains(current.podUIDs, uid) {
+			return fmt.Errorf("%w: %s retained Pod %s from the previous template", errUpgradeE2ERolloutPending, name, uid)
+		}
+	}
+	return nil
 }
 
 func upgradeE2EExpectWorkloadIdentity(want, got upgradeE2EWorkloadSnapshot) {
@@ -1025,31 +1131,48 @@ func upgradeE2EExpectWorkloadIdentity(want, got upgradeE2EWorkloadSnapshot) {
 	gomega.ExpectWithOffset(1, upgradeE2ECompareWorkloadIdentity(want, got)).To(gomega.Succeed())
 }
 
-func upgradeE2EExpectTemplateChanges(before, after upgradeE2EWorkloadSnapshot, expected []string) {
-	ginkgo.GinkgoHelper()
+func upgradeE2ECompareTemplateChanges(before, after upgradeE2EWorkloadSnapshot, expected []string) error {
 	var changed []string
-	check := func(old, updated map[string]upgradeE2EWorkload) {
-		gomega.Expect(updated).To(gomega.HaveLen(len(old)))
+	var pending error
+	check := func(old, updated map[string]upgradeE2EWorkload) error {
+		if len(updated) != len(old) {
+			return fmt.Errorf("managed workload count changed from %d to %d", len(old), len(updated))
+		}
 		for name, previous := range old {
 			current, ok := updated[name]
-			gomega.Expect(ok).To(gomega.BeTrue(), "managed workload %s disappeared", name)
+			if !ok {
+				return fmt.Errorf("managed workload %s disappeared", name)
+			}
 			if !slices.Contains(expected, name) {
-				gomega.Expect(upgradeE2ECompareWorkload(name, previous, current)).To(gomega.Succeed())
+				if err := upgradeE2ECompareWorkload(name, previous, current); err != nil {
+					return err
+				}
 				continue
 			}
 			changed = append(changed, name)
-			gomega.Expect(current.uid).To(gomega.Equal(previous.uid), "%s was recreated", name)
-			gomega.Expect(current.template).NotTo(gomega.Equal(previous.template), "%s template did not change", name)
-			gomega.Expect(current.generation).To(gomega.BeNumerically(">", previous.generation), "%s generation", name)
-			gomega.Expect(current.podUIDs).To(gomega.HaveLen(int(current.desired)), "%s active Pods", name)
-			for _, uid := range previous.podUIDs {
-				gomega.Expect(current.podUIDs).NotTo(gomega.ContainElement(uid), "%s retained a Pod from the previous template", name)
+			if current.uid != previous.uid {
+				return fmt.Errorf("%s was recreated", name)
+			}
+			if current.generation <= previous.generation || reflect.DeepEqual(current.template, previous.template) {
+				return fmt.Errorf("%s template did not change in a new generation", name)
+			}
+			if err := upgradeE2ECheckReplacedPods(name, previous, current); err != nil {
+				pending = err
 			}
 		}
+		return nil
 	}
-	check(before.deployments, after.deployments)
-	check(before.daemonSets, after.daemonSets)
-	gomega.Expect(changed).To(gomega.ConsistOf(expected), "expected template changes for managed workloads")
+	if err := check(before.deployments, after.deployments); err != nil {
+		return err
+	}
+	if err := check(before.daemonSets, after.daemonSets); err != nil {
+		return err
+	}
+	slices.Sort(changed)
+	if !slices.Equal(changed, slices.Sorted(slices.Values(expected))) {
+		return fmt.Errorf("template changes for %v, expected %v", changed, expected)
+	}
+	return pending
 }
 
 func upgradeE2EExpectWorkloadImages(want, got upgradeE2EWorkloadSnapshot) {
@@ -1242,6 +1365,21 @@ func upgradeE2ERequireNetworkBaseline(snapshot upgradeE2ENetworkSnapshot, defaul
 	gomega.Expect(snapshot.subnets).To(gomega.HaveKey(joinSubnet), "join Subnet %q is missing", joinSubnet)
 }
 
+func upgradeE2EWaitRolloutNetwork(ctx context.Context, want upgradeE2ENetworkSnapshot, before, after upgradeE2EWorkloadSnapshot) upgradeE2ENetworkSnapshot {
+	ginkgo.GinkgoHelper()
+	var got upgradeE2ENetworkSnapshot
+	err := upgradeE2EWaitRollout(ctx, func(ctx context.Context) error {
+		var err error
+		got, err = upgradeE2EFetchNetwork(ctx)
+		if err != nil {
+			return err
+		}
+		return upgradeE2ECompareRolloutNetwork(want, got, before, after)
+	})
+	gomega.Expect(err).To(gomega.Succeed(), "upgrade must preserve Subnets and allocations for surviving endpoints")
+	return got
+}
+
 // A Pinger template rollout replaces one Pod per node. Its default IP object
 // belongs to that Pod, so check release and reallocation instead of requiring
 // the deleted Pod's IP to survive. All other allocations still compare by UID and spec.
@@ -1253,6 +1391,7 @@ func upgradeE2ECompareRolloutNetwork(want, got upgradeE2ENetworkSnapshot, before
 	if oldDS.uid != newDS.uid {
 		return fmt.Errorf("Pinger DaemonSet UID changed from %s to %s", oldDS.uid, newDS.uid)
 	}
+	var pending error
 	want.ips = maps.Clone(want.ips)
 	for node, old := range before.pingerPods {
 		pod := after.pingerPods[node]
@@ -1275,11 +1414,14 @@ func upgradeE2ECompareRolloutNetwork(want, got upgradeE2ENetworkSnapshot, before
 		}
 		retired := old.Name + "." + old.Namespace
 		if _, found := got.ips[retired]; found {
-			return fmt.Errorf("retired Pinger IP allocation %s was not released", retired)
+			pending = fmt.Errorf("%w: retired Pinger IP allocation %s was not released", errUpgradeE2ERolloutPending, retired)
 		}
 		delete(want.ips, retired)
 	}
-	return upgradeE2ECompareNetwork(want, got)
+	if err := upgradeE2ECompareNetwork(want, got); err != nil {
+		return err
+	}
+	return pending
 }
 
 func upgradeE2EPingerSubnet(network upgradeE2ENetworkSnapshot, pod *corev1.Pod) (string, error) {

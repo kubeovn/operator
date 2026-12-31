@@ -106,6 +106,7 @@ func TestReleaseValidationFailureReportsLiveInstalledNetwork(t *testing.T) {
 	})
 
 	r.bundle.Version = "v1.19.0"
+	r.bundle.UpgradeFrom = "v1.18.1"
 	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}); err != nil {
 		t.Fatal(err)
 	}

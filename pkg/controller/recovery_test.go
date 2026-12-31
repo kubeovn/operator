@@ -27,7 +27,7 @@ import (
 func contractBundle() model.Bundle {
 	return model.Bundle{
 		OperatorVersion: "v0.1.0", Version: "v1.18.0",
-		Architectures: []string{"amd64"}, UpgradeFrom: []string{"v1.17.2"}, MinimumAdoptVersion: "v1.16.23",
+		Architectures: []string{"amd64"}, UpgradeFrom: "v1.17.2", MinimumAdoptVersion: "v1.16.23",
 	}
 }
 

@@ -40,7 +40,7 @@ type Bundle struct {
 	OperatorVersion     string   `json:"operatorVersion"`
 	Version             string   `json:"version"`
 	Architectures       []string `json:"architectures"`
-	UpgradeFrom         []string `json:"upgradeFrom,omitempty"`
+	UpgradeFrom         string   `json:"upgradeFrom,omitempty"`
 	MinimumAdoptVersion string   `json:"minimumAdoptVersion,omitempty"`
 }
 type Binding struct {
@@ -223,5 +223,5 @@ type Pass struct {
 
 // ReleasePaused reports whether a managed version change must wait for resume.
 func (p *Pass) ReleasePaused() bool {
-	return p.Paused && p.State.Applied != nil && (p.State.Release != nil || p.Bundle.Version != p.State.Applied.Bundle.Version)
+	return p.Paused && p.State.Applied != nil && (p.State.Release != nil || !SameComponentVersion(p.Bundle.Version, p.State.Applied.Bundle.Version))
 }

@@ -408,6 +408,8 @@ func networkCreateNamespace(ctx context.Context, framework *Framework) string {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		}
 	})
+	gomega.Expect(waitForDefaultServiceAccount(ctx, framework.Client, namespace.Name, poll, timeout)).
+		To(gomega.Succeed(), "waiting for default ServiceAccount in namespace %s", namespace.Name)
 	return namespace.Name
 }
 

@@ -3499,13 +3499,11 @@ spec:
                               manifest.
                             type: string
                           upgradeFrom:
-                            description: Exact previously managed Kube-OVN versions
-                              admitted for a forward upgrade. Same-version reconciliation
-                              and explicitly allowed downgrades do not require an
-                              entry.
-                            items:
-                              type: string
-                            type: array
+                            description: Minimum managed Kube-OVN version for a forward
+                              upgrade, inclusive. If unset, forward upgrades are disabled.
+                              Same-version reconciliation and authorized downgrades
+                              are unaffected.
+                            type: string
                           version:
                             description: Kube-OVN version used as the base image tag.
                             type: string
@@ -4311,12 +4309,11 @@ spec:
                         description: Operator version that packaged the release manifest.
                         type: string
                       upgradeFrom:
-                        description: Exact previously managed Kube-OVN versions admitted
-                          for a forward upgrade. Same-version reconciliation and explicitly
-                          allowed downgrades do not require an entry.
-                        items:
-                          type: string
-                        type: array
+                        description: Minimum managed Kube-OVN version for a forward
+                          upgrade, inclusive. If unset, forward upgrades are disabled.
+                          Same-version reconciliation and authorized downgrades are
+                          unaffected.
+                        type: string
                       version:
                         description: Kube-OVN version used as the base image tag.
                         type: string

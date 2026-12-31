@@ -22,7 +22,7 @@ func testBundle() model.Bundle {
 		OperatorVersion:     "v0.1.0",
 		Version:             "v1.18.0",
 		Architectures:       []string{"amd64", "arm64"},
-		UpgradeFrom:         []string{"v1.17.2"},
+		UpgradeFrom:         "v1.17.5",
 		MinimumAdoptVersion: "v1.16.23",
 	}
 }
@@ -47,7 +47,7 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
   "operatorVersion": " v0.1.0 ",
   "version": "v1.18.0",
   "architectures": ["ARM64", "amd64", "amd64"],
-  "upgradeFrom": ["v1.17.2", "v1.17.2"],
+  "upgradeFrom": " v1.17.5 ",
   "minimumAdoptVersion": " v1.16.23 "
 }`
 	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
@@ -63,7 +63,7 @@ func TestLoadNormalizesJSONAndYAML(t *testing.T) {
 	if !slices.Equal(bundle.Architectures, []string{"amd64", "arm64"}) {
 		t.Fatalf("architectures = %v", bundle.Architectures)
 	}
-	if !slices.Equal(bundle.UpgradeFrom, []string{"v1.17.2"}) {
+	if bundle.UpgradeFrom != "v1.17.5" {
 		t.Fatalf("upgradeFrom = %v", bundle.UpgradeFrom)
 	}
 	if bundle.MinimumAdoptVersion != "v1.16.23" {
@@ -103,8 +103,17 @@ func TestDecodeRejectsUnsafeBundleInputs(t *testing.T) {
 		{name: "missing version", raw: strings.Replace(string(validJSON), `"version":"v1.18.0",`, ``, 1)},
 		{name: "missing operator version", raw: strings.Replace(string(validJSON), `"operatorVersion":"v0.1.0",`, ``, 1)},
 		{name: "empty architectures", raw: strings.Replace(string(validJSON), `"architectures":["amd64","arm64"]`, `"architectures":[]`, 1)},
+		{name: "upgrade list", raw: strings.Replace(string(validJSON), `"v1.17.5"`, `["v1.17.5"]`, 1)},
+		{name: "target without v prefix", raw: strings.Replace(string(validJSON), `"v1.18.0"`, `"1.18.0"`, 1)},
+		{name: "upgrade minimum without v prefix", raw: strings.Replace(string(validJSON), `"v1.17.5"`, `"1.17.5"`, 1)},
+		{name: "upgrade minimum with build metadata", raw: strings.Replace(string(validJSON), `"v1.17.5"`, `"v1.17.5+build"`, 1)},
+		{name: "non-semantic upgrade minimum", raw: strings.Replace(string(validJSON), `"v1.17.5"`, `"v1.17"`, 1)},
+		{name: "prerelease upgrade minimum", raw: strings.Replace(string(validJSON), `"v1.17.5"`, `"v1.17.5-rc.1"`, 1)},
+		{name: "upgrade minimum newer than target", raw: strings.Replace(string(validJSON), `"v1.17.5"`, `"v1.18.1"`, 1)},
 		{name: "whitespace version", raw: strings.Replace(string(validJSON), `"version":"v1.18.0"`, `"version":"v1.18.0 bad"`, 1)},
 		{name: "non-semantic minimum adoption version", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.16"`, 1)},
+		{name: "adoption minimum without v prefix", raw: strings.Replace(string(validJSON), `"v1.16.23"`, `"1.16.23"`, 1)},
+		{name: "adoption minimum with build metadata", raw: strings.Replace(string(validJSON), `"v1.16.23"`, `"v1.16.23+build"`, 1)},
 		{name: "prerelease minimum adoption version", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.16.23-rc.1"`, 1)},
 		{name: "minimum adoption version newer than target", raw: strings.Replace(string(validJSON), `"minimumAdoptVersion":"v1.16.23"`, `"minimumAdoptVersion":"v1.19.0"`, 1)},
 		{name: "non-semantic adoption target", raw: strings.Replace(string(validJSON), `"version":"v1.18.0"`, `"version":"dev"`, 1)},
@@ -337,6 +346,55 @@ func TestValidateAdoptionQualification(t *testing.T) {
 	}
 }
 
+func TestUpgradeAndAdoptionHaveIndependentMinimums(t *testing.T) {
+	target := testBundle()
+	target.UpgradeFrom = ""
+	if err := Validate(target, "v1.16.23", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateTransition("v1.17.6", target, false); !errors.Is(err, ErrUnsupportedReleaseProfile) || !strings.Contains(err.Error(), "upgradeFrom is unset") {
+		t.Fatalf("upgrade without a minimum: %v", err)
+	}
+	if err := ValidateTransition(target.Version, target, false); err != nil {
+		t.Fatalf("same version: %v", err)
+	}
+	if err := ValidateTransition("v1.18.0-rc.1", target, false); err != nil {
+		t.Fatalf("tag change without an upgrade minimum: %v", err)
+	}
+	if err := ValidateTransition("1.18.0", target, false); !errors.Is(err, ErrUnsupportedReleaseProfile) {
+		t.Fatalf("distinct tags with the same semantic version: %v", err)
+	}
+	if err := ValidateTransition("v1.18.1", target, true); err != nil {
+		t.Fatalf("authorized downgrade: %v", err)
+	}
+	target = testBundle()
+	target.MinimumAdoptVersion = ""
+	if err := ValidateTransition("v1.17.6", target, false); err != nil {
+		t.Fatalf("managed upgrade with adoption disabled: %v", err)
+	}
+	target.Version = "dev"
+	if _, err := Normalize(target); !errors.Is(err, ErrUnsupportedReleaseProfile) {
+		t.Fatalf("non-semantic target with upgradeFrom: %v", err)
+	}
+	target.UpgradeFrom = ""
+	if err := ValidateTransition("dev", target, false); err != nil {
+		t.Fatalf("same development tag: %v", err)
+	}
+}
+
+func TestUpgradeMinimumUsesNumericTarget(t *testing.T) {
+	bundle := testBundle()
+	bundle.Version = "v1.18.0-rc.1"
+	bundle.UpgradeFrom = "v1.18.0"
+	if got, err := Normalize(bundle); err != nil || got.Version != bundle.Version {
+		t.Fatalf("suffix changed the upgrade boundary or image tag: %+v, %v", got, err)
+	}
+	bundle.MinimumAdoptVersion = "v1.18.0"
+	if _, err := Normalize(bundle); !errors.Is(err, ErrUnsupportedReleaseProfile) {
+		t.Fatalf("Helm adoption must retain its full semantic version check: %v", err)
+	}
+}
+
 func TestValidateManagedTransitions(t *testing.T) {
 	for _, tc := range []struct {
 		name, from, to string
@@ -344,14 +402,25 @@ func TestValidateManagedTransitions(t *testing.T) {
 		wantErr        error
 	}{
 		{"missing applied version", "", "v1.18.0", true, ErrUnsupportedReleaseProfile},
-		{"qualified upgrade", "v1.17.2", "v1.18.0", false, nil},
-		{"unqualified upgrade", "v1.17.3", "v1.18.0", false, ErrUnsupportedReleaseProfile},
-		{"downgrade permission cannot authorize an upgrade", "v1.17.3", "v1.18.0", true, ErrUnsupportedReleaseProfile},
+		{"below minimum", "v1.17.4", "v1.18.0", false, ErrUnsupportedReleaseProfile},
+		{"below minimum with suffix", "v1.17.4-rc.1", "v1.18.0", false, ErrUnsupportedReleaseProfile},
+		{"minimum with suffix", "v1.17.5-rc.1", "v1.18.0", false, nil},
+		{"minimum included", "v1.17.5", "v1.18.0", false, nil},
+		{"intermediate patch", "v1.17.6", "v1.18.0", false, nil},
+		{"numeric patch comparison", "v1.17.10", "v1.18.0", false, nil},
+		{"new patch in target series", "v1.18.0", "v1.18.1", false, nil},
+		{"downgrade permission cannot authorize an upgrade", "v1.17.4", "v1.18.0", true, ErrUnsupportedReleaseProfile},
 		{"same version", "v1.18.0", "v1.18.0", false, nil},
+		{"different tags for same version", "v1.18.0", "1.18.0", true, ErrUnsupportedReleaseProfile},
 		{"same version with permission", "v1.18.0", "v1.18.0", true, nil},
-		{"upgradeFrom cannot authorize downgrade", "v1.17.2", "v1.17.1", false, ErrDowngradeNotSupported},
+		{"upgradeFrom cannot authorize downgrade", "v1.17.6", "v1.17.5", false, ErrDowngradeNotSupported},
 		{"authorized downgrade", "v1.18.0", "v1.17.5", true, nil},
-		{"prerelease is lower", "v1.18.0", "v1.18.0-rc.1", false, ErrDowngradeNotSupported},
+		{"add suffix", "v1.18.0", "v1.18.0-rc.1", false, nil},
+		{"remove suffix", "v1.18.0-rc.1", "v1.18.0", false, nil},
+		{"numeric to mixed suffix", "v1.18.0-2", "v1.18.0-1a", false, nil},
+		{"mixed to numeric suffix", "v1.18.0-1a", "v1.18.0-2", false, nil},
+		{"lower patch with suffix", "v1.18.1-rc.1", "v1.18.0-2", false, ErrDowngradeNotSupported},
+		{"different development tags", "dev-a", "dev-b", false, ErrUnsupportedReleaseProfile},
 		{"unknown target", "v1.18.0", "master", true, ErrUnsupportedReleaseProfile},
 		{"unknown source", "master", "v1.17.5", true, ErrUnsupportedReleaseProfile},
 	} {

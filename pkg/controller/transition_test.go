@@ -24,13 +24,13 @@ import (
 
 func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
 	for _, tc := range []struct {
-		version, reason string
-		paused, resume  bool
+		version, upgradeFrom, reason string
+		paused, resume               bool
 	}{
-		{"v1.17.10", "DowngradeNotSupported", false, false},
-		{"v1.18.0-rc.2", "DowngradeNotSupported", true, false},
-		{"v1.19.0", "UnsupportedReleaseProfile", false, false},
-		{"v1.19.0", "UnsupportedReleaseProfile", true, true},
+		{"v1.17.10", "", "DowngradeNotSupported", false, false},
+		{"v1.17.10-rc.2", "", "DowngradeNotSupported", true, false},
+		{"v1.19.0", "", "UnsupportedReleaseProfile", false, false},
+		{"v1.19.0", "v1.18.1", "UnsupportedReleaseProfile", true, true},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			ctx := t.Context()
@@ -59,6 +59,7 @@ func TestReleaseAdmissionAndDesiredStatus(t *testing.T) {
 				}
 			}
 			r.bundle.Version = tc.version
+			r.bundle.UpgradeFrom = tc.upgradeFrom
 			req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
 			if _, err := r.Reconcile(ctx, req); err != nil {
 				t.Fatal(err)
@@ -371,7 +372,8 @@ func TestWithdrawPausedVersionUpgrade(t *testing.T) {
 			w.Paused = true
 			want := map[string]any{"phase": phase}
 			if phase == "Completed" {
-				want["fromVersion"], want["toVersion"] = "v1.17.5", w.Bundle.Version
+				// A tag-only rollout after the completed upgrade keeps the original history.
+				want["fromVersion"], want["toVersion"] = "v1.17.5", w.Bundle.Version+"-rc.1"
 				want["completedTime"] = "2026-01-02T03:04:05Z"
 				want["attemptId"] = "previous"
 				w.State.Upgrade["completed"] = want

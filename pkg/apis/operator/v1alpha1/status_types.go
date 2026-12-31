@@ -190,7 +190,7 @@ type ReleaseBundle struct {
 	OperatorVersion     string   `json:"operatorVersion,omitempty"`
 	Version             string   `json:"version,omitempty"`
 	Architectures       []string `json:"architectures"`
-	UpgradeFrom         []string `json:"upgradeFrom"`
+	UpgradeFrom         string   `json:"upgradeFrom,omitempty"`
 	MinimumAdoptVersion string   `json:"minimumAdoptVersion,omitempty"`
 }
 

@@ -15,7 +15,7 @@ flows running. Each cluster runs its suites serially.
 | Reconciliation | `reconcile`, `rollout`, `tls`, `repair`, `failover` | Configuration changes, pause, drift, Subnet preservation, certificates, deleted resources and Operator leader election |
 | Central | `central`, `single`, `replace`, `central-failure`, `replace-offline` | In-place restart, resource repair, standalone placement, quorum loss and explicit voter replacement |
 | Helm adoption | `adopt`, `adopt-edit`, `adopt-failure` | Import, revised preview, staged transfer and withdrawal |
-| Lifecycle | `upgrade`, `uninstall`, `worker` | Forward upgrade, downgrade rejection, worker registration and restart, deletion protection and cleanup |
+| Lifecycle | `upgrade`, `uninstall`, `worker` | Operator-only or component upgrade, switch back to the earlier Operator, worker registration and restart, deletion protection and cleanup |
 
 The [matrix](../../hack/e2e/ci.py) selects flows from the [Kind runner](../../hack/e2e/kind.py).
 The build job compiles the test binary once and collects test names with a
@@ -27,10 +27,14 @@ installation case counts once. Use the job summary to locate missing cases.
 Adoption uses the official `kubeovn/kube-ovn` chart at `minimumAdoptVersion`
 with [Kind values](../../hack/e2e/adopt-values.yaml). The upgrade flow builds
 a [test-only source Operator](../../hack/e2e/upgrade_source.py) in a temporary
-directory. It runs the first `upgradeFrom` release using the v1.17 single-container
-Central entrypoint and compatible controller flags. The target is the regular
-amd64 CI artifact. Both releases use the corresponding official Kube-OVN
-images. Review the fixture when changing the source release family.
+directory. CI uses `upgradeFrom` as the baseline when its `MAJOR.MINOR.PATCH`
+is lower than the target. If the minimum is absent, empty or numerically
+equal to the target, CI uses the full target tag for an Operator-only change.
+When upgrading from v1.17.x, the fixture adapts the templates for
+single-container Central and the older controller flags. Operator-only
+changes and v1.18.x baselines use the current templates.
+The target is the regular amd64 CI artifact. Both Operators use the corresponding
+official Kube-OVN images.
 
 ## Run on Kind
 
@@ -67,7 +71,7 @@ Each invocation creates its own cluster unless you have explicitly kept or stage
 | `make e2e-worker` | Three nodes with standalone Central. Hold back a worker until after installation, then restart a different worker. Verify registration, OVS, CNI and new Pod traffic. |
 | `make e2e-central-failure` | Four nodes. Run Central on the three workers. Restart the Northbound leader's worker, then simulate a majority outage on two workers. Verify election, loss of quorum, native recovery and unchanged placement and database identities. |
 | `make e2e-replace-offline` | Four nodes. Stop a Central worker permanently, remove its Node and explicitly request a move to the spare. Delete the elected Operator during the move. Verify the new placement, both voter sets and one topology revision increase. |
-| `make e2e-upgrade` | Use a baseline `OPERATOR_IMAGE` with templates and startup commands matching its Kube-OVN version. Provide a locally available `E2E_UPGRADE_IMAGE` and the expected Kube-OVN `E2E_TARGET_VERSION`. The runner creates the baseline Installation. The upgrade suite checks its readiness and applied state before updating the Operator. For same-version template rollouts, set `E2E_EXPECTED_TEMPLATE_CHANGES` before loading images. |
+| `make e2e-upgrade` | Use a baseline `OPERATOR_IMAGE` with templates and startup commands matching its Kube-OVN version. Provide a locally available `E2E_UPGRADE_IMAGE` and the expected Kube-OVN `E2E_TARGET_VERSION`. The runner creates the baseline Installation. The upgrade suite checks its readiness and applied state before updating the Operator. Set `E2E_EXPECTED_TEMPLATE_CHANGES` before loading images only for intentional template changes with identical Kube-OVN tags. |
 | `make e2e-uninstall` | Install a new network and pass the UID of that Installation to the removal suite. |
 | `make e2e-<suite>` | For `smoke`, `admission`, `network`, `reconcile`, `rollout`, `central` and `tls`, install a fresh network before the selected suite. |
 
@@ -214,18 +218,20 @@ Start each suite with a healthy managed network. Ordinary restarts delete only P
 | `central` | Restart and update Central in place. Recovery cases also delete one Pod, Member Service and dedicated Deployment in separate steps. A single replica loses control-plane availability during restart. |
 | `single` | Use a single replica and a different `E2E_REPLACEMENT_NODE`. Verify that a rejected move leaves its Pod and databases intact. |
 | `replace` | Set `E2E_REPLACEMENT_NODE` to a different eligible host with clean storage. Use a disposable cluster with permission to patch the Operator Deployment. The test scales the Operator to zero, checks the uncommitted move and restart checkpoint by re-reading the live Installation `status.reconciliation.moveRef` and the corresponding Member `status.replacementCheckpoint`, then restores the original replica count. Native admission policies remain enforced while the Operator is stopped; there is no webhook availability interval. After a failure, check that the original replicas are Ready. A successful move changes cluster placement. |
-| `upgrade` | Set `E2E_UPGRADE_IMAGE` to the target Operator image and `E2E_TARGET_VERSION` to the expected Kube-OVN version. Use a managed, unpaused source cluster with RollingUpdate DaemonSets and the same traffic image as `network`. The suite checks that existing Pod and Service addresses, TCP, ICMP and DNS still work after the upgrade and Operator restart. During a Pinger image rollout, it verifies that retired Pods release their IPs and their replacements receive matching allocations on the same nodes and Subnets. For a forward upgrade, list the baseline Kube-OVN version in `upgradeFrom` in the target manifest. The suite temporarily removes the Subnet CRD short name, checks its restoration and tests rejection of a downgrade. A failed rollout leaves the target Operator image and pause state in place. |
+| `upgrade` | Set `E2E_UPGRADE_IMAGE` to the target Operator image and `E2E_TARGET_VERSION` to the full Kube-OVN tag. Use a managed, unpaused source cluster with RollingUpdate DaemonSets and the same traffic image as `network`. The suite checks that existing Pod and Service addresses, TCP, ICMP and DNS still work after the upgrade and Operator restart. During a Pinger image rollout, it verifies that retired Pods release their IPs and their replacements receive matching allocations on the same nodes and Subnets. For a forward upgrade, the baseline `MAJOR.MINOR.PATCH` must be at least `upgradeFrom` and below the target's numeric version. A failed rollout leaves the target Operator image and pause state in place. |
 
 Before changing the Operator image, the suite pauses version upgrades, changes the OVS CPU request and restores it. Both steps roll the affected OVS DaemonSets and check that Central and the other workloads keep their Pods. Allow enough capacity for the configured surge. The suite verifies traffic after each rollout.
 
 After restarting the Operator, the suite removes a Subnet CRD short name and waits for the new leader to restore it. This confirms reconciliation resumed before the suite checks upgrade history, Pod identities and network traffic.
 
-For a forward upgrade, leave `spec.upgrade.allowDowngrade` unset or false. The suite checks this at startup and again before switching to the earlier Operator image. It expects `DowngradeNotSupported` and unchanged workloads and network allocations.
+The fourth test switches back to the source Operator image and then restores the target image. At the same `MAJOR.MINOR.PATCH`, both switches must preserve upgrade history and network allocations for surviving endpoints. The suite waits for old Pods and retired Pinger IPs to disappear after each rollout. After a forward upgrade, it expects `DowngradeNotSupported` with unchanged workloads and network allocations. Leave `spec.upgrade.allowDowngrade` unset or false for that case.
 
-For a same-version Kube-OVN upgrade, build the target Operator with a different `operatorVersion` in `release.json`. The suite waits for `status.operatorVersion` to change and checks the managed regular and init container images against the configured repository and release tag. It identifies managed containers from the saved workload templates in `status.reconciliation.inventory` so injected sidecars may use their own images.
+For identical Kube-OVN tags, build the target Operator with a different `operatorVersion` in `release.json`. The suite waits for `status.operatorVersion` to change and expects the applied revision to stay unchanged. It checks managed regular and init container images against the configured repository and full tag, using `status.reconciliation.inventory` to exclude injected sidecars.
 
 - **Equivalent templates (scenario 63).** Leave `E2E_EXPECTED_TEMPLATE_CHANGES` unset. Every workload must keep its Pod template and Pod UIDs.
-- **Intentional template changes.** Set a comma-separated list of the exact Deployment and DaemonSet names, for example `E2E_EXPECTED_TEMPLATE_CHANGES=kube-ovn-controller,ovs-ovn`. Each listed workload must update its template in place and replace its Pods. All other templates and Pod UIDs must stay unchanged. Kind records the list at image load time. A forward Kube-OVN version upgrade rejects this option.
+- **Intentional template changes.** Set a comma-separated list of the exact Deployment and DaemonSet names, for example `E2E_EXPECTED_TEMPLATE_CHANGES=kube-ovn-controller,ovs-ovn`. Each listed workload must update its template in place and replace its Pods. All other templates and Pod UIDs must stay unchanged. Kind records the list at image load time. This option requires identical tags.
+
+To exercise a suffix change, use two Operators with different tags for the same `MAJOR.MINOR.PATCH`, such as `v1.18.0-rc.1` and `v1.18.0`. Leave `E2E_EXPECTED_TEMPLATE_CHANGES` unset. Each switch must roll out all managed images, publish the full tag and advance the applied revision once.
 
 ### Authorized downgrade qualification
 

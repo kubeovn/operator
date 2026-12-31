@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"path"
@@ -382,6 +383,8 @@ func centralE2EObserveReadyDatabases(ctx context.Context, dbClient model.Databas
 			}
 			result[i] = observation
 		}
+		// A Raft election can finish while the probes above are running.
+		g.Expect(centralE2ERefreshRoles(ctx, f.Client, slots, result)).To(gomega.Succeed())
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed())
 	return result
 }
@@ -491,11 +494,9 @@ func centralE2EValidateState(
 		gomega.Expect(observations[i].NB.CID).To(gomega.Equal(slot.Member.Status.Northbound.ClusterID))
 		gomega.Expect(observations[i].NB.SID).To(gomega.Equal(slot.Member.Status.Northbound.ServerID))
 		gomega.Expect(observations[i].NB.Connected).To(gomega.Equal(slot.Member.Status.Northbound.Connected))
-		gomega.Expect(observations[i].NB.Role).To(gomega.Equal(string(slot.Member.Status.Northbound.Role)))
 		gomega.Expect(observations[i].SB.CID).To(gomega.Equal(slot.Member.Status.Southbound.ClusterID))
 		gomega.Expect(observations[i].SB.SID).To(gomega.Equal(slot.Member.Status.Southbound.ServerID))
 		gomega.Expect(observations[i].SB.Connected).To(gomega.Equal(slot.Member.Status.Southbound.Connected))
-		gomega.Expect(observations[i].SB.Role).To(gomega.Equal(string(slot.Member.Status.Southbound.Role)))
 	}
 
 	gomega.Expect(central.NodeIPs).To(gomega.Equal(nodeIPs))
@@ -507,8 +508,6 @@ func centralE2EValidateState(
 	expectedNB, expectedSB := centralE2EExpectedMembers(slots)
 	centralE2EExpectConvergedGroup("northbound", observations, expectedNB)
 	centralE2EExpectConvergedGroup("southbound", observations, expectedSB)
-	centralE2EExpectLeaderMatches(in, slots, observations, true)
-	centralE2EExpectLeaderMatches(in, slots, observations, false)
 }
 
 func centralE2EExpectedMembers(slots []centralE2ESlot) (map[string]string, map[string]string) {
@@ -592,33 +591,51 @@ func centralE2EIDMatches(reported, full string) bool {
 	return strings.HasPrefix(compactFull, compactReported)
 }
 
-func centralE2EExpectLeaderMatches(
-	in *operatorv1.KubeOVNInstallation,
-	slots []centralE2ESlot,
-	observations []model.Observation,
-	northbound bool,
-) {
-	ginkgo.GinkgoHelper()
-	leader := ""
-	for i := range observations {
-		db := observations[i].NB
-		if !northbound {
-			db = observations[i].SB
+func centralE2ERefreshRoles(ctx context.Context, reader client.Reader, slots []centralE2ESlot, observations []model.Observation) error {
+	// An adopted single Raft voter still elects a leader.
+	if len(slots) == 1 && observations[0].Standalone {
+		return nil
+	}
+	in := &operatorv1.KubeOVNInstallation{}
+	if err := reader.Get(ctx, client.ObjectKey{Name: operatorv1.InstallationName}, in); err != nil {
+		return err
+	}
+	central := in.Status.Central
+	if central == nil || central.NorthboundLeader == nil || central.SouthboundLeader == nil {
+		return errors.New("waiting for published Northbound and Southbound leaders")
+	}
+	members := make([]operatorv1.OVNCentralMember, len(slots))
+	var nb, sb []string
+	for i := range slots {
+		slot := &slots[i]
+		member := &members[i]
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(&slot.Member), member); err != nil {
+			return err
 		}
-		if db.Role == "Leader" {
-			leader = slots[i].Pod.Name
-			break
+		if member.UID != slot.Member.UID || member.Generation != slot.Member.Generation || member.Spec.InstallationRef.UID != in.UID {
+			return fmt.Errorf("Central member %s changed during database observation", member.Name)
+		}
+		if member.Status.Northbound == nil || member.Status.Southbound == nil {
+			return fmt.Errorf("waiting for database roles on %s", member.Name)
+		}
+		north, south := observations[i].NB.Role, observations[i].SB.Role
+		if string(member.Status.Northbound.Role) != north || string(member.Status.Southbound.Role) != south {
+			return fmt.Errorf("%s NB/SB roles: status %s/%s, live %s/%s", member.Name, member.Status.Northbound.Role, member.Status.Southbound.Role, north, south)
+		}
+		if north == "Leader" {
+			nb = append(nb, slot.Pod.Name)
+		}
+		if south == "Leader" {
+			sb = append(sb, slot.Pod.Name)
 		}
 	}
-	gomega.Expect(leader).NotTo(gomega.BeEmpty())
-	gomega.Expect(in.Status.Central).NotTo(gomega.BeNil())
-	if northbound {
-		gomega.Expect(in.Status.Central.NorthboundLeader).NotTo(gomega.BeNil())
-		gomega.Expect(*in.Status.Central.NorthboundLeader).To(gomega.Equal(leader))
-	} else {
-		gomega.Expect(in.Status.Central.SouthboundLeader).NotTo(gomega.BeNil())
-		gomega.Expect(*in.Status.Central.SouthboundLeader).To(gomega.Equal(leader))
+	if len(nb) != 1 || nb[0] != *central.NorthboundLeader || len(sb) != 1 || sb[0] != *central.SouthboundLeader {
+		return fmt.Errorf("NB/SB leaders: status %s/%s, live %v/%v", *central.NorthboundLeader, *central.SouthboundLeader, nb, sb)
 	}
+	for i := range slots {
+		slots[i].Member = members[i]
+	}
+	return nil
 }
 
 func centralE2EExpectMemberCondition(member *operatorv1.OVNCentralMember, conditionType string) {

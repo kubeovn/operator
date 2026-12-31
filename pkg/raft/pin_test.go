@@ -267,10 +267,11 @@ func TestRequiresVersionPinOnlyForComponentVersion(t *testing.T) {
 	}{
 		{name: "first adoption", desired: applied.Bundle, expected: true},
 		{name: "identical", applied: applied, desired: applied.Bundle},
+		{name: "tag suffix only", applied: applied, desired: model.Bundle{Version: "v1.17.5-rc.1"}},
 		{name: "operator only", applied: applied, desired: model.Bundle{OperatorVersion: "v0.2.0", Version: "v1.17.5"}},
 		{name: "compatibility only", applied: applied, desired: model.Bundle{
 			OperatorVersion: "v0.1.0", Version: "v1.17.5", Architectures: []string{"amd64", "arm64"},
-			MinimumAdoptVersion: "v1.16.23", UpgradeFrom: []string{"v1.17.4"},
+			MinimumAdoptVersion: "v1.16.23", UpgradeFrom: "v1.17.4",
 		}},
 		{name: "component version", applied: applied, desired: model.Bundle{OperatorVersion: "v0.1.0", Version: "v1.18.0"}, expected: true},
 	} {

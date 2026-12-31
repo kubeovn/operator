@@ -180,7 +180,7 @@ func requiresVersionPin(p *model.Pass) bool {
 	if p.State == nil || p.State.Applied == nil {
 		return true
 	}
-	return p.State.Applied.Bundle.Version != p.Bundle.Version
+	return !model.SameComponentVersion(p.State.Applied.Bundle.Version, p.Bundle.Version)
 }
 
 func operandNamespace(p *model.Pass) string {

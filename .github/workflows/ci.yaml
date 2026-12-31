@@ -28,7 +28,7 @@ jobs:
       - name: Check the Operator release tag
         if: github.ref_type == 'tag'
         run: |
-          version=$(jq -er .operatorVersion config/kube-ovn/release.json)
+          version=$(jq -er '.operatorVersion | gsub("^\\s+|\\s+$"; "")' config/kube-ovn/release.json)
           if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
             echo "::error::Git tag $GITHUB_REF_NAME must match operatorVersion $version"
             exit 1
@@ -77,7 +77,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
       - name: Build and start the native Operator binary
         run: |
-          version=$(jq -er .operatorVersion config/kube-ovn/release.json)
+          version=$(jq -er '.operatorVersion | gsub("^\\s+|\\s+$"; "")' config/kube-ovn/release.json)
           docker buildx build --platform linux/${{ matrix.arch }} --load \
             --build-arg VERSION="$version" --tag "$OPERATOR_IMAGE" .
           docker run --rm --network none "$OPERATOR_IMAGE" --help
@@ -95,19 +95,16 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
-      helm-source: ${{ steps.plan.outputs.helm-source }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - id: plan
-        name: Select Kind scenarios and the upstream Helm release
+        name: Select Kind scenarios
         run: |
           matrix=$(python3 hack/e2e/ci.py matrix)
-          source=$(jq -er .minimumAdoptVersion config/kube-ovn/release.json)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "helm-source=$source" >> "$GITHUB_OUTPUT"
       - name: Compile once and discover every Ginkgo case
         run: |
           make build-e2e
@@ -142,12 +139,18 @@ jobs:
       E2E_TIMEOUT: 15m
     steps:
       - uses: actions/checkout@v7
+      - name: Select the upstream Helm release
+        id: adoption
+        if: startsWith(matrix.flow, 'adopt')
+        run: |
+          source=$(python3 hack/e2e/ci.py helm-source)
+          echo "version=$source" >> "$GITHUB_OUTPUT"
       - name: Check out the official Helm chart for adoption
         if: startsWith(matrix.flow, 'adopt')
         uses: actions/checkout@v7
         with:
           repository: kubeovn/kube-ovn
-          ref: ${{ needs.e2e-prepare.outputs.helm-source }}
+          ref: ${{ steps.adoption.outputs.version }}
           path: dist/upstream
           sparse-checkout: charts/kube-ovn
           persist-credentials: false

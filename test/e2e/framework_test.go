@@ -221,6 +221,19 @@ func operandNamespace(ctx context.Context) string {
 	return namespace
 }
 
+// Pod admission requires the default ServiceAccount even when token mounting
+// is disabled. The controller creates it asynchronously after the namespace.
+func waitForDefaultServiceAccount(ctx context.Context, reader client.Reader, namespace string, interval, limit time.Duration) error {
+	key := client.ObjectKey{Namespace: namespace, Name: "default"}
+	return wait.PollUntilContextTimeout(ctx, interval, limit, true, func(ctx context.Context) (bool, error) {
+		err := reader.Get(ctx, key, &corev1.ServiceAccount{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+}
+
 // patchInstallation applies a JSON merge patch to KubeOVNInstallation/cluster.
 func patchInstallation(ctx context.Context, patch string) *operatorv1.KubeOVNInstallation {
 	ginkgo.GinkgoHelper()

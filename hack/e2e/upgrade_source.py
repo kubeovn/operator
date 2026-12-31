@@ -1,4 +1,4 @@
-"""Build the disposable v1.17 upgrade source until a released Operator exists."""
+"""Build a disposable Operator for the upgrade baseline."""
 
 import json
 import os
@@ -7,17 +7,31 @@ import shutil
 import subprocess
 import tempfile
 
-import yaml
-
 
 def prepare(root):
     release = root / "config/kube-ovn/release.json"
     manifest = json.loads(release.read_text())
-    source = manifest.pop("upgradeFrom")[0]
-    if not source.startswith("v1.17."):
-        raise ValueError(f"the single-container upgrade fixture targets v1.17, got {source}")
-    manifest.update(version=source, operatorVersion="v0.0.0-e2e")
+    target = manifest["version"].strip()
+    minimum = (manifest.pop("upgradeFrom", None) or "").strip()
+    # A suffix-only difference has no forward upgrade to exercise.
+    source = target if not minimum or minimum == target.partition("-")[0] else minimum
+    # This fixture installs a fresh network. The target's adoption minimum
+    # may be higher than the managed upgrade baseline.
+    manifest.pop("minimumAdoptVersion", None)
+    # A same-tag rollout uses status.operatorVersion to identify the new leader.
+    source_operator = "v0.0.0-e2e"
+    if manifest["operatorVersion"].strip() == source_operator:
+        source_operator = "v0.0.0-e2e-source"
+    manifest.update(version=source, operatorVersion=source_operator)
     release.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if source != target and source.startswith("v1.17."):
+        use_v117_templates(root)
+    return manifest["operatorVersion"]
+
+
+def use_v117_templates(root):
+    import yaml
 
     assets = root / "pkg/render/components_assets"
     central = assets / "central.yaml"
@@ -38,7 +52,6 @@ def prepare(root):
     args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
     args.remove("--controller-runtime-mode=disabled")
     controller.write_text(yaml.safe_dump(deployment, sort_keys=False))
-    return manifest["operatorVersion"]
 
 
 if __name__ == "__main__":

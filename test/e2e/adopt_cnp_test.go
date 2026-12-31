@@ -312,6 +312,8 @@ func (c *cnpAdoptionFixture) createNamespace(ctx context.Context, name string, l
 		return current.Status.Phase == corev1.NamespaceActive && current.DeletionTimestamp.IsZero(), nil
 	})
 	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred(), "namespace %s did not become Active", name)
+	gomega.ExpectWithOffset(1, waitForDefaultServiceAccount(ctx, c.framework.Client, name, cnpPollInterval, c.timeout)).
+		To(gomega.Succeed(), "waiting for default ServiceAccount in namespace %s", name)
 }
 
 func (c *cnpAdoptionFixture) createTestPod(ctx context.Context, namespace, name string, server bool) *corev1.Pod {

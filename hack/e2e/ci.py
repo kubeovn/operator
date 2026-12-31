@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import xml.etree.ElementTree as ET
 
 from kind import FLOWS, NETWORK_FLOWS, NETWORK_IMAGE
@@ -23,6 +24,14 @@ def matrix():
     return {"include": [{"group": group, "flow": flow,
                          "network_image": NETWORK_IMAGE if flow in NETWORK_FLOWS else ""}
                         for group, flows in GROUPS.items() for flow in flows]}
+
+
+def helm_source(release):
+    # The same tag is a GitHub step output, a chart ref and an image tag.
+    tag = release.get("minimumAdoptVersion")
+    if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag.strip()):
+        raise ValueError("Helm adoption E2E requires minimumAdoptVersion in vMAJOR.MINOR.PATCH format")
+    return tag.strip()
 
 
 def verify(root):
@@ -80,9 +89,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("matrix")
+    commands.add_parser("helm-source")
     commands.add_parser("verify").add_argument("root", type=Path)
     args = parser.parse_args()
     if args.command == "matrix":
         print(json.dumps(matrix()))
+    elif args.command == "helm-source":
+        try:
+            print(helm_source(json.loads(Path("config/kube-ovn/release.json").read_text())))
+        except ValueError as exc:
+            parser.error(str(exc))
     elif not verify(args.root):
         raise SystemExit(1)

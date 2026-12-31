@@ -26,7 +26,7 @@ var _ = ginkgo.DescribeTable("Central worker outages", ginkgo.Serial, ginkgo.Lab
 		slots := centralRepairE2ELoadAndVerify(ctx, before, namespace, 3, db, revision)
 		leader := -1
 		for i := range slots {
-			if slots[i].Pod.Name == *before.Status.Central.NorthboundLeader {
+			if slots[i].Member.Status.Northbound.Role == operatorv1.DatabaseRoleLeader {
 				leader = i
 			}
 		}

@@ -47,7 +47,7 @@ func testReconciliationStatus() *ReconciliationStatus {
 				OperatorVersion:     "1.0.0",
 				Version:             "v1.18.0",
 				Architectures:       []string{"amd64", "arm64"},
-				UpgradeFrom:         []string{"v1.16.23"},
+				UpgradeFrom:         "v1.17.5",
 				MinimumAdoptVersion: "v1.16.23",
 			},
 			Bindings: []MemberBinding{{
@@ -146,7 +146,7 @@ func testReconciliationStatus() *ReconciliationStatus {
 			VersionPin: map[string]string{"node-a": "", "node-b": "false"},
 			Completed: &UpgradeStatus{
 				AttemptID:          ptr("upgrade-1"),
-				FromVersion:        ptr("v1.16.23"),
+				FromVersion:        ptr("v1.17.6"),
 				ToVersion:          ptr("v1.18.0"),
 				Phase:              ptr(UpgradePhaseCompleted),
 				Checkpoint:         &UpgradeCheckpoint{Stage: UpgradeStagePostVerification, Step: "done", State: UpgradeCheckpointStateApplied, Target: ptr("v1.18.0"), Observation: ptr("observed")},
@@ -320,6 +320,12 @@ func TestReconciliationStatusJSONRoundTrip(t *testing.T) {
 		t.Fatalf("required reconciliation identity lost: %#v", reconciliation)
 	}
 	applied := reconciliation["applied"].(map[string]any)
+	if got := applied["bundle"].(map[string]any)["upgradeFrom"]; got != "v1.17.5" {
+		t.Fatalf("applied.bundle.upgradeFrom = %#v, want minimum version v1.17.5", got)
+	}
+	if _, exists := reconciliation["release"].(map[string]any)["upgradeFrom"]; exists {
+		t.Fatal("release.upgradeFrom must be omitted when unset")
+	}
 	config := applied["config"].(map[string]any)
 	if central := config["central"].(map[string]any); central["replicas"] != float64(3) {
 		t.Fatalf("applied.config dynamic value lost: %#v", central)

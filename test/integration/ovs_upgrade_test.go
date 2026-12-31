@@ -34,8 +34,7 @@ func TestUpgradeConvergesAfterOVSConfigurationCorrections(t *testing.T) {
 	}
 	request := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
 	old, target := workflowBundle(), workflowBundle()
-	old.Version, old.UpgradeFrom = "v1.17.5", nil
-	target.UpgradeFrom = []string{old.Version}
+	old.Version, old.UpgradeFrom = target.UpgradeFrom, ""
 	converge := func(bundle model.Bundle, revision int64) {
 		t.Helper()
 		r := controller.New(env.operator, bundle, db)
@@ -146,8 +145,7 @@ func TestUpgradeWithNarrowerOVSPlacement(t *testing.T) {
 	}
 	request := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
 	old, target := workflowBundle(), workflowBundle()
-	old.Version = "v1.17.5"
-	target.UpgradeFrom = []string{old.Version}
+	old.Version = target.UpgradeFrom
 	converge := func(bundle model.Bundle, revision int64) {
 		t.Helper()
 		driveLifecycle(ctx, t, controller.New(env.operator, bundle, db), request, sim, func(ctx context.Context) (bool, error) {

@@ -386,11 +386,11 @@ Moving a single replica from the shared Deployment to its dedicated Deployment i
 
 ## Reconcile configuration and component versions
 
-On an existing managed installation, the Operator compares the Kube-OVN version in its [release manifest](config/kube-ovn/README.md) with the last verified version in `status.reconciliation.applied.bundle.version`. It publishes these versions as `status.desiredVersion` and `status.currentVersion`, respectively.
+On a managed installation, the Operator compares the `MAJOR.MINOR.PATCH` numbers in its [release manifest](config/kube-ovn/README.md) with those in `status.reconciliation.applied.bundle.version`. It keeps full image tags in `status.desiredVersion` and `status.currentVersion`.
 
-- **Version upgrade.** A higher target requires the exact applied version in `upgradeFrom`. Downgrade permission does not relax this check.
+- **Version upgrade.** The last verified Kube-OVN version must be at least `upgradeFrom` in the target release manifest. For example, `"upgradeFrom": "v1.17.5"` allows upgrades from both `v1.17.5` and `v1.17.6` to `v1.18.0`. Omitting `upgradeFrom` disables forward upgrades. Downgrade permission does not relax this check.
 - **Version downgrade.** A lower target reports `DowngradeNotSupported` unless `spec.upgrade.allowDowngrade` is true. Returning to the last committed version during an unfinished upgrade requires no downgrade permission.
-- **Same-version reconciliation.** The Operator compares rendered resources with live state after configuration edits, template changes or drift. It updates only the differences without starting a version upgrade, pinning the OVN version or creating an upgrade history entry. A changed Pod template can still cause a rollout. Equivalent resources leave running Pods untouched.
+- **Same-version reconciliation.** A change between `v1.18.0` and `v1.18.0-rc.1` in either direction follows normal reconciliation, even while upgrades are paused. If a previous version change already started and remains paused, resume it before the new tag can take effect. The Operator rolls out the full image tag and commits a new applied revision without requiring downgrade permission, pinning the OVN version or changing upgrade history. Configuration edits, template updates and drift correction also update only the affected resources.
 
 Confirm the required [component image tags](config/kube-ovn/README.md#component-image-tags) are present in your registry before updating the Operator. Repushing an existing tag does not trigger a rollout.
 
@@ -412,7 +412,7 @@ The Operator can report `RolloutHung` as soon as a managed Pod enters `CrashLoop
 
 ### Authorize a Kube-OVN downgrade
 
-The switch defaults to false. While enabled, it permits any lower semantic version packaged by the running Operator on a managed installation. Verify that the target Operator and installed CRD support the switch and that the target components can use the current configuration, CRDs and OVN database formats. The Operator does not restore earlier configuration or database files. Helm adoption keeps its own version limits.
+The switch defaults to false. While enabled, it permits any lower `MAJOR.MINOR.PATCH` version packaged by the running Operator on a managed installation. Verify that the target Operator and installed CRD support the switch and that the target components can use the current configuration, CRDs and OVN database formats. The Operator does not restore earlier configuration or database files. Helm adoption keeps its own version limits.
 
 1. Stage the change before switching Operator images.
 

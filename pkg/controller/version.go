@@ -67,6 +67,17 @@ func updateStatusMessage(status map[string]any, field, warning string, keep bool
 	}
 	message, _ := record["message"].(string)
 	base, _ := health.SplitMixedVersionWarning(message)
+	// Bootstrap and tag-only rollouts can mix images without an upgrade.
+	// The first warning may precede the initial applied snapshot.
+	if field == "upgrade" {
+		switch record["phase"] {
+		case nil, "Idle":
+			record["phase"] = "Idle"
+			base, fallback = "", ""
+		case "Completed":
+			fallback = ""
+		}
+	}
 	if keep && warning != "" {
 		if base == "" {
 			base, _ = health.SplitMixedVersionWarning(fallback)

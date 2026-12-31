@@ -918,7 +918,7 @@ func TestLiveLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := workflowBundle()
-	target.UpgradeFrom, target.Version = []string{target.Version}, "v1.19.0"
+	target.UpgradeFrom, target.Version = target.Version, "v1.19.0"
 	staged := controller.New(env.operator, target, db)
 	if _, err := staged.Reconcile(ctx, request); err != nil {
 		t.Fatal(err)
@@ -937,7 +937,7 @@ func TestLiveLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	same := workflowBundle()
-	same.OperatorVersion, same.UpgradeFrom = "v0.2.0", nil
+	same.OperatorVersion, same.UpgradeFrom = "v0.2.0", ""
 	reconciler = controller.New(env.operator, same, db)
 	driveLifecycle(ctx, t, reconciler, request, simulator, func(ctx context.Context) (bool, error) {
 		if err := c.Get(ctx, key, &controllerDeployment); err != nil {
@@ -954,6 +954,36 @@ func TestLiveLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, c, t), before)
+
+	t.Run("suffix changes while upgrades are paused", func(t *testing.T) {
+		// Downgrades remain disabled, upgradeFrom is empty, and db cannot pin OVS.
+		for i, version := range []string{same.Version + "-rc.2", same.Version} {
+			bundle := same
+			bundle.Version = version
+			revision := int64(4 + i)
+			r := controller.New(env.operator, bundle, db)
+			driveLifecycle(ctx, t, r, request, simulator, func(ctx context.Context) (bool, error) {
+				lifecycleRequireNoUpgrade(t, getWorkflowInstallation(ctx, c, t))
+				return lifecycleRevisionReady(ctx, c, revision)
+			}, version)
+			in := getWorkflowInstallation(ctx, c, t)
+			record := requireSettledReconciliation(t, in, workflowNamespace, revision)
+			for _, field := range []string{"currentVersion", "desiredVersion"} {
+				if got, _, _ := unstructured.NestedString(in.Object, "status", field); got != version {
+					t.Fatalf("status.%s = %q, want %q", field, got, version)
+				}
+			}
+			if got, _, _ := unstructured.NestedString(record, "applied", "bundle", "version"); got != version {
+				t.Fatalf("applied.bundle.version = %q, want %q", got, version)
+			}
+			for _, name := range []string{"ovn-central1", "kube-ovn-controller"} {
+				pod := lifecycleDeploymentPod(ctx, c, t, name)
+				if got := pod.Spec.Containers[0].Image; !strings.HasSuffix(got, ":"+version) {
+					t.Fatalf("%s image = %q, want tag %q", name, got, version)
+				}
+			}
+		}
+	})
 }
 
 func lifecycleRequireCondition(t *testing.T, installation *unstructured.Unstructured, conditionType, status, reason string) {

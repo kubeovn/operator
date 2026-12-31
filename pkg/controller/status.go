@@ -117,6 +117,7 @@ func commit(ctx context.Context, p *model.Pass) (model.Result, error) {
 		if topologyChanged(old.Bindings, snapshot.Bindings) {
 			snapshot.TopologyRevision++
 		}
+		// A tag-only rollout commits the exact deployed image without an upgrade entry.
 		if old.ConfigHash == snapshot.ConfigHash && old.Bundle.Version == snapshot.Bundle.Version && snapshot.TopologyRevision == old.TopologyRevision {
 			projectSnapshot(p)
 			return model.Result{Done: true}, nil
@@ -127,7 +128,7 @@ func commit(ctx context.Context, p *model.Pass) (model.Result, error) {
 		commitAdoption(p, len(snapshot.Bindings))
 	}
 	p.State.Applied = snapshot
-	if old != nil && old.Bundle.Version != snapshot.Bundle.Version {
+	if old != nil && !model.SameComponentVersion(old.Bundle.Version, snapshot.Bundle.Version) {
 		u := section(p.Status, "upgrade")
 		u["phase"] = "Completed"
 		u["completedTime"] = p.Now.Format(time.RFC3339)
@@ -199,7 +200,7 @@ func projectSnapshot(p *model.Pass) {
 	// A staged target has no issued release. Rebuild the last outcome before
 	// admission so revoking downgrade approval cannot leave a stale pause.
 	completed, _ := p.State.Upgrade["completed"].(map[string]any)
-	if completed["phase"] == "Completed" && completed["toVersion"] == snap.Bundle.Version {
+	if completed["phase"] == "Completed" && model.SameComponentVersion(str(completed, "toVersion"), snap.Bundle.Version) {
 		s["upgrade"] = runtime.DeepCopyJSON(completed)
 	} else if updating(p) || str(s, "upgrade", "phase") == "Paused" {
 		s["upgrade"] = map[string]any{"phase": "Idle"}

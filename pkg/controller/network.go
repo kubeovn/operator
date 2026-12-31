@@ -120,7 +120,7 @@ func beginTransition(ctx context.Context, p *model.Pass) (model.Result, error) {
 		return observePaused(ctx, p)
 	}
 	applied := p.State.Applied
-	changing := applied != nil && applied.Bundle.Version != p.Bundle.Version
+	changing := applied != nil && !model.SameComponentVersion(applied.Bundle.Version, p.Bundle.Version)
 	if p.Paused && (changing || p.State.Release != nil || adopting(p)) {
 		if adopting(p) {
 			return pauseAdoption(ctx, p)

@@ -79,6 +79,7 @@ func TestAdoptionReducesCentralWhileClientsAreRollingOut(t *testing.T) {
 	// Keep the release constant to isolate the rollout dependency from OVS version pinning.
 	r.bundle.Version = "v1.16.21"
 	r.bundle.MinimumAdoptVersion = r.bundle.Version
+	r.bundle.UpgradeFrom = ""
 	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
 	key := client.ObjectKey{Namespace: "kube-system", Name: "ovn-central"}
 	var endpointsPublished bool

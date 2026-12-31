@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 
-	utilversion "k8s.io/apimachinery/pkg/util/version"
-
 	"github.com/kubeovn/kube-ovn-operator/pkg/model"
 	"github.com/kubeovn/kube-ovn-operator/pkg/release"
 )
@@ -54,11 +52,7 @@ func run(args []string, stdout, stderr io.Writer, execute commandExecutor) int {
 		return 1
 	}
 	if opts.verifySchema {
-		sources, err := crossVersionSources(bundle)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
+		sources := crossVersionSources(bundle)
 		if err := verifySchemaSources(context.Background(), opts, bundle.Version, sources, execute, stdout, stderr); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -90,22 +84,16 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "       verify-release -verify-schema [-kube-ovn-dir DIR] [-schema-dir DIR] PATH")
 }
 
-func crossVersionSources(bundle model.Bundle) ([]string, error) {
-	versions := slices.Concat([]string{bundle.Version}, bundle.UpgradeFrom)
-	if bundle.MinimumAdoptVersion != "" {
-		versions = append(versions, bundle.MinimumAdoptVersion)
+func crossVersionSources(bundle model.Bundle) []string {
+	var sources []string
+	if minimum := bundle.UpgradeFrom; minimum != "" && !model.SameComponentVersion(minimum, bundle.Version) {
+		sources = append(sources, minimum)
 	}
-	sources := slices.DeleteFunc(versions, func(version string) bool { return version == bundle.Version })
-	if len(sources) == 0 {
-		return nil, nil
-	}
-	for _, version := range slices.Concat([]string{bundle.Version}, sources) {
-		if _, err := utilversion.ParseSemantic(version); err != nil {
-			return nil, fmt.Errorf("version %q: %w", version, err)
-		}
+	if minimum := bundle.MinimumAdoptVersion; minimum != "" && minimum != bundle.Version {
+		sources = append(sources, minimum)
 	}
 	slices.Sort(sources)
-	return slices.Compact(sources), nil
+	return slices.Compact(sources)
 }
 
 func verifySchemaSources(ctx context.Context, opts options, targetVersion string, sources []string, execute commandExecutor, stdout, stderr io.Writer) error {

@@ -28,8 +28,7 @@ func TestManagedDowngrade(t *testing.T) {
 	}
 	request := reconcile.Request{NamespacedName: client.ObjectKey{Name: model.Name}}
 	old, newer := workflowBundle(), workflowBundle()
-	old.Version, old.UpgradeFrom = "v1.17.5", nil
-	newer.UpgradeFrom = []string{old.Version}
+	old.Version, old.UpgradeFrom = "v1.17.6", ""
 	converge := func(bundle model.Bundle, revision int64) *unstructured.Unstructured {
 		t.Helper()
 		r := controller.New(env.operator, bundle, db)
@@ -47,10 +46,30 @@ func TestManagedDowngrade(t *testing.T) {
 		return in
 	}
 	converge(old, 1)
+	// Reject a missing or too-high minimum before changing any workloads.
+	before := captureWorkflowResources(ctx, c, t)
+	for _, minimum := range []string{"", "v1.17.7"} {
+		target := newer
+		target.UpgradeFrom = minimum
+		if _, err := controller.New(env.operator, target, db).Reconcile(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		blocked := getWorkflowInstallation(ctx, c, t)
+		lifecycleRequireCondition(t, blocked, "Degraded", "True", "UnsupportedReleaseProfile")
+		lifecycleRequireCondition(t, blocked, "Upgradeable", "False", "UnsupportedReleaseProfile")
+		if version, _, _ := unstructured.NestedString(blocked.Object, "status", "currentVersion"); version != old.Version {
+			t.Fatalf("upgradeFrom=%q changed the committed version to %q", minimum, version)
+		}
+		assertWorkflowResourcesUnchanged(t, captureWorkflowResources(ctx, c, t), before)
+	}
+	// A later patch than the minimum must upgrade without an exact match.
 	upgraded := converge(newer, 2)
+	if minimum, _, _ := unstructured.NestedString(upgraded.Object, "status", "reconciliation", "applied", "bundle", "upgradeFrom"); minimum != newer.UpgradeFrom {
+		t.Fatalf("applied upgradeFrom = %q, want %q", minimum, newer.UpgradeFrom)
+	}
 	completed, _, _ := unstructured.NestedMap(upgraded.Object, "status", "upgrade")
 	originalConfig, _, _ := unstructured.NestedMap(upgraded.Object, "spec", "config")
-	before := captureWorkflowResources(ctx, c, t)
+	before = captureWorkflowResources(ctx, c, t)
 	r := controller.New(env.operator, old, db)
 	reconcileOnce := func() *unstructured.Unstructured {
 		t.Helper()

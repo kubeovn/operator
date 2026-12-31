@@ -161,6 +161,19 @@ func TestCommitSurvivesLostStatusAndCountsTopologyOnce(t *testing.T) {
 	if next.State.Applied.Revision != 4 || next.State.Applied.TopologyRevision != 2 || str(next.Status, "upgrade", "completedTime") != completed {
 		t.Fatal("member replacement must not complete another release upgrade")
 	}
+	// A suffix change updates the snapshot once and preserves the completed upgrade.
+	next.Bundle.Version = "v1.19.0-2"
+	for _, changed := range []bool{true, false} {
+		if result, err := commit(ctx, next.Pass); err != nil || !result.Done || result.Changed != changed {
+			t.Fatalf("tag-only commit: %+v, %v", result, err)
+		}
+		if next.State.Applied.Revision != 5 || next.State.Applied.Bundle.Version != next.Bundle.Version || next.Status["currentVersion"] != next.Bundle.Version {
+			t.Fatalf("tag-only snapshot: %+v", next.State.Applied)
+		}
+		if str(next.Status, "upgrade", "toVersion") != "v1.19.0" || str(next.Status, "upgrade", "completedTime") != completed {
+			t.Fatalf("tag-only commit replaced upgrade history: %v", next.Status["upgrade"])
+		}
+	}
 	assertNoJournalConfigMaps(t, reconciler.client)
 }
 

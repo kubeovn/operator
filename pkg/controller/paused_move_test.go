@@ -111,7 +111,7 @@ func joiningCentralMember(t *testing.T) (*Reconciler, *writer) {
 	}
 	r.db = db
 	w := openPass(t, r, install)
-	w.Bundle.Version = r.bundle.UpgradeFrom[0]
+	w.Bundle.Version = r.bundle.UpgradeFrom
 	const slot = 2
 	bindings := singleRestartPass(3).Bindings
 	for i := range bindings {

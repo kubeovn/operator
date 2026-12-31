@@ -299,7 +299,6 @@ func cloneBundlePointer(bundle *model.Bundle) *model.Bundle {
 func cloneBundle(bundle model.Bundle) model.Bundle {
 	out := bundle
 	out.Architectures = slices.Clone(bundle.Architectures)
-	out.UpgradeFrom = slices.Clone(bundle.UpgradeFrom)
 	return out
 }
 
