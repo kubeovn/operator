@@ -1,0 +1,2 @@
+# Vulnerability IDs listed here are ignored by `make scan`.
+# Prefer upgrading the dependency; only add an entry with a tracking issue.

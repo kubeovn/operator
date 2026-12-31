@@ -1,13 +1,15 @@
 GO ?= go
 GOFLAGS ?= -mod=readonly
 GOLANGCI_LINT ?= golangci-lint
+TRIVY ?= trivy
 VERSION ?= dev
 IMAGE ?= kubeovn/operator
 TAG ?= $(VERSION)
 BINARY := bin/kube-ovn-operator
 LDFLAGS ?= -s -w -X main.version=$(VERSION)
+SCAN_IMAGE_ARCHIVES ?= dist/operator-amd64/operator.tar dist/operator-arm64/operator.tar
 
-.PHONY: all build test unit-test fmt fmt-check vet lint check verify-release image clean
+.PHONY: all build test unit-test fmt fmt-check vet lint check verify-release image scan clean
 
 all: build
 
@@ -39,6 +41,14 @@ verify-release: config/kube-ovn/release.json
 
 image: verify-release
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG) .
+
+scan:
+	@set -eu; \
+	for archive in $(SCAN_IMAGE_ARCHIVES); do \
+		echo "Scanning $$archive"; \
+		$(TRIVY) image --input "$$archive" --ignorefile .trivyignore \
+			--exit-code=1 --ignore-unfixed --scanners vuln; \
+	done
 
 clean:
 	rm -rf bin

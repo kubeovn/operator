@@ -215,6 +215,22 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  security:
+    name: Scan the final Operator images
+    needs: [image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: operator-*
+          path: dist
+      - name: Install Trivy
+        uses: ./.github/actions/setup-trivy
+      - name: Scan the amd64 and arm64 images
+        run: make scan
+
   e2e-results:
     name: Verify full E2E coverage
     needs: [e2e-prepare, e2e]
@@ -233,7 +249,7 @@ jobs:
 
   package:
     name: Package multi-platform Operator
-    needs: [verify, integration, image, e2e, e2e-results]
+    needs: [verify, integration, image, e2e, e2e-results, security]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
