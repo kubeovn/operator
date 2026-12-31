@@ -44,6 +44,14 @@ RANGES = {
 RANGES["dual"] = tuple(",".join(pair) for pair in zip(*RANGES.values()))
 
 
+def node_image():
+    if "KIND_NODE_IMAGE" in os.environ:
+        return os.environ["KIND_NODE_IMAGE"]
+    # Direct Python invocations use the same default as the Make targets and CI.
+    version = os.getenv("K8S_VERSION") or run("make", "-s", "kind-k8s-version", capture=True)
+    return f"kindest/node:{version}"
+
+
 def settings(suite):
     if suite not in FLOWS:
         raise ValueError(f"unknown KIND_SUITE {suite!r}")
@@ -68,7 +76,7 @@ def settings(suite):
     pod, service = RANGES[family]
     return dict(KIND_SUITE=suite, KIND_NODES=str(nodes), CENTRAL_REPLICAS=str(replicas),
                 E2E_IP_FAMILY=family, KIND_POD_CIDR=pod, KIND_SERVICE_CIDR=service,
-                KIND_NODE_IMAGE=os.getenv("KIND_NODE_IMAGE", "kindest/node:v1.34.3"),
+                KIND_NODE_IMAGE=node_image(),
                 OPERATOR_IMAGE=os.getenv("OPERATOR_IMAGE", "kubeovn/operator:dev"),
                 E2E_OPERATOR_NAMESPACE=os.getenv("E2E_OPERATOR_NAMESPACE", "kube-ovn-operator"),
                 E2E_OPERAND_NAMESPACE=os.getenv("E2E_OPERAND_NAMESPACE", "kube-system"),

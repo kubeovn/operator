@@ -1,7 +1,13 @@
 # Kind owns its kubeconfig. Use test-e2e to target an external cluster.
 KIND_RUNNER := python3 hack/e2e/kind.py
 OPERATOR_IMAGE ?= $(IMAGE):$(TAG)
-export OPERATOR_IMAGE E2E_GO_TIMEOUT
+# renovate: datasource=docker depName=kindest/node packageName=kindest/node versioning=semver
+K8S_VERSION ?= v1.34.3
+export K8S_VERSION OPERATOR_IMAGE E2E_GO_TIMEOUT
+
+.PHONY: kind-k8s-version
+kind-k8s-version:
+	@printf '%s\n' "$$K8S_VERSION"
 
 .PHONY: kind-config kind-init kind-load-image kind-install kind-diagnose kind-clean
 kind-config:

@@ -75,6 +75,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+      - name: Check Kube-OVN and NAT gateway image platforms
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          release=config/kube-ovn/release.json
+          version=$(jq -er '.version | gsub("^\\s+|\\s+$"; "")' "$release")
+          for component in kube-ovn vpc-nat-gateway; do
+            image="docker.io/kubeovn/$component:$version"
+            echo "Checking $image"
+            docker buildx imagetools inspect --raw "$image" |
+              jq -e --slurpfile release "$release" '
+                [.manifests[] | select(.platform.os == "linux") | .platform.architecture] as $available |
+                ($release[0].architectures - $available) as $missing |
+                if $missing == [] then true else error("Missing Linux architectures: \($missing)") end'
+          done
       - name: Build and start the native Operator binary
         run: |
           version=$(jq -er '.operatorVersion | gsub("^\\s+|\\s+$"; "")' config/kube-ovn/release.json)
@@ -95,16 +110,19 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      k8s_version: ${{ steps.plan.outputs.k8s_version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - id: plan
-        name: Select Kind scenarios
+        name: Select Kind scenarios and Kubernetes version
         run: |
           matrix=$(python3 hack/e2e/ci.py matrix)
+          k8s_version=$(make -s kind-k8s-version)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "k8s_version=$k8s_version" >> "$GITHUB_OUTPUT"
       - name: Compile once and discover every Ginkgo case
         run: |
           make build-e2e
@@ -133,6 +151,7 @@ jobs:
     timeout-minutes: 50
     env:
       KIND_SUITE: ${{ matrix.flow }}
+      K8S_VERSION: ${{ needs.e2e-prepare.outputs.k8s_version }}
       E2E_BIN: ${{ github.workspace }}/bin/e2e.test
       E2E_SOURCE_IMAGE: kubeovn/operator:ci-source
       E2E_NETWORK_IMAGE: ${{ matrix.network_image }}
@@ -160,7 +179,7 @@ jobs:
       - uses: helm/kind-action@v1.15.2
         with:
           version: v0.32.0
-          kubectl_version: v1.34.3
+          kubectl_version: ${{ env.K8S_VERSION }}
           install_only: true
       - uses: actions/download-artifact@v8
         with:

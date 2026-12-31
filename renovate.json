@@ -1,6 +1,92 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "customManagers:dockerfileVersions",
+    "customManagers:githubActionsVersions",
+    "customManagers:makefileVersions"
+  ],
+  "baseBranchPatterns": ["main", "/^release-\\d+\\.\\d+$/"],
+  "postUpdateOptions": ["gomodTidy"],
+  "labels": ["dependencies"],
+  "automerge": true,
+  "platformAutomerge": false,
+  "customDatasources": {
+    "kube-ovn-master": {
+      "defaultRegistryUrlTemplate": "https://raw.githubusercontent.com/kubeovn/kube-ovn/master/VERSION",
+      "format": "plain"
+    }
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["config/kube-ovn/release.json"],
+      "matchStrings": ["\"version\"\\s*:\\s*\"(?<currentValue>v[^\"\\s]+)\""],
+      "depNameTemplate": "kubeovn/kube-ovn",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchBaseBranches": ["main"],
+      "schedule": ["* 15-23 * * *"]
+    },
+    {
+      "matchBaseBranches": ["release-*"],
+      "matchPackageNames": ["*"],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": ["k8s.io/**", "sigs.k8s.io/**", "github.com/kubernetes/**", "kubernetes/**"],
+      "groupName": "kubernetes"
+    },
+    {
+      "matchPackageNames": ["golang.org/x/**", "go"],
+      "groupName": "golang",
+      "enabled": true
+    },
+    {
+      "matchDatasources": ["golang-version"],
+      "rangeStrategy": "bump",
+      "enabled": true
+    },
+    {
+      "matchUpdateTypes": ["digest"],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": ["github.com/kubeovn/**", "sigs.k8s.io/network-policy-api"],
+      "enabled": false
+    },
+    {
+      "matchDepNames": ["network-policy-api-cnp"],
+      "matchDatasources": ["github-releases"],
+      "automerge": false
+    },
+    {
+      "matchDatasources": ["github-runners"],
+      "matchPackageNames": ["ubuntu"],
+      "enabled": false
+    },
+    {
+      "description": "CI takes kubectl from the kindest/node version in makefiles/kind.mk",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["kubernetes/kubernetes"],
+      "matchDepTypes": ["uses-with"],
+      "enabled": false
+    },
+    {
+      "matchFileNames": ["config/kube-ovn/release.json"],
+      "matchBaseBranches": ["main"],
+      "overrideDatasource": "custom.kube-ovn-master"
+    },
+    {
+      "matchFileNames": ["config/kube-ovn/release.json"],
+      "matchBaseBranches": ["release-*"],
+      "matchJsonata": ["$matchRegexOrGlob(currentValue, 'v' & $substringAfter(baseBranch, 'release-') & '.*')"],
+      "enabled": true,
+      "allowedVersions": "/^v{{major}}\\.{{minor}}\\.\\d+$/"
+    }
   ]
 }

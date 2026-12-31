@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
 
+# renovate: datasource=golang-version depName=go
 ARG GO_VERSION=1.27.5
 ARG GO_IMAGE=golang:${GO_VERSION}
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot

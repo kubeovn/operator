@@ -12,6 +12,21 @@ from unittest.mock import patch
 import kind
 
 
+@patch.dict(os.environ, {"TMPDIR": tempfile.gettempdir()}, clear=True)
+class KindVersion(unittest.TestCase):
+    def test_default_node_image_matches_ci_kubectl(self):
+        version = kind.run("make", "-s", "kind-k8s-version", capture=True)
+        self.assertRegex(version, r"^v\d+\.\d+\.\d+$")
+        self.assertEqual(kind.settings("install")["KIND_NODE_IMAGE"], f"kindest/node:{version}")
+
+    def test_version_and_image_overrides(self):
+        os.environ["K8S_VERSION"] = "v1.35.1"
+        self.assertEqual(kind.run("make", "-s", "kind-k8s-version", capture=True), "v1.35.1")
+        self.assertEqual(kind.settings("install")["KIND_NODE_IMAGE"], "kindest/node:v1.35.1")
+        os.environ["KIND_NODE_IMAGE"] = "mirror.example/kindest/node:custom"
+        self.assertEqual(kind.settings("install")["KIND_NODE_IMAGE"], os.environ["KIND_NODE_IMAGE"])
+
+
 class KindWorkflow(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -26,7 +41,8 @@ class KindWorkflow(unittest.TestCase):
         self.existing = ""
         # Never access a real runtime or the user's kubeconfig from this suite.
         for change in [
-            patch.dict(os.environ, {"KUBECONFIG": "external", "ARTIFACTS": temp.name}, clear=True),
+            patch.dict(os.environ, {"KUBECONFIG": "external", "ARTIFACTS": temp.name,
+                                    "K8S_VERSION": "v1.35.1"}, clear=True),
             patch.object(kind, "BASE", self.base),
             patch.object(kind, "run", self.command),
             patch("sys.stdout", new_callable=io.StringIO),

@@ -43,7 +43,13 @@ Kind uses `E2E_OPERATOR_NAMESPACE=kube-ovn-operator` for the manager and
 before creating the cluster to override its namespace. The CI `chart` flow
 uses two custom namespaces. Adoption imports the existing workload namespace.
 
-Run from the repository root on a Linux Docker host with Kind, kubectl, Helm, Python 3, Make and Go. Kubernetes `1.30` or later is required; the default Kind node image is `kindest/node:v1.34.3`. The host must support privileged Kind nodes and the OVS kernel datapath for network tests. The runner uses a private kubeconfig and creates a cluster with kube-proxy enabled and the default CNI disabled. It waits for Node registration before installing the Operator. Nodes can remain NotReady until Kube-OVN starts.
+Run from the repository root on a Linux Docker host with Kind, kubectl, Helm, Python 3, Make and Go. Kubernetes `1.30` or later is required. The host must support privileged Kind nodes and the OVS kernel datapath for network tests. The runner uses a private kubeconfig and creates a cluster with kube-proxy enabled and the default CNI disabled. It waits for Node registration before installing the Operator. Nodes can remain NotReady until Kube-OVN starts.
+
+Run `make -s kind-k8s-version` to see the Kubernetes version used for both
+the default `kindest/node` image and CI's kubectl. Renovate updates
+[`K8S_VERSION`](../../makefiles/kind.mk) from the published node image tags.
+For a local run, set `K8S_VERSION` to select another tag and use a compatible
+kubectl on the host. An explicit `KIND_NODE_IMAGE` takes precedence.
 
 Build the image with a [qualified release manifest](../../config/kube-ovn/README.md) or use an existing local image by setting `OPERATOR_IMAGE=registry.example.com/kubeovn/operator:v1.18.0`. Set the same image variables for the build and the test.
 
@@ -75,7 +81,7 @@ Each invocation creates its own cluster unless you have explicitly kept or stage
 | `make e2e-uninstall` | Install a new network and pass the UID of that Installation to the removal suite. |
 | `make e2e-<suite>` | For `smoke`, `admission`, `network`, `reconcile`, `rollout`, `central` and `tls`, install a fresh network before the selected suite. |
 
-Override `KIND_NODE_IMAGE` (default `kindest/node:v1.34.3`), `KIND_NODES` (total), `CENTRAL_REPLICAS` (1 or 3) and `E2E_IP_FAMILY` (`ipv4`, `ipv6` or `dual`) as needed. One node hosts the Kubernetes control plane. All nodes are eligible for Central except the control plane in `central-failure`. The `install`, `single` and `replace` fixtures set `central.nodeSelector: {}` and omit the `kube-ovn/role` label on all Nodes. The `install`, `adopt`, `repair` and `network` workflows require at least two nodes for cross-node traffic, even with one replica. The generated Kind configuration and fresh Installation share the same Pod and Service CIDRs.
+Override `KIND_NODES` (total), `CENTRAL_REPLICAS` (1 or 3) and `E2E_IP_FAMILY` (`ipv4`, `ipv6` or `dual`) as needed. One node hosts the Kubernetes control plane. All nodes are eligible for Central except the control plane in `central-failure`. The `install`, `single` and `replace` fixtures set `central.nodeSelector: {}` and omit the `kube-ovn/role` label on all Nodes. The `install`, `adopt`, `repair` and `network` workflows require at least two nodes for cross-node traffic, even with one replica. The generated Kind configuration and fresh Installation share the same Pod and Service CIDRs.
 
 Kind uses the Chart default of two Operator replicas when at least two Linux nodes are eligible. Single-node clusters and the `worker` and `central-failure` fixtures set `operator.replicas=1` because only one node can host the Operator. Each host-network replica needs the health port on a separate node.
 

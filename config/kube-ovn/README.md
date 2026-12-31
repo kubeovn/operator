@@ -74,6 +74,33 @@ a rollout. With the default `spec.config.image.pullPolicy: IfNotPresent`,
 nodes can reuse cached images. With `Always`, the kubelet resolves the tag
 when starting a container. Use immutable tags for reproducible deployments.
 
+## Automated dependency updates
+
+[Renovate](../../renovate.json) groups Kubernetes and Go dependencies on
+`main` and skips digest-only updates. On the release branches below, it
+limits routine updates to Go and Kube-OVN. For Kube-OVN it changes only
+`version` in this manifest. The Operator release, supported architectures
+and both minimum versions remain independent release decisions.
+
+| Operator branch | Source for `version` |
+| --- | --- |
+| `main` | The value of [Kube-OVN master/VERSION](https://github.com/kubeovn/kube-ovn/blob/master/VERSION), which names the upstream multi-architecture images |
+| `release-X.Y` | Stable `vX.Y.Z` [Kube-OVN releases](https://github.com/kubeovn/kube-ovn/releases) in the same major and minor series |
+
+Renovate discovers existing `release-X.Y` branches on each run. For example,
+when cutting `release-1.19`, use compatible Operator templates and set
+`version` to a `v1.19.x` tag. Renovate then tracks stable patches automatically.
+If the manifest still targets another series, Renovate skips the Kube-OVN
+update until the starting version matches the branch.
+
+On `main`, Renovate can create update branches daily from 15:00 to 23:59
+UTC. A new upstream commit that keeps the same `VERSION` produces no
+manifest change. Before running E2E, CI checks the Kube-OVN and VPC NAT
+gateway image indexes for every Linux architecture listed in `release.json`.
+If upstream changes `VERSION` before publishing the images, rerun the failed
+checks once the tags are available. Renovate merges eligible updates after
+PR checks pass, subject to branch protection.
+
 ## Update a branch
 
 1. Edit `release.json` on the target branch. Set the Operator and Kube-OVN
