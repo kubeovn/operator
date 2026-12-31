@@ -93,9 +93,15 @@ jobs:
       - name: Build and start the native Operator binary
         run: |
           version=$(jq -er '.operatorVersion | gsub("^\\s+|\\s+$"; "")' config/kube-ovn/release.json)
-          docker buildx build --platform linux/${{ matrix.arch }} --load \
+          docker buildx build --platform linux/${{ matrix.arch }} --load --no-cache-filter ubuntu \
             --build-arg VERSION="$version" --tag "$OPERATOR_IMAGE" .
-          docker run --rm --network none "$OPERATOR_IMAGE" --help
+          docker run --rm --network none --read-only --cap-drop ALL "$OPERATOR_IMAGE" --help
+          docker run --rm --network none --read-only --cap-drop ALL --entrypoint /bin/sh "$OPERATOR_IMAGE" -ec '
+            test "$(id -u):$(id -g)" = 65532:65532
+            test -r /etc/kube-ovn-operator/release.json
+            test -s /etc/ssl/certs/ca-certificates.crt
+            test -s /usr/share/zoneinfo/Etc/UTC
+          '
           docker save "$OPERATOR_IMAGE" -o operator.tar
       - uses: actions/upload-artifact@v7
         with:

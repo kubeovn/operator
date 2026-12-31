@@ -127,7 +127,24 @@ make image VERSION=v1.18.0 IMAGE=registry.example.com/kubeovn/operator TAG=v1.18
 `make check` and `make image` both run `make verify-release`. It checks the
 manifest locally without contacting a registry. A passing check does not
 establish image availability or compatibility. Direct `docker build` skips
-this check. The runtime container runs as UID `65532`.
+this check. The Operator runs as UID and GID `65532`.
+
+The [Dockerfile](../../Dockerfile) upgrades Ubuntu 26.04 packages, installs
+CA certificates and time zone data, and removes APT caches and temporary
+files. It copies the updated filesystem into one layer and adds the Operator,
+release manifest and licenses in a separate layer. To use a mirror, set
+`--build-arg RUNTIME_IMAGE=registry.example.com/library/ubuntu:26.04`.
+The build needs access to Ubuntu package repositories. Cross-platform builds
+also need a native builder or emulation for the target architecture.
+
+CI refreshes the `ubuntu` stage on each native build. Local builds can reuse
+that stage. To fetch the latest base image and package updates locally, run
+the following command after `make verify-release`.
+
+```sh
+docker buildx build --pull --no-cache-filter ubuntu --load \
+  --build-arg VERSION=v1.18.0 -t kubeovn/operator:v1.18.0 .
+```
 
 For an optional offline check of the target Kube-OVN client's Northbound
 and Southbound database models, run the following command.
